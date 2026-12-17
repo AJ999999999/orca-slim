@@ -1,0 +1,71 @@
+:root {
+  /* Core surfaces */
+  --bg: #0e1116;
+  --bg-elevated: #12161d;
+  --surface: #151a22;
+  --surface-2: #1c232e;
+  --surface-3: #232c3a;
+  --surface-hover: #212936;
+  --border: #263040;
+  --border-subtle: #1d2532;
+  --border-strong: #37445a;
+
+  /* Text */
+  --text: #e6edf3;
+  --text-secondary: #b6c2cf;
+  --muted: #8b949e;
+  --text-subtle: #6e7681;
+
+  /* Accent & semantic */
+  --accent: #3b82f6;
+  --accent-hover: #2563eb;
+  --accent-soft: rgba(59, 130, 246, 0.16);
+  --green: #3fb950;
+  --green-soft: rgba(63, 185, 80, 0.15);
+  --red: #f85149;
+  --red-soft: rgba(248, 81, 73, 0.15);
+  --amber: #d29922;
+  --amber-soft: rgba(210, 153, 34, 0.16);
+  --purple: #a371f7;
+  --purple-soft: rgba(163, 113, 247, 0.16);
+  --cyan: #39c5cf;
+  --cyan-soft: rgba(57, 197, 207, 0.16);
+
+  /* Diff tokens */
+  --diff-add-bg: rgba(46, 160, 67, 0.16);
+  --diff-add-gutter: rgba(46, 160, 67, 0.28);
+  --diff-del-bg: rgba(248, 81, 73, 0.16);
+  --diff-del-gutter: rgba(248, 81, 73, 0.28);
+  --diff-hunk-bg: rgba(56, 139, 253, 0.12);
+
+  /* Typography */
+  --font-sans: -apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, sans-serif;
+  --font-mono: 'Cascadia Code', 'Fira Code', Consolas, 'SFMono-Regular', monospace;
+  --text-xs: 11px;
+  --text-sm: 12px;
+  --text-base: 13px;
+  --text-md: 14px;
+  --text-lg: 16px;
+
+  /* Spacing & radii */
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-5: 20px;
+  --radius-sm: 4px;
+  --radius-md: 6px;
+  --radius-lg: 8px;
+  --radius-xl: 12px;
+  --radius-pill: 999px;
+
+  /* Layout & elevation */
+  --topbar-height: 40px;
+  --shadow-sm: 0 2px 8px rgba(0, 0, 0, 0.28);
+  --shadow-md: 0 8px 24px rgba(0, 0, 0, 0.42);
+  --shadow-lg: 0 16px 48px rgba(0, 0, 0, 0.56);
+  --z-panel: 10;
+  --z-popover: 40;
+  --z-modal: 60;
+  --z-palette: 80;
+}

@@ -1,0 +1,409 @@
+mod git_cmds;
+mod stream;
+
+use anyhow::{anyhow, Result};
+use clap::{Parser, Subcommand};
+use git_cmds::{
+    diff_comment_action_to_rpc, git_action_to_rpc, hooks_action_to_rpc, DiffCommentAction,
+    GitAction, HooksAction,
+};
+use orca_protocol::{default_rpc_endpoint, RpcRequest, RpcResponse, SubscriptionFilters};
+use serde_json::{json, Value};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
+
+#[derive(Debug, Parser)]
+#[command(name = "orca", about = "Orca Slim CLI client")]
+struct Cli {
+    #[arg(long, global = true)]
+    endpoint: Option<String>,
+
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(Debug, Subcommand)]
+enum Commands {
+    Health,
+    Shutdown,
+    Project {
+        #[command(subcommand)]
+        action: ProjectAction,
+    },
+    Worktree {
+        #[command(subcommand)]
+        action: WorktreeAction,
+    },
+    Pty {
+        #[command(subcommand)]
+        action: PtyAction,
+    },
+    Vault {
+        #[command(subcommand)]
+        action: VaultAction,
+    },
+    Session {
+        #[command(subcommand)]
+        action: SessionAction,
+    },
+    Brief {
+        dispatch_id: String,
+        #[arg(long)]
+        nonce: String,
+    },
+    Insights {
+        #[command(subcommand)]
+        action: InsightsAction,
+    },
+    Stream {
+        #[arg(long, default_value = "acp.event")]
+        topics: Vec<String>,
+        #[arg(long)]
+        pty_id: Option<String>,
+        #[arg(long)]
+        session_id: Option<String>,
+        #[arg(long)]
+        worktree_id: Option<String>,
+        #[arg(long)]
+        run_id: Option<String>,
+    },
+    Git {
+        #[command(subcommand)]
+        action: GitAction,
+    },
+    Hooks {
+        #[command(subcommand)]
+        action: HooksAction,
+    },
+    DiffComment {
+        #[command(subcommand)]
+        action: DiffCommentAction,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum ProjectAction {
+    Register {
+        #[arg(long)]
+        name: String,
+        #[arg(long)]
+        root: String,
+    },
+    List,
+}
+
+#[derive(Debug, Subcommand)]
+enum WorktreeAction {
+    Create {
+        #[arg(long)]
+        project_id: String,
+        #[arg(long)]
+        branch: String,
+        #[arg(long)]
+        path: String,
+        #[arg(long)]
+        base: Option<String>,
+    },
+    List {
+        #[arg(long)]
+        project_id: Option<String>,
+    },
+    Archive {
+        #[arg(long)]
+        id: String,
+        #[arg(long)]
+        wsl_distro: Option<String>,
+    },
+    Remove {
+        #[arg(long)]
+        id: String,
+        #[arg(long)]
+        force: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum PtyAction {
+    Spawn {
+        #[arg(long)]
+        cwd: String,
+        #[arg(long)]
+        shell: Option<String>,
+        #[arg(long)]
+        worktree_id: Option<String>,
+    },
+    Write {
+        #[arg(long)]
+        id: String,
+        #[arg(long)]
+        data: String,
+    },
+    Snapshot {
+        #[arg(long)]
+        id: String,
+    },
+    List,
+    Kill {
+        #[arg(long)]
+        id: String,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum VaultAction {
+    Search {
+        query: String,
+        #[arg(long)]
+        project_id: Option<String>,
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+        #[arg(long)]
+        cursor: Option<String>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum InsightsAction {
+    Distill {
+        #[arg(long)]
+        project_id: String,
+        #[arg(long)]
+        text: String,
+    },
+    Query {
+        #[arg(long)]
+        query: Option<String>,
+        #[arg(long)]
+        project_id: Option<String>,
+        #[arg(long, default_value_t = 2000)]
+        max_tokens: i64,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum SessionAction {
+    Start {
+        #[arg(long)]
+        project_id: String,
+        #[arg(long)]
+        worktree_id: String,
+        /// copilot | antigravity
+        #[arg(long)]
+        agent: String,
+        #[arg(long, default_value = "auto")]
+        permission_mode: String,
+    },
+    Prompt {
+        #[arg(long)]
+        session_id: String,
+        #[arg(long)]
+        text: String,
+    },
+    List {
+        #[arg(long)]
+        worktree_id: Option<String>,
+    },
+    Events {
+        #[arg(long)]
+        session_id: String,
+        #[arg(long, default_value_t = 0)]
+        since_seq: i64,
+    },
+    Checkpoints {
+        #[arg(long)]
+        session_id: String,
+    },
+    Close {
+        #[arg(long)]
+        session_id: String,
+    },
+}
+
+async fn send_rpc_on_stream<S>(stream: S, req: &RpcRequest) -> Result<RpcResponse>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let (r, mut w) = tokio::io::split(stream);
+    let mut line = serde_json::to_string(req)?;
+    line.push('\n');
+    w.write_all(line.as_bytes()).await?;
+    w.flush().await?;
+
+    let mut reader = BufReader::new(r);
+    let mut resp_line = String::new();
+    reader.read_line(&mut resp_line).await?;
+    if resp_line.trim().is_empty() {
+        return Err(anyhow!("daemon closed connection without response"));
+    }
+    Ok(serde_json::from_str(&resp_line)?)
+}
+
+async fn call_daemon(endpoint: &str, method: &str, params: Value) -> Result<Value> {
+    let req = RpcRequest::new(1, method, params);
+    let resp = {
+        #[cfg(windows)]
+        {
+            use tokio::net::windows::named_pipe::ClientOptions;
+            let client = ClientOptions::new().open(endpoint)?;
+            send_rpc_on_stream(client, &req).await?
+        }
+        #[cfg(not(windows))]
+        {
+            use tokio::net::UnixStream;
+            let stream = UnixStream::connect(endpoint).await?;
+            send_rpc_on_stream(stream, &req).await?
+        }
+    };
+
+    if let Some(err) = resp.error {
+        return Err(anyhow!("RPC error {}: {}", err.code, err.message));
+    }
+    Ok(resp.result.unwrap_or(Value::Null))
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    let cli = Cli::parse();
+    let endpoint = cli.endpoint.unwrap_or_else(default_rpc_endpoint);
+
+    if let Commands::Stream {
+        topics,
+        pty_id,
+        session_id,
+        worktree_id,
+        run_id,
+    } = cli.command
+    {
+        let filters = SubscriptionFilters {
+            pty_ids: pty_id.map(|id| vec![id]),
+            session_ids: session_id.map(|id| vec![id]),
+            worktree_ids: worktree_id.map(|id| vec![id]),
+            run_ids: run_id.map(|id| vec![id]),
+        };
+        return stream::stream_notifications(&endpoint, topics, filters).await;
+    }
+
+    let (method, params) = match cli.command {
+        Commands::Stream { .. } => unreachable!(),
+        Commands::Git { action } => git_action_to_rpc(action),
+        Commands::Hooks { action } => hooks_action_to_rpc(action),
+        Commands::DiffComment { action } => diff_comment_action_to_rpc(action),
+        Commands::Health => ("daemon.health", json!({})),
+        Commands::Shutdown => ("daemon.shutdown", json!({})),
+        Commands::Project { action } => match action {
+            ProjectAction::Register { name, root } => (
+                "project.register",
+                json!({ "name": name, "root_path": root }),
+            ),
+            ProjectAction::List => ("project.list", json!({})),
+        },
+        Commands::Worktree { action } => match action {
+            WorktreeAction::Create {
+                project_id,
+                branch,
+                path,
+                base,
+            } => (
+                "worktree.create",
+                json!({
+                    "project_id": project_id,
+                    "branch": branch,
+                    "checkout_path": path,
+                    "base_ref": base,
+                }),
+            ),
+            WorktreeAction::List { project_id } => {
+                ("worktree.list", json!({ "project_id": project_id }))
+            }
+            WorktreeAction::Archive { id, wsl_distro } => (
+                "worktree.archive",
+                json!({ "id": id, "wsl_distro": wsl_distro }),
+            ),
+            WorktreeAction::Remove { id, force } => {
+                ("worktree.remove", json!({ "id": id, "force": force }))
+            }
+        },
+        Commands::Pty { action } => match action {
+            PtyAction::Spawn {
+                cwd,
+                shell,
+                worktree_id,
+            } => (
+                "pty.spawn",
+                json!({ "cwd": cwd, "shell": shell, "worktree_id": worktree_id }),
+            ),
+            PtyAction::Write { id, data } => ("pty.write", json!({ "id": id, "data": data })),
+            PtyAction::Snapshot { id } => ("pty.snapshot", json!({ "id": id })),
+            PtyAction::List => ("pty.list", json!({})),
+            PtyAction::Kill { id } => ("pty.kill", json!({ "id": id })),
+        },
+        Commands::Vault { action } => match action {
+            VaultAction::Search {
+                query,
+                project_id,
+                limit,
+                cursor,
+            } => (
+                "vault.search",
+                json!({ "query": query, "project_id": project_id, "limit": limit, "cursor": cursor }),
+            ),
+        },
+        Commands::Brief { dispatch_id, nonce } => (
+            "dispatch.fetch_brief",
+            json!({ "dispatch_id": dispatch_id, "nonce": nonce }),
+        ),
+        Commands::Insights { action } => match action {
+            InsightsAction::Distill { project_id, text } => (
+                "insights.distill",
+                json!({ "project_id": project_id, "text": text }),
+            ),
+            InsightsAction::Query {
+                query,
+                project_id,
+                max_tokens,
+            } => (
+                "insights.query",
+                json!({ "query": query, "project_id": project_id, "max_tokens": max_tokens }),
+            ),
+        },
+        Commands::Session { action } => match action {
+            SessionAction::Start {
+                project_id,
+                worktree_id,
+                agent,
+                permission_mode,
+            } => (
+                "session.start",
+                json!({
+                    "project_id": project_id,
+                    "worktree_id": worktree_id,
+                    "agent": agent,
+                    "permission_mode": permission_mode,
+                }),
+            ),
+            SessionAction::Prompt { session_id, text } => (
+                "session.prompt",
+                json!({ "session_id": session_id, "text": text }),
+            ),
+            SessionAction::List { worktree_id } => {
+                ("session.list", json!({ "worktree_id": worktree_id }))
+            }
+            SessionAction::Events {
+                session_id,
+                since_seq,
+            } => (
+                "session.events",
+                json!({ "session_id": session_id, "since_seq": since_seq }),
+            ),
+            SessionAction::Checkpoints { session_id } => {
+                ("session.checkpoints", json!({ "session_id": session_id }))
+            }
+            SessionAction::Close { session_id } => {
+                ("session.close", json!({ "session_id": session_id }))
+            }
+        },
+    };
+
+    let result = call_daemon(&endpoint, method, params).await?;
+    println!("{}", serde_json::to_string_pretty(&result)?);
+    Ok(())
+}

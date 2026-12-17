@@ -1,0 +1,122 @@
+use orca_protocol::{AgentKind, PermissionMode};
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SteeringMode {
+    Inject,
+    Queue,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InstructionsDelivery {
+    EachStart,
+    SessionInit,
+}
+
+#[derive(Debug, Clone)]
+pub struct AcpProviderProfile {
+    pub agent: AgentKind,
+    pub binary: &'static str,
+    pub base_args: &'static [&'static str],
+    pub steering: SteeringMode,
+    pub instructions_delivery: InstructionsDelivery,
+    pub extra_scrub_keys: &'static [&'static str],
+    pub compaction_custom_instructions: bool,
+    pub compaction_usage_is_stale: bool,
+}
+
+impl AcpProviderProfile {
+    pub fn build_spawn_args(
+        &self,
+        permission_mode: PermissionMode,
+        additional_dirs: &[PathBuf],
+    ) -> Vec<String> {
+        let mut args: Vec<String> = self.base_args.iter().map(|s| (*s).to_string()).collect();
+        if self.agent == AgentKind::Antigravity && permission_mode == PermissionMode::FullAccess {
+            args.push("--yolo".into());
+        }
+        for dir in additional_dirs {
+            args.push("--add-dir".into());
+            args.push(dir.to_string_lossy().into_owned());
+        }
+        args
+    }
+
+    pub fn extra_spawn_env(&self, skill_dirs: &[PathBuf]) -> BTreeMap<String, String> {
+        let mut env = BTreeMap::new();
+        match self.agent {
+            AgentKind::Copilot => {
+                if !skill_dirs.is_empty() {
+                    let joined = skill_dirs
+                        .iter()
+                        .map(|p| p.to_string_lossy().into_owned())
+                        .collect::<Vec<_>>()
+                        .join(",");
+                    env.insert("COPILOT_SKILLS_DIRS".into(), joined);
+                }
+            }
+            AgentKind::Antigravity => {
+                env.insert("AGY_CLI_DISABLE_AUTO_UPDATE".into(), "true".into());
+            }
+        }
+        env
+    }
+
+    pub fn permission_config_option(&self, mode: PermissionMode) -> Option<(&'static str, &'static str)> {
+        match self.agent {
+            AgentKind::Copilot => {
+                let val = match mode {
+                    PermissionMode::Ask => "off",
+                    PermissionMode::AcceptEdits | PermissionMode::Auto => "auto",
+                    PermissionMode::FullAccess => "on",
+                };
+                Some(("allow_all", val))
+            }
+            AgentKind::Antigravity => {
+                let val = match mode {
+                    PermissionMode::Ask => "ask",
+                    PermissionMode::AcceptEdits => "accept-edits",
+                    PermissionMode::Auto | PermissionMode::FullAccess => "auto",
+                };
+                Some(("permission_mode", val))
+            }
+        }
+    }
+
+    /// Antigravity prefixes subagent `toolCallId`s with `<childUuid>:`.
+    pub fn extract_child_agent_id(&self, tool_call_id: &str) -> Option<String> {
+        if self.agent == AgentKind::Antigravity {
+            let (prefix, _rest) = tool_call_id.split_once(':')?;
+            if prefix.len() >= 8 {
+                return Some(prefix.to_string());
+            }
+        }
+        None
+    }
+}
+
+pub fn profile_for(agent: AgentKind) -> AcpProviderProfile {
+    match agent {
+        AgentKind::Copilot => AcpProviderProfile {
+            agent: AgentKind::Copilot,
+            binary: "copilot",
+            base_args: &["--acp"],
+            steering: SteeringMode::Queue,
+            instructions_delivery: InstructionsDelivery::EachStart,
+            extra_scrub_keys: &["COPILOT_ALLOW_ALL", "COPILOT_ASSISTED_APPROVAL"],
+            compaction_custom_instructions: true,
+            compaction_usage_is_stale: false,
+        },
+        AgentKind::Antigravity => AcpProviderProfile {
+            agent: AgentKind::Antigravity,
+            binary: "agy",
+            base_args: &["acp"],
+            steering: SteeringMode::Inject,
+            instructions_delivery: InstructionsDelivery::SessionInit,
+            extra_scrub_keys: &[],
+            compaction_custom_instructions: false,
+            compaction_usage_is_stale: true,
+        },
+    }
+}

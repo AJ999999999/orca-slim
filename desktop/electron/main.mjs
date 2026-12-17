@@ -1,0 +1,189 @@
+import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, shell } from 'electron'
+import { spawn } from 'node:child_process'
+import fs from 'node:fs'
+import net from 'node:net'
+import os from 'node:os'
+import path from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { DaemonConnection } from './daemon-connection.mjs'
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url))
+const isWin = process.platform === 'win32'
+const isMac = process.platform === 'darwin'
+const backgroundLaunch = process.env.ORCA_BACKGROUND_LAUNCH === '1'
+const endpoint =
+  process.env.ORCA_SLIM_RPC_ENDPOINT ||
+  (isWin
+    ? '\\\\.\\pipe\\orca-slim-daemon'
+    : path.join(process.env.XDG_RUNTIME_DIR || os.tmpdir(), 'orca-slim-daemon.sock'))
+
+let daemonProc = null
+
+function findDaemonBinary() {
+  const exe = isWin ? 'orca-daemon.exe' : 'orca-daemon'
+  return (
+    [path.resolve(__dirname, '../../target/release', exe), path.resolve(__dirname, '../../target/debug', exe)].find(
+      (p) => fs.existsSync(p),
+    ) || exe
+  )
+}
+
+function broadcastEvent(method, params) {
+  for (const win of BrowserWindow.getAllWindows()) {
+    if (!win.isDestroyed()) win.webContents.send('orca:event', { method, params })
+  }
+}
+
+function spawnDaemonProcess() {
+  if (daemonProc && daemonProc.exitCode === null && !daemonProc.killed) return
+  const args = ['--endpoint', endpoint]
+  if (process.env.ORCA_SLIM_DATA_DIR) args.push('--data-dir', process.env.ORCA_SLIM_DATA_DIR)
+  daemonProc = spawn(findDaemonBinary(), args, { stdio: 'ignore', windowsHide: true })
+  daemonProc.once('exit', () => { daemonProc = null })
+}
+
+function probeDaemonOnce() {
+  return new Promise((resolve) => {
+    const sock = net.createConnection(endpoint)
+    let done = false
+    const finish = (ok) => { if (!done) { done = true; sock.destroy(); resolve(ok) } }
+    sock.setTimeout(500, () => finish(false))
+    sock.once('connect', () => finish(true))
+    sock.once('error', () => finish(false))
+  })
+}
+
+async function ensureDaemonRunning() {
+  if (await probeDaemonOnce()) return true
+  spawnDaemonProcess()
+  for (let i = 0; i < 30; i++) {
+    await new Promise((r) => setTimeout(r, 100))
+    if (await probeDaemonOnce()) return true
+  }
+  return false
+}
+
+const daemon = new DaemonConnection({ endpoint, ensureDaemonRunning, onEvent: broadcastEvent })
+
+function buildAppMenu() {
+  const runCmd = (id) => () => broadcastEvent('menu.command', { id })
+  const template = [
+    ...(isMac ? [{ role: 'appMenu' }] : []),
+    {
+      label: 'File',
+      submenu: [
+        { label: 'Open Project Folder...', accelerator: 'CmdOrCtrl+O', click: runCmd('workbench.openProjectFolder') },
+        { label: 'Workspace Settings...', accelerator: 'CmdOrCtrl+,', click: runCmd('workbench.openSettings') },
+        { type: 'separator' },
+        isMac ? { role: 'close' } : { role: 'quit' },
+      ],
+    },
+    { role: 'editMenu' },
+    {
+      label: 'View',
+      submenu: [
+        { label: 'Command Palette...', accelerator: 'CmdOrCtrl+K', click: runCmd('workbench.toggleCommandPalette') },
+        { type: 'separator' },
+        { label: 'Toggle Sidebar', accelerator: 'CmdOrCtrl+B', click: runCmd('workbench.toggleSidebar') },
+        { label: 'Toggle Terminal', accelerator: 'CmdOrCtrl+`', click: runCmd('workbench.toggleTerminal') },
+        { label: 'Toggle Diff Viewer', accelerator: 'CmdOrCtrl+Shift+D', click: runCmd('workbench.toggleDiff') },
+        { label: 'Toggle AI Vault', accelerator: 'CmdOrCtrl+Shift+V', click: runCmd('workbench.toggleVault') },
+        { type: 'separator' },
+        { role: 'reload' },
+        { role: 'toggleDevTools' },
+      ],
+    },
+    { role: 'windowMenu' },
+  ]
+  Menu.setApplicationMenu(Menu.buildFromTemplate(template))
+}
+
+function createWindow() {
+  const win = new BrowserWindow({
+    width: 1320,
+    height: 860,
+    show: !backgroundLaunch,
+    backgroundColor: '#0e1116',
+    title: 'Orca Slim',
+    webPreferences: {
+      preload: path.join(__dirname, 'preload.mjs'),
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: false,
+    },
+  })
+  win.webContents.setWindowOpenHandler(({ url }) => {
+    if (/^https?:\/\//i.test(url)) void shell.openExternal(url)
+    return { action: 'deny' }
+  })
+  win.webContents.on('did-finish-load', () => {
+    win.webContents.send('orca:event', { method: 'bridge.status', params: { state: daemon.state } })
+  })
+  if (process.env.VITE_DEV_SERVER_URL) win.loadURL(process.env.VITE_DEV_SERVER_URL)
+  else win.loadFile(path.join(__dirname, '../dist/index.html'))
+}
+
+ipcMain.handle('orca:rpc', (_event, method, params) => daemon.call(method, params))
+
+ipcMain.handle('orca:pickDirectory', async (event, opts = {}) => {
+  const win = BrowserWindow.fromWebContents(event.sender) ?? undefined
+  const res = await dialog.showOpenDialog(win, {
+    title: opts.title || 'Select Folder',
+    defaultPath: opts.defaultPath || undefined,
+    properties: ['openDirectory', 'createDirectory'],
+  })
+  return res.canceled ? null : (res.filePaths[0] ?? null)
+})
+
+ipcMain.handle('orca:pickFile', async (event, opts = {}) => {
+  const win = BrowserWindow.fromWebContents(event.sender) ?? undefined
+  const res = await dialog.showOpenDialog(win, {
+    title: opts.title || 'Select File',
+    defaultPath: opts.defaultPath || undefined,
+    filters: opts.filters || undefined,
+    properties: ['openFile'],
+  })
+  return res.canceled ? null : (res.filePaths[0] ?? null)
+})
+
+ipcMain.handle('orca:revealInExplorer', async (_event, targetPath) => {
+  if (!targetPath || typeof targetPath !== 'string') return false
+  if (fs.existsSync(targetPath) && fs.statSync(targetPath).isFile()) {
+    shell.showItemInFolder(targetPath)
+    return true
+  }
+  return (await shell.openPath(targetPath)) === ''
+})
+
+ipcMain.handle('orca:openExternal', async (_event, url) => {
+  if (typeof url === 'string' && /^https?:\/\//i.test(url)) {
+    await shell.openExternal(url)
+    return true
+  }
+  return false
+})
+
+ipcMain.handle('orca:copyText', (_event, text) => {
+  if (typeof text === 'string') clipboard.writeText(text)
+  return true
+})
+
+app.whenReady().then(async () => {
+  buildAppMenu()
+  await ensureDaemonRunning()
+  try { await daemon.connect() } catch { daemon.scheduleReconnect() }
+  createWindow()
+})
+
+app.on('activate', () => {
+  if (BrowserWindow.getAllWindows().length === 0) createWindow()
+})
+
+app.on('window-all-closed', async () => {
+  daemon.shuttingDown = true
+  if (daemonProc) {
+    try { await daemon.call('daemon.shutdown', {}, 1500) } catch { daemonProc?.kill() }
+  }
+  daemon.dispose()
+  if (!isMac) app.quit()
+})

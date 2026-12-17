@@ -1,0 +1,32 @@
+pub mod agy_brain;
+pub mod compaction;
+pub mod profiles;
+pub mod rewind;
+pub mod transport;
+
+pub use agy_brain::AgyBrainObserver;
+pub use compaction::{CompactionAction, CompactionConfig, IdleCompactionController};
+pub use profiles::{profile_for, AcpProviderProfile, InstructionsDelivery, SteeringMode};
+pub use rewind::RewindCheckpointService;
+pub use transport::{
+    AcpConfigChoice, AcpEvent, AcpLaunchOptions, AcpModelOption, AcpSessionCapabilities,
+    AcpTransportSession,
+};
+
+use thiserror::Error;
+
+#[derive(Debug, Error)]
+pub enum AcpError {
+    #[error("io error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("json error: {0}")]
+    Json(#[from] serde_json::Error),
+    #[error("acp protocol error: {0}")]
+    Protocol(String),
+    #[error("storage error: {0}")]
+    Storage(#[from] orca_storage::StorageError),
+    #[error("workspace error: {0}")]
+    Workspace(#[from] orca_workspace::WorkspaceError),
+}
+
+pub type AcpResult<T> = Result<T, AcpError>;

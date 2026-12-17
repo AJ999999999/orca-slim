@@ -1,0 +1,48 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/orca-protocol",
+    "crates/orca-storage",
+    "crates/orca-workspace",
+    "crates/orca-pty",
+    "crates/orca-context",
+    "crates/orca-acp",
+    "crates/orca-mcp",
+    "crates/orca-daemon",
+    "crates/orca-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+authors = ["Orca Slim Contributors"]
+
+[workspace.dependencies]
+anyhow = "1"
+chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4", features = ["derive"] }
+hex = "0.4"
+lz4_flex = "0.11"
+notify = "6"
+portable-pty = "0.8"
+rusqlite = { version = "0.32", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_yaml = "0.9"
+sha2 = "0.10"
+tempfile = "3"
+thiserror = "2"
+tokio = { version = "1", features = ["full"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+uuid = { version = "1", features = ["v4", "serde"] }
+vt100 = "0.15"
+
+orca-protocol = { path = "crates/orca-protocol" }
+orca-storage = { path = "crates/orca-storage" }
+orca-workspace = { path = "crates/orca-workspace" }
+orca-pty = { path = "crates/orca-pty" }
+orca-context = { path = "crates/orca-context" }
+orca-acp = { path = "crates/orca-acp" }
+orca-mcp = { path = "crates/orca-mcp" }

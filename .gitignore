@@ -1,0 +1,10 @@
+/target
+node_modules/
+desktop/dist/
+**/*.rs.bk
+*.db
+*.db-wal
+*.db-shm
+*.log
+.DS_Store
+Thumbs.db

@@ -1,0 +1,1171 @@
+use crate::compaction_loop::emit_compaction_state;
+use crate::dispatch_mcp::{resolve_mcp_servers_for_project, try_handle_mcp};
+use crate::events::EventBus;
+use crate::watchers::WorktreeWatcherRegistry;
+use chrono::Utc;
+use orca_acp::{
+    AcpEvent, AcpLaunchOptions, AcpTransportSession, AgyBrainObserver, CompactionAction,
+    IdleCompactionController, RewindCheckpointService,
+};
+use orca_context::{
+    build_immutable_kernel, compile_prompt_ir, distill_episode, load_skill_index,
+    resolve_project_config, CacheTier, PromptBlock, StructuredHandoffPacket, TrustLevel,
+};
+use orca_mcp::SharedMcpHost;
+use orca_protocol::{
+    AcpEventNotification, AcpPromptRequestNotification, AgentKind, AgentSessionRecord,
+    DaemonHealth, DaemonNotification, MailboxEventNotification, PermissionMode, ProjectConfig,
+    ProjectRecord, RpcRequest, RpcResponse, WorktreeKind, WorktreeRecord,
+};
+use orca_pty::{PtyHost, SpawnPtyOptions};
+use orca_storage::{CoreDb, IndexDb, InsightRecord};
+use orca_workspace::fs_ops::open_contained_regular_file;
+use orca_workspace::git_ops::{add_worktree, archive_linked_worktree, remove_worktree};
+use orca_workspace::materializer::{build_materialize_spec, materialize_worktree_content};
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use tokio::sync::{mpsc, Mutex, Notify};
+use uuid::Uuid;
+
+pub struct DaemonState {
+    pub endpoint: String,
+    pub core_db: CoreDb,
+    pub index_db: IndexDb,
+    pub pty_host: PtyHost,
+    pub active_sessions: Mutex<HashMap<String, Arc<AcpTransportSession>>>,
+    pub compaction: Mutex<IdleCompactionController>,
+    pub event_bus: EventBus,
+    pub mcp_host: SharedMcpHost,
+    pub pending_prompts: Mutex<HashMap<(String, String), AcpPromptRequestNotification>>,
+    pub brain_observers: Mutex<HashMap<String, AgyBrainObserver>>,
+    pub watchers: WorktreeWatcherRegistry,
+    pub hmac_secret: Vec<u8>,
+    pub shutdown: Arc<Notify>,
+}
+
+pub fn canonical_request_id_key(request_id: &Value) -> String {
+    match request_id {
+        Value::String(s) => s.clone(),
+        other => other.to_string(),
+    }
+}
+
+pub fn spawn_acp_event_pump(
+    state: Arc<DaemonState>,
+    session_id: String,
+    mut ev_rx: mpsc::UnboundedReceiver<AcpEvent>,
+) {
+    tokio::spawn(async move {
+        while let Some(ev) = ev_rx.recv().await {
+            let epoch = state
+                .core_db
+                .get_agent_session(&session_id)
+                .ok()
+                .flatten()
+                .map(|r| r.context_epoch)
+                .unwrap_or(1);
+
+            match &ev {
+                AcpEvent::RequestPrompt {
+                    request_id,
+                    method,
+                    params,
+                } => {
+                    let kind = if method.to_ascii_lowercase().contains("elicit") {
+                        "elicitation"
+                    } else {
+                        "permission"
+                    };
+                    let notif = AcpPromptRequestNotification {
+                        session_id: session_id.clone(),
+                        request_id: request_id.clone(),
+                        kind: kind.to_string(),
+                        method: method.clone(),
+                        params: params.clone(),
+                        created_at: Utc::now().timestamp_millis(),
+                    };
+                    let key = (session_id.clone(), canonical_request_id_key(request_id));
+                    state.pending_prompts.lock().await.insert(key, notif.clone());
+                    state
+                        .event_bus
+                        .publish(DaemonNotification::AcpPromptRequest(notif));
+                }
+                AcpEvent::UsageUpdate { usage } => {
+                    let now_ms = Utc::now().timestamp_millis();
+                    let action = {
+                        let mut comp = state.compaction.lock().await;
+                        comp.on_usage_observed(&session_id, usage, now_ms)
+                    };
+                    if let Ok(Some(mut rec)) = state.core_db.get_agent_session(&session_id) {
+                        rec.last_usage = Some(usage.clone());
+                        if let CompactionAction::Schedule { deadline_at_ms } = action {
+                            rec.compaction_deadline_at = Some(deadline_at_ms);
+                        }
+                        rec.updated_at = now_ms;
+                        let _ = state.core_db.upsert_agent_session(&rec);
+                    }
+                    if let CompactionAction::Schedule { deadline_at_ms } = action {
+                        emit_compaction_state(
+                            &state,
+                            &session_id,
+                            epoch,
+                            "scheduled",
+                            Some(deadline_at_ms),
+                        );
+                    }
+                }
+                _ => {}
+            }
+
+            if let Ok(payload) = serde_json::to_value(&ev) {
+                if let Ok(seq) = state.core_db.append_journal_event(
+                    &session_id,
+                    epoch,
+                    None,
+                    "acp.event",
+                    &payload,
+                    None,
+                ) {
+                    state
+                        .event_bus
+                        .publish(DaemonNotification::AcpEvent(AcpEventNotification {
+                            session_id: session_id.clone(),
+                            seq,
+                            epoch,
+                            turn_id: None,
+                            event: payload,
+                        }));
+                }
+            }
+        }
+    });
+}
+
+pub async fn handle_rpc(state: &Arc<DaemonState>, req: RpcRequest) -> RpcResponse {
+    let id = req.id.clone();
+    match dispatch_inner(state, &req.method, req.params).await {
+        Ok(val) => RpcResponse::ok(id, val),
+        Err((code, msg)) => RpcResponse::err(id, code, msg),
+    }
+}
+
+async fn dispatch_inner(
+    state: &Arc<DaemonState>,
+    method: &str,
+    params: Value,
+) -> Result<Value, (i32, String)> {
+    if let Some(mcp_res) = try_handle_mcp(state, method, params.clone()).await {
+        return mcp_res;
+    }
+
+    match method {
+        "daemon.health" => {
+            let health = DaemonHealth {
+                status: "ok".into(),
+                version: env!("CARGO_PKG_VERSION").into(),
+                pid: std::process::id(),
+                endpoint: state.endpoint.clone(),
+                active_ptys: state.pty_host.active_count(),
+                core_db_paused: state.core_db.is_paused(),
+            };
+            Ok(serde_json::to_value(health).map_err(internal)?)
+        }
+        "daemon.shutdown" => {
+            state.watchers.stop_all().await;
+            state.brain_observers.lock().await.clear();
+            state.mcp_host.stop_all().await;
+            state.shutdown.notify_waiters();
+            Ok(json!({ "shutting_down": true }))
+        }
+        "project.register" => {
+            let name = req_str(&params, "name")?;
+            let root_path = req_str(&params, "root_path")?;
+            let id = params
+                .get("id")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned)
+                .unwrap_or_else(|| Uuid::new_v4().to_string());
+            let now = Utc::now().timestamp_millis();
+            let project = ProjectRecord {
+                id: id.clone(),
+                name,
+                root_path: root_path.clone(),
+                config: ProjectConfig::default(),
+                updated_at: now,
+            };
+            state.core_db.upsert_project(&project).map_err(internal)?;
+
+            // Auto-register the project root as an immediately usable workspace/worktree.
+            let root_pb = PathBuf::from(&root_path);
+            let is_git = root_pb.join(".git").exists();
+            let detected_branch = if is_git {
+                orca_workspace::git_ops::run_git(&root_pb, &["rev-parse", "--abbrev-ref", "HEAD"])
+                    .ok()
+                    .filter(|b| !b.is_empty() && b != "HEAD")
+            } else {
+                None
+            };
+            let root_wt = WorktreeRecord {
+                id: format!("{id}::{root_path}"),
+                project_id: id,
+                kind: if is_git {
+                    WorktreeKind::GitWorktree
+                } else {
+                    WorktreeKind::Folder
+                },
+                path: root_path,
+                branch: detected_branch,
+                members: vec![],
+                archived_at: None,
+                created_at: now,
+            };
+            let _ = state.core_db.upsert_worktree(&root_wt);
+            if is_git {
+                state
+                    .watchers
+                    .watch_worktree(root_wt.id.clone(), root_pb, state.event_bus.clone())
+                    .await;
+            }
+
+            Ok(serde_json::to_value(project).map_err(internal)?)
+        }
+        "project.delete" => {
+            let id = req_str(&params, "id")?;
+            if let Ok(wts) = state.core_db.list_worktrees(Some(&id)) {
+                for wt in wts {
+                    state.watchers.unwatch_worktree(&wt.id).await;
+                }
+            }
+            let deleted = state.core_db.delete_project(&id).map_err(internal)?;
+            Ok(json!({ "deleted": deleted }))
+        }
+        "project.list" => {
+            let projects = state.core_db.list_projects().map_err(internal)?;
+            Ok(serde_json::to_value(projects).map_err(internal)?)
+        }
+        "worktree.create" => {
+            let project_id = req_str(&params, "project_id")?;
+            let branch = req_str(&params, "branch")?;
+            let checkout_path = PathBuf::from(req_str(&params, "checkout_path")?);
+            let base_ref = params.get("base_ref").and_then(Value::as_str);
+
+            let project = state
+                .core_db
+                .get_project(&project_id)
+                .map_err(internal)?
+                .ok_or_else(|| (-32004, format!("project not found: {project_id}")))?;
+            let repo_root = PathBuf::from(&project.root_path);
+
+            add_worktree(&repo_root, &checkout_path, &branch, base_ref).map_err(internal)?;
+
+            let mat_spec = match build_materialize_spec(
+                &repo_root,
+                &checkout_path,
+                project.config.symlink_paths.clone(),
+            ) {
+                Ok(spec) => spec,
+                Err(e) => {
+                    let _ = remove_worktree(&repo_root, &checkout_path, true);
+                    return Err(internal(e));
+                }
+            };
+            if let Err(e) = materialize_worktree_content(&repo_root, &checkout_path, &mat_spec) {
+                let _ = remove_worktree(&repo_root, &checkout_path, true);
+                return Err(internal(e));
+            }
+
+            let wt = WorktreeRecord {
+                id: format!("{}::{}", project.id, checkout_path.to_string_lossy()),
+                project_id: project.id,
+                kind: WorktreeKind::GitWorktree,
+                path: checkout_path.to_string_lossy().into_owned(),
+                branch: Some(branch),
+                members: vec![],
+                archived_at: None,
+                created_at: Utc::now().timestamp_millis(),
+            };
+            if let Err(e) = state.core_db.upsert_worktree(&wt) {
+                let _ = remove_worktree(&repo_root, &checkout_path, true);
+                return Err(internal(e));
+            }
+            state
+                .watchers
+                .watch_worktree(wt.id.clone(), checkout_path, state.event_bus.clone())
+                .await;
+            Ok(serde_json::to_value(wt).map_err(internal)?)
+        }
+        "worktree.list" => {
+            let project_id = params.get("project_id").and_then(Value::as_str);
+            let wts = state.core_db.list_worktrees(project_id).map_err(internal)?;
+            Ok(serde_json::to_value(wts).map_err(internal)?)
+        }
+        "worktree.archive" => {
+            let id = req_str(&params, "id")?;
+            let wsl_distro = params.get("wsl_distro").and_then(Value::as_str);
+            let wt = state
+                .core_db
+                .get_worktree(&id)
+                .map_err(internal)?
+                .ok_or_else(|| (-32004, format!("worktree not found: {id}")))?;
+            let proj = state
+                .core_db
+                .get_project(&wt.project_id)
+                .map_err(internal)?
+                .ok_or_else(|| (-32004, format!("project not found: {}", wt.project_id)))?;
+            archive_linked_worktree(
+                &PathBuf::from(&proj.root_path),
+                &PathBuf::from(&wt.path),
+                wsl_distro,
+            )
+            .map_err(internal)?;
+            let now = Utc::now().timestamp_millis();
+            state
+                .core_db
+                .mark_worktree_archived(&id, Some(now))
+                .map_err(internal)?;
+            state.watchers.unwatch_worktree(&id).await;
+            Ok(json!({ "archived": true, "archived_at": now }))
+        }
+        "worktree.remove" => {
+            let id = req_str(&params, "id")?;
+            let force = params
+                .get("force")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            state.watchers.unwatch_worktree(&id).await;
+            if let Some(wt) = state.core_db.get_worktree(&id).map_err(internal)? {
+                if wt.archived_at.is_none() && wt.kind == WorktreeKind::GitWorktree {
+                    if let Some(proj) = state.core_db.get_project(&wt.project_id).map_err(internal)?
+                    {
+                        let _ = remove_worktree(
+                            &PathBuf::from(&proj.root_path),
+                            &PathBuf::from(&wt.path),
+                            force,
+                        );
+                    }
+                }
+            }
+            let deleted = state.core_db.delete_worktree(&id).map_err(internal)?;
+            Ok(json!({ "deleted": deleted }))
+        }
+        "pty.spawn" => {
+            let cwd = PathBuf::from(req_str(&params, "cwd")?);
+            let worktree_id = params
+                .get("worktree_id")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned);
+            let shell = params
+                .get("shell")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned);
+            let cols = params.get("cols").and_then(Value::as_u64).unwrap_or(120) as u16;
+            let rows = params.get("rows").and_then(Value::as_u64).unwrap_or(32) as u16;
+            let info = state
+                .pty_host
+                .spawn(SpawnPtyOptions {
+                    worktree_id,
+                    cwd,
+                    shell,
+                    cols,
+                    rows,
+                })
+                .map_err(internal)?;
+            Ok(serde_json::to_value(info).map_err(internal)?)
+        }
+        "pty.write" => {
+            let id = req_str(&params, "id")?;
+            let data = req_str(&params, "data")?;
+            state
+                .pty_host
+                .write(&id, data.as_bytes())
+                .map_err(internal)?;
+            Ok(json!({ "ok": true }))
+        }
+        "pty.resize" => {
+            let id = req_str(&params, "id")?;
+            let cols = params.get("cols").and_then(Value::as_u64).unwrap_or(120) as u16;
+            let rows = params.get("rows").and_then(Value::as_u64).unwrap_or(32) as u16;
+            state.pty_host.resize(&id, cols, rows).map_err(internal)?;
+            Ok(json!({ "ok": true }))
+        }
+        "pty.snapshot" => {
+            let id = req_str(&params, "id")?;
+            let snap = state.pty_host.snapshot(&id).map_err(internal)?;
+            Ok(serde_json::to_value(snap).map_err(internal)?)
+        }
+        "pty.list" => {
+            let list = state.pty_host.list();
+            Ok(serde_json::to_value(list).map_err(internal)?)
+        }
+        "pty.kill" => {
+            let id = req_str(&params, "id")?;
+            let killed = state.pty_host.kill(&id).map_err(internal)?;
+            Ok(json!({ "killed": killed }))
+        }
+        "vault.search" => {
+            let query = req_str(&params, "query")?;
+            let project_id = params.get("project_id").and_then(Value::as_str);
+            let page_size = params.get("limit").and_then(Value::as_u64).unwrap_or(20) as usize;
+            let cursor = params.get("cursor").and_then(Value::as_str);
+            let page = state
+                .index_db
+                .search_vault_paged(&query, project_id, page_size, cursor)
+                .map_err(internal)?;
+            Ok(serde_json::to_value(page).map_err(internal)?)
+        }
+        "run.create" => {
+            let project_id = req_str(&params, "project_id")?;
+            let worktree_id = req_str(&params, "worktree_id")?;
+            let goal_text = req_str(&params, "goal")?;
+            let run = state
+                .core_db
+                .create_run(&project_id, &worktree_id, &goal_text)
+                .map_err(internal)?;
+            Ok(serde_json::to_value(run).map_err(internal)?)
+        }
+        "task.create" => {
+            let run_id = req_str(&params, "run_id")?;
+            let assigned_agent = req_str(&params, "assigned_agent")?;
+            let parent_task_id = params.get("parent_task_id").and_then(Value::as_str);
+            let spec = params.get("spec").cloned().unwrap_or_else(|| json!({}));
+            let task = state
+                .core_db
+                .create_task(&run_id, parent_task_id, &assigned_agent, &spec)
+                .map_err(internal)?;
+            Ok(serde_json::to_value(task).map_err(internal)?)
+        }
+        "dispatch.create" => {
+            let task_id = req_str(&params, "task_id")?;
+            let session_id = params.get("session_id").and_then(Value::as_str);
+            let run_id = params
+                .get("run_id")
+                .and_then(Value::as_str)
+                .unwrap_or(&task_id)
+                .to_string();
+            let handoff_packet = params
+                .get("handoff_packet")
+                .cloned()
+                .unwrap_or_else(|| json!({}));
+            let ttl_ms = params
+                .get("ttl_ms")
+                .and_then(Value::as_i64)
+                .unwrap_or(5 * 60 * 1000);
+            let created = state
+                .core_db
+                .create_dispatch(
+                    &task_id,
+                    session_id,
+                    &handoff_packet,
+                    &state.hmac_secret,
+                    ttl_ms,
+                )
+                .map_err(internal)?;
+            let created_val = serde_json::to_value(&created).map_err(internal)?;
+            state
+                .event_bus
+                .publish(DaemonNotification::MailboxEvent(MailboxEventNotification {
+                    run_id,
+                    seq: 0,
+                    from_session_id: session_id.map(ToOwned::to_owned),
+                    to_session_id: None,
+                    kind: "dispatch.created".into(),
+                    body: json!({ "dispatch_id": created.dispatch_id, "task_id": task_id }),
+                    created_at: Utc::now().timestamp_millis(),
+                }));
+            Ok(created_val)
+        }
+        "dispatch.fetch_brief" => {
+            let dispatch_id = req_str(&params, "dispatch_id")?;
+            let nonce = params.get("nonce").and_then(Value::as_str).unwrap_or("");
+            let now = Utc::now().timestamp_millis();
+            let brief = state
+                .core_db
+                .fetch_dispatch_brief(&dispatch_id, nonce, &state.hmac_secret, now)
+                .map_err(|e| match e {
+                    orca_storage::StorageError::Forbidden(msg) => (-32003, msg),
+                    other => internal(other),
+                })?;
+            let run_id = params
+                .get("run_id")
+                .and_then(Value::as_str)
+                .unwrap_or(&dispatch_id)
+                .to_string();
+            state
+                .event_bus
+                .publish(DaemonNotification::MailboxEvent(MailboxEventNotification {
+                    run_id,
+                    seq: 0,
+                    from_session_id: None,
+                    to_session_id: None,
+                    kind: "dispatch.brief_fetched".into(),
+                    body: json!({ "dispatch_id": dispatch_id }),
+                    created_at: now,
+                }));
+            Ok(serde_json::to_value(brief).map_err(internal)?)
+        }
+        "mailbox.post" => {
+            let run_id = req_str(&params, "run_id")?;
+            let kind = req_str(&params, "kind")?;
+            let from_session_id = params.get("from_session_id").and_then(Value::as_str);
+            let to_session_id = params.get("to_session_id").and_then(Value::as_str);
+            let body = params.get("body").cloned().unwrap_or_else(|| json!({}));
+            let msg = state
+                .core_db
+                .post_mailbox_message(&run_id, from_session_id, to_session_id, &kind, &body)
+                .map_err(internal)?;
+
+            state
+                .event_bus
+                .publish(DaemonNotification::MailboxEvent(MailboxEventNotification {
+                    run_id: msg.run_id.clone(),
+                    seq: msg.seq,
+                    from_session_id: msg.from_session_id.clone(),
+                    to_session_id: msg.to_session_id.clone(),
+                    kind: msg.kind.clone(),
+                    body: msg.body.clone(),
+                    created_at: msg.created_at,
+                }));
+
+            // Auto-distill durable insights on task settlement / decision gates.
+            if kind == "worker_done" || kind == "decision_gate" || kind == "handoff" {
+                if let (Some(project_id), Some(text)) = (
+                    params.get("project_id").and_then(Value::as_str),
+                    body.get("summary").and_then(Value::as_str),
+                ) {
+                    let now = Utc::now().timestamp_millis();
+                    for item in distill_episode(text) {
+                        let _ = state.index_db.insert_insight(&InsightRecord {
+                            id: Uuid::new_v4().to_string(),
+                            project_id: project_id.to_string(),
+                            worktree_id: params
+                                .get("worktree_id")
+                                .and_then(Value::as_str)
+                                .map(ToOwned::to_owned),
+                            session_id: from_session_id.map(ToOwned::to_owned),
+                            run_id: Some(run_id.clone()),
+                            kind: item.kind,
+                            summary: item.summary,
+                            entities: item.entities,
+                            token_cost: item.token_cost,
+                            created_at: now,
+                        });
+                    }
+                }
+            }
+            Ok(serde_json::to_value(msg).map_err(internal)?)
+        }
+        "mailbox.read" => {
+            let run_id = req_str(&params, "run_id")?;
+            let since_seq = params.get("since_seq").and_then(Value::as_i64).unwrap_or(0);
+            let msgs = state
+                .core_db
+                .read_mailbox_messages(&run_id, since_seq)
+                .map_err(internal)?;
+            Ok(serde_json::to_value(msgs).map_err(internal)?)
+        }
+        "insights.distill" => {
+            let project_id = req_str(&params, "project_id")?;
+            let text = req_str(&params, "text")?;
+            let worktree_id = params
+                .get("worktree_id")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned);
+            let session_id = params
+                .get("session_id")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned);
+            let run_id = params
+                .get("run_id")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned);
+            let now = Utc::now().timestamp_millis();
+            let mut stored = Vec::new();
+            for item in distill_episode(&text) {
+                let rec = InsightRecord {
+                    id: Uuid::new_v4().to_string(),
+                    project_id: project_id.clone(),
+                    worktree_id: worktree_id.clone(),
+                    session_id: session_id.clone(),
+                    run_id: run_id.clone(),
+                    kind: item.kind,
+                    summary: item.summary,
+                    entities: item.entities,
+                    token_cost: item.token_cost,
+                    created_at: now,
+                };
+                state.index_db.insert_insight(&rec).map_err(internal)?;
+                stored.push(rec);
+            }
+            Ok(serde_json::to_value(stored).map_err(internal)?)
+        }
+        "insights.query" => {
+            let query = params.get("query").and_then(Value::as_str);
+            let project_id = params.get("project_id").and_then(Value::as_str);
+            let max_tokens = params
+                .get("max_tokens")
+                .and_then(Value::as_i64)
+                .unwrap_or(2000);
+            let limit = params.get("limit").and_then(Value::as_u64).unwrap_or(20) as usize;
+            let items = state
+                .index_db
+                .query_insights(query, project_id, max_tokens, limit)
+                .map_err(internal)?;
+            Ok(serde_json::to_value(items).map_err(internal)?)
+        }
+        "session.start" => {
+            let project_id = req_str(&params, "project_id")?;
+            let worktree_id = req_str(&params, "worktree_id")?;
+            let agent_str = req_str(&params, "agent")?;
+            let agent = AgentKind::from_db(&agent_str).ok_or_else(|| {
+                (
+                    -32602,
+                    format!("unsupported agent (expected copilot|antigravity): {agent_str}"),
+                )
+            })?;
+            let perm_str = params
+                .get("permission_mode")
+                .and_then(Value::as_str)
+                .unwrap_or("auto");
+            let permission_mode = PermissionMode::from_db(perm_str)
+                .ok_or_else(|| (-32602, format!("invalid permission_mode: {perm_str}")))?;
+            let resume_native_id = params
+                .get("resume_native_id")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned);
+            let requested_model = params
+                .get("model")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned);
+            let requested_effort = params
+                .get("effort")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned);
+            let requested_context_window = params.get("context_window").and_then(Value::as_u64);
+
+            let project = state
+                .core_db
+                .get_project(&project_id)
+                .map_err(internal)?
+                .ok_or_else(|| (-32004, format!("project not found: {project_id}")))?;
+            let worktree = state
+                .core_db
+                .get_worktree(&worktree_id)
+                .map_err(internal)?
+                .ok_or_else(|| (-32004, format!("worktree not found: {worktree_id}")))?;
+
+            let wt_path = PathBuf::from(&worktree.path);
+            let resolved_cfg = resolve_project_config(None, None, None, Some(&project.config));
+
+            let mut blocks = vec![build_immutable_kernel(&project.name, &worktree.path)];
+            if let Some(ref instr_rel) = resolved_cfg.instructions_path {
+                if let Ok(content) =
+                    open_contained_regular_file(&wt_path, Path::new(instr_rel), 32 * 1024)
+                {
+                    blocks.push(PromptBlock {
+                        id: "project.instructions".into(),
+                        label: format!("Project Instructions ({instr_rel})"),
+                        trust: TrustLevel::UntrustedRepo,
+                        cache_tier: CacheTier::SessionStable,
+                        max_bytes: Some(32 * 1024),
+                        body: content,
+                    });
+                }
+            }
+            let skill_idx = load_skill_index(&[wt_path.clone()], &resolved_cfg.disabled_skills);
+            if !skill_idx.rendered.is_empty() {
+                blocks.push(PromptBlock {
+                    id: "project.skills".into(),
+                    label: "Available Project Skills".into(),
+                    trust: TrustLevel::UntrustedRepo,
+                    cache_tier: CacheTier::SessionStable,
+                    max_bytes: Some(12 * 1024),
+                    body: skill_idx.rendered,
+                });
+            }
+            let instructions_text = compile_prompt_ir(&blocks);
+            let mcp_servers = resolve_mcp_servers_for_project(state, &project.id).await;
+
+            let session_id = Uuid::new_v4().to_string();
+            let now = Utc::now().timestamp_millis();
+            let (ev_tx, ev_rx) = mpsc::unbounded_channel();
+
+            let acp = AcpTransportSession::start(
+                AcpLaunchOptions {
+                    session_id: session_id.clone(),
+                    agent,
+                    cwd: wt_path,
+                    additional_dirs: vec![],
+                    skill_dirs: vec![],
+                    permission_mode,
+                    model: requested_model.clone(),
+                    effort: requested_effort,
+                    context_window: requested_context_window,
+                    instructions_text: Some(instructions_text),
+                    resume_native_id,
+                    project_env: resolved_cfg.env_vars,
+                    mcp_servers,
+                    command_override: None,
+                },
+                ev_tx.clone(),
+            )
+            .await
+            .map_err(internal)?;
+
+            if agent == AgentKind::Antigravity {
+                if let Ok(Some(observer)) =
+                    AgyBrainObserver::start_default(acp.native_session_id.clone(), ev_tx)
+                {
+                    state
+                        .brain_observers
+                        .lock()
+                        .await
+                        .insert(session_id.clone(), observer);
+                }
+            }
+
+            let resolved_model = acp
+                .capabilities
+                .current_model
+                .clone()
+                .or(requested_model);
+            let initial_usage = acp
+                .capabilities
+                .current_context_window
+                .or(requested_context_window)
+                .map(|cw| orca_protocol::ContextUsage {
+                    context_window: Some(cw),
+                    ..Default::default()
+                });
+            let caps_json = serde_json::to_value(&acp.capabilities).map_err(internal)?;
+
+            let rec = AgentSessionRecord {
+                id: session_id.clone(),
+                project_id: project.id,
+                worktree_id: worktree.id,
+                agent_kind: agent,
+                native_session_id: Some(acp.native_session_id.clone()),
+                model: resolved_model,
+                permission_mode,
+                context_epoch: 1,
+                compaction_deadline_at: None,
+                last_usage: initial_usage,
+                status: "live".into(),
+                created_at: now,
+                updated_at: now,
+            };
+            state.core_db.upsert_agent_session(&rec).map_err(internal)?;
+            state
+                .active_sessions
+                .lock()
+                .await
+                .insert(session_id.clone(), acp);
+
+            spawn_acp_event_pump(Arc::clone(state), session_id, ev_rx);
+
+            let mut out = serde_json::to_value(rec).map_err(internal)?;
+            if let Some(obj) = out.as_object_mut() {
+                obj.insert("capabilities".into(), caps_json);
+            }
+            Ok(out)
+        }
+        "session.prompt" => {
+            let session_id = req_str(&params, "session_id")?;
+            let text = req_str(&params, "text")?;
+            let turn_id = Uuid::new_v4().to_string();
+
+            let rec = state
+                .core_db
+                .get_agent_session(&session_id)
+                .map_err(internal)?
+                .ok_or_else(|| (-32004, format!("session not found: {session_id}")))?;
+            if let Some(wt) = state
+                .core_db
+                .get_worktree(&rec.worktree_id)
+                .map_err(internal)?
+            {
+                let _ = RewindCheckpointService::capture(
+                    &state.core_db,
+                    &session_id,
+                    &wt.id,
+                    Path::new(&wt.path),
+                    &turn_id,
+                );
+            }
+
+            {
+                let mut comp = state.compaction.lock().await;
+                comp.on_turn_start(&session_id, &turn_id);
+            }
+            let _ = state.core_db.append_journal_event(
+                &session_id,
+                rec.context_epoch,
+                Some(&turn_id),
+                "user.prompt",
+                &json!({ "text": text }),
+                None,
+            );
+
+            let acp = state
+                .active_sessions
+                .lock()
+                .await
+                .get(&session_id)
+                .cloned()
+                .ok_or_else(|| (-32004, format!("session not live: {session_id}")))?;
+            let result = acp.prompt(&text).await.map_err(internal)?;
+
+            {
+                let mut comp = state.compaction.lock().await;
+                comp.on_turn_end(&session_id, &turn_id);
+            }
+            Ok(json!({ "turn_id": turn_id, "result": result }))
+        }
+        "session.reply" => {
+            let session_id = req_str(&params, "session_id")?;
+            let request_id = params
+                .get("request_id")
+                .cloned()
+                .ok_or_else(|| (-32602, "missing required parameter: request_id".into()))?;
+            let decision = params.get("decision").and_then(Value::as_str);
+            let form_values = params.get("form_values").cloned();
+            let raw_result = params.get("raw_result").cloned();
+
+            let key = (session_id.clone(), canonical_request_id_key(&request_id));
+            let pending = state
+                .pending_prompts
+                .lock()
+                .await
+                .remove(&key)
+                .ok_or_else(|| {
+                    (
+                        -32004,
+                        format!("no pending prompt for session {session_id} request {request_id}"),
+                    )
+                })?;
+
+            let acp = state
+                .active_sessions
+                .lock()
+                .await
+                .get(&session_id)
+                .cloned()
+                .ok_or_else(|| (-32004, format!("session not live: {session_id}")))?;
+
+            if decision == Some("deny") && raw_result.is_none() && pending.kind == "elicitation" {
+                acp.reply_prompt_error(request_id.clone(), -32001, "user denied elicitation")
+                    .await
+                    .map_err(internal)?;
+            } else {
+                let result_payload = if let Some(raw) = raw_result {
+                    raw
+                } else {
+                    let mut obj = serde_json::Map::new();
+                    if let Some(d) = decision {
+                        obj.insert("decision".into(), json!(d));
+                    }
+                    if let Some(fv) = form_values.clone() {
+                        obj.insert("formValues".into(), fv);
+                    }
+                    Value::Object(obj)
+                };
+                acp.reply_prompt(request_id.clone(), result_payload)
+                    .await
+                    .map_err(internal)?;
+            }
+
+            let epoch = state
+                .core_db
+                .get_agent_session(&session_id)
+                .ok()
+                .flatten()
+                .map(|r| r.context_epoch)
+                .unwrap_or(1);
+            let _ = state.core_db.append_journal_event(
+                &session_id,
+                epoch,
+                None,
+                "user.reply",
+                &json!({
+                    "request_id": request_id,
+                    "kind": pending.kind,
+                    "decision": decision,
+                    "form_values": form_values,
+                }),
+                None,
+            );
+            Ok(json!({ "replied": true, "request_id": request_id }))
+        }
+        "session.cancel" => {
+            let session_id = req_str(&params, "session_id")?;
+            let acp = state
+                .active_sessions
+                .lock()
+                .await
+                .get(&session_id)
+                .cloned()
+                .ok_or_else(|| (-32004, format!("session not live: {session_id}")))?;
+            acp.cancel().await.map_err(internal)?;
+            state
+                .pending_prompts
+                .lock()
+                .await
+                .retain(|(sid, _), _| sid != &session_id);
+            Ok(json!({ "cancelled": true }))
+        }
+        "session.set_option" => {
+            let session_id = req_str(&params, "session_id")?;
+            let config_id = req_str(&params, "config_id")?;
+            let value = params
+                .get("value")
+                .cloned()
+                .ok_or_else(|| (-32602, "missing required parameter: value".into()))?;
+
+            let acp = state
+                .active_sessions
+                .lock()
+                .await
+                .get(&session_id)
+                .cloned()
+                .ok_or_else(|| (-32004, format!("session not live: {session_id}")))?;
+            let resolved_config_id = if config_id == "effort" || config_id == "reasoning_effort" {
+                acp.capabilities
+                    .effort_config_id
+                    .clone()
+                    .unwrap_or(config_id.clone())
+            } else if config_id == "context_window" {
+                acp.capabilities
+                    .context_window_config_id
+                    .clone()
+                    .unwrap_or(config_id.clone())
+            } else {
+                config_id.clone()
+            };
+            let acp_result = acp
+                .set_config_option(&resolved_config_id, value.clone())
+                .await
+                .map_err(internal)?;
+
+            if let Ok(Some(mut rec)) = state.core_db.get_agent_session(&session_id) {
+                let mut changed = false;
+                if config_id == "model" {
+                    rec.model = value.as_str().map(ToOwned::to_owned);
+                    changed = true;
+                } else if config_id == "context_window" {
+                    if let Some(cw) = value
+                        .as_u64()
+                        .or_else(|| value.as_str().and_then(|s| s.parse::<u64>().ok()))
+                    {
+                        let mut usage = rec.last_usage.unwrap_or_default();
+                        usage.context_window = Some(cw);
+                        rec.last_usage = Some(usage);
+                        changed = true;
+                    }
+                } else if config_id == "permission_mode" || config_id == "allow_all" {
+                    if let Some(s) = value.as_str() {
+                        let mapped = PermissionMode::from_db(s).or_else(|| match s {
+                            "off" => Some(PermissionMode::Ask),
+                            "on" => Some(PermissionMode::FullAccess),
+                            _ => None,
+                        });
+                        if let Some(pm) = mapped {
+                            rec.permission_mode = pm;
+                            changed = true;
+                        }
+                    }
+                }
+                if changed {
+                    rec.updated_at = Utc::now().timestamp_millis();
+                    let _ = state.core_db.upsert_agent_session(&rec);
+                }
+            }
+
+            Ok(json!({ "ok": true, "result": acp_result }))
+        }
+        "session.compact" => {
+            let session_id = req_str(&params, "session_id")?;
+            let instructions = params.get("instructions").and_then(Value::as_str);
+            let auto_compact_disabled = params.get("auto_compact_disabled").and_then(Value::as_bool);
+
+            let mut rec = state
+                .core_db
+                .get_agent_session(&session_id)
+                .map_err(internal)?
+                .ok_or_else(|| (-32004, format!("session not found: {session_id}")))?;
+
+            if let Some(disabled) = auto_compact_disabled {
+                state
+                    .compaction
+                    .lock()
+                    .await
+                    .set_auto_compact_disabled(&session_id, disabled);
+                if disabled {
+                    rec.compaction_deadline_at = None;
+                    rec.updated_at = Utc::now().timestamp_millis();
+                    state.core_db.upsert_agent_session(&rec).map_err(internal)?;
+                }
+                if instructions.is_none()
+                    && !params
+                        .get("force")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false)
+                {
+                    return Ok(json!({
+                        "session_id": session_id,
+                        "auto_compact_disabled": disabled,
+                        "context_epoch": rec.context_epoch,
+                    }));
+                }
+            }
+
+            emit_compaction_state(state, &session_id, rec.context_epoch, "running", None);
+
+            let acp_result =
+                if let Some(acp) = state.active_sessions.lock().await.get(&session_id).cloned() {
+                    Some(acp.compact(instructions).await.map_err(internal)?)
+                } else {
+                    None
+                };
+
+            rec.context_epoch += 1;
+            rec.compaction_deadline_at = None;
+            rec.updated_at = Utc::now().timestamp_millis();
+            state.core_db.upsert_agent_session(&rec).map_err(internal)?;
+
+            emit_compaction_state(state, &session_id, rec.context_epoch, "completed", None);
+
+            Ok(json!({
+                "session_id": session_id,
+                "context_epoch": rec.context_epoch,
+                "result": acp_result,
+            }))
+        }
+        "session.pending_prompts" => {
+            let filter_sid = params.get("session_id").and_then(Value::as_str);
+            let prompts: Vec<AcpPromptRequestNotification> = state
+                .pending_prompts
+                .lock()
+                .await
+                .values()
+                .filter(|p| filter_sid.map_or(true, |sid| p.session_id == sid))
+                .cloned()
+                .collect();
+            Ok(serde_json::to_value(prompts).map_err(internal)?)
+        }
+        "session.list" => {
+            let worktree_id = params.get("worktree_id").and_then(Value::as_str);
+            let sessions = state
+                .core_db
+                .list_agent_sessions(worktree_id)
+                .map_err(internal)?;
+            Ok(serde_json::to_value(sessions).map_err(internal)?)
+        }
+        "session.events" => {
+            let session_id = req_str(&params, "session_id")?;
+            let since_seq = params.get("since_seq").and_then(Value::as_i64).unwrap_or(0);
+            let events = state
+                .core_db
+                .list_journal_events(&session_id, since_seq)
+                .map_err(internal)?;
+            Ok(serde_json::to_value(events).map_err(internal)?)
+        }
+        "session.checkpoints" => {
+            let session_id = req_str(&params, "session_id")?;
+            let cps = RewindCheckpointService::list(&state.core_db, &session_id)
+                .map_err(internal)?;
+            Ok(serde_json::to_value(cps).map_err(internal)?)
+        }
+        "session.capabilities" => {
+            let session_id = req_str(&params, "session_id")?;
+            let caps = state
+                .active_sessions
+                .lock()
+                .await
+                .get(&session_id)
+                .map(|acp| acp.capabilities.clone());
+            Ok(serde_json::to_value(caps).map_err(internal)?)
+        }
+        "session.close" => {
+            let session_id = req_str(&params, "session_id")?;
+            let delete_record = params
+                .get("delete")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            state.brain_observers.lock().await.remove(&session_id);
+            state
+                .pending_prompts
+                .lock()
+                .await
+                .retain(|(sid, _), _| sid != &session_id);
+            let removed = state.active_sessions.lock().await.remove(&session_id);
+            let was_live = removed.is_some();
+            if let Some(acp) = removed {
+                let _ = acp.close().await;
+            }
+            if delete_record {
+                let deleted = state
+                    .core_db
+                    .delete_agent_session(&session_id)
+                    .map_err(internal)?;
+                Ok(json!({ "closed": was_live, "deleted": deleted }))
+            } else {
+                if let Ok(Some(mut rec)) = state.core_db.get_agent_session(&session_id) {
+                    rec.status = "closed".into();
+                    rec.updated_at = Utc::now().timestamp_millis();
+                    let _ = state.core_db.upsert_agent_session(&rec);
+                }
+                Ok(json!({ "closed": was_live, "deleted": false }))
+            }
+        }
+        "session.delete" => {
+            let session_id = req_str(&params, "session_id")?;
+            state.brain_observers.lock().await.remove(&session_id);
+            state
+                .pending_prompts
+                .lock()
+                .await
+                .retain(|(sid, _), _| sid != &session_id);
+            if let Some(acp) = state.active_sessions.lock().await.remove(&session_id) {
+                let _ = acp.close().await;
+            }
+            let deleted = state
+                .core_db
+                .delete_agent_session(&session_id)
+                .map_err(internal)?;
+            Ok(json!({ "deleted": deleted }))
+        }
+        "context.compile_handoff" => {
+            let pkt: StructuredHandoffPacket =
+                serde_json::from_value(params.clone()).map_err(internal)?;
+            let max_bytes = params
+                .get("max_recent_bytes")
+                .and_then(Value::as_u64)
+                .unwrap_or(16_384) as usize;
+            let compiled = pkt.compile(max_bytes);
+            Ok(json!({ "prompt": compiled }))
+        }
+        other => {
+            if let Some(git_res) = crate::dispatch_git::try_handle(state, other, params).await {
+                return git_res;
+            }
+            Err((-32601, format!("method not found: {other}")))
+        }
+    }
+}
+
+fn req_str(params: &Value, key: &str) -> Result<String, (i32, String)> {
+    params
+        .get(key)
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned)
+        .ok_or_else(|| (-32602, format!("missing required string parameter: {key}")))
+}
+
+fn internal(err: impl std::fmt::Display) -> (i32, String) {
+    (-32000, err.to_string())
+}

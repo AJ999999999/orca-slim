@@ -1,0 +1,114 @@
+mod compaction_loop;
+mod dispatch;
+mod dispatch_git;
+mod dispatch_mcp;
+mod events;
+mod server;
+mod watchers;
+
+use anyhow::Result;
+use clap::Parser;
+use dispatch::DaemonState;
+use events::EventBus;
+use watchers::WorktreeWatcherRegistry;
+use orca_acp::{CompactionConfig, IdleCompactionController};
+use orca_mcp::SharedMcpHost;
+use orca_protocol::{default_rpc_endpoint, DaemonNotification};
+use orca_pty::PtyHost;
+use orca_storage::{CoreDb, IndexDb};
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+use tokio::sync::{broadcast, Mutex, Notify};
+
+#[derive(Debug, Parser)]
+#[command(name = "orca-daemon", about = "Orca Slim single native core daemon")]
+struct Cli {
+    /// Directory for orca-core.db, orca-index.db, and scrollback/*.bin
+    #[arg(long)]
+    data_dir: Option<PathBuf>,
+
+    /// RPC endpoint (Windows Named Pipe or Unix Domain Socket)
+    #[arg(long)]
+    endpoint: Option<String>,
+}
+
+fn default_data_dir() -> PathBuf {
+    if let Ok(home) = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")) {
+        PathBuf::from(home).join(".orca-slim")
+    } else {
+        PathBuf::from(".orca-slim")
+    }
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| "orca_daemon=info".into()),
+        )
+        .init();
+
+    let cli = Cli::parse();
+    let data_dir = cli.data_dir.unwrap_or_else(default_data_dir);
+    let endpoint = cli.endpoint.unwrap_or_else(default_rpc_endpoint);
+
+    std::fs::create_dir_all(&data_dir)?;
+    let core_db = CoreDb::open(data_dir.join("orca-core.db"))?;
+    let index_db = IndexDb::open(data_dir.join("orca-index.db"))?;
+    let pty_host = PtyHost::new(data_dir.join("scrollback"));
+
+    let hmac_secret = format!(
+        "{}{}",
+        uuid::Uuid::new_v4().simple(),
+        uuid::Uuid::new_v4().simple()
+    )
+    .into_bytes();
+
+    let state = Arc::new(DaemonState {
+        endpoint,
+        core_db,
+        index_db,
+        pty_host,
+        active_sessions: Mutex::new(HashMap::new()),
+        compaction: Mutex::new(IdleCompactionController::new(CompactionConfig::default())),
+        event_bus: EventBus::new(),
+        mcp_host: SharedMcpHost::new(),
+        pending_prompts: Mutex::new(HashMap::new()),
+        brain_observers: Mutex::new(HashMap::new()),
+        watchers: WorktreeWatcherRegistry::new(),
+        hmac_secret,
+        shutdown: Arc::new(Notify::new()),
+    });
+
+    // Forward coalesced PTY output notifications to the global EventBus.
+    let pty_state = Arc::clone(&state);
+    tokio::spawn(async move {
+        let mut rx = pty_state.pty_host.subscribe_output();
+        loop {
+            tokio::select! {
+                _ = pty_state.shutdown.notified() => break,
+                res = rx.recv() => match res {
+                    Ok(ev) => {
+                        pty_state.event_bus.publish(DaemonNotification::PtyOutput(ev));
+                    }
+                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Closed) => break,
+                }
+            }
+        }
+    });
+
+    // Restore persisted idle-compaction deadlines and start the 5s ticker.
+    compaction_loop::restore_persisted_deadlines(&state).await;
+    compaction_loop::spawn_compaction_loop(Arc::clone(&state));
+
+    // Start debounced git watchers for all active registered worktrees.
+    state
+        .watchers
+        .watch_all_registered(&state.core_db, state.event_bus.clone())
+        .await;
+
+    server::run_rpc_server(state).await
+}

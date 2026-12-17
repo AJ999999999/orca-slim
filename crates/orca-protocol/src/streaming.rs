@@ -1,0 +1,204 @@
+use crate::RpcNotification;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::HashSet;
+
+pub const TOPIC_PTY_OUTPUT: &str = "pty.output";
+pub const TOPIC_ACP_EVENT: &str = "acp.event";
+pub const TOPIC_ACP_PROMPT_REQUEST: &str = "acp.prompt_request";
+pub const TOPIC_GIT_CHANGED: &str = "git.changed";
+pub const TOPIC_MAILBOX_EVENT: &str = "mailbox.event";
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubscriptionFilters {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pty_ids: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_ids: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_ids: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_ids: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubscribeParams {
+    #[serde(default)]
+    pub topics: Vec<String>,
+    #[serde(default)]
+    pub filters: SubscriptionFilters,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnsubscribeParams {
+    #[serde(default)]
+    pub topics: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PtyOutputNotification {
+    pub pty_id: String,
+    pub seq: u64,
+    pub data_b64: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub screen_text: Option<String>,
+    pub cols: u16,
+    pub rows: u16,
+    pub exited: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AcpEventNotification {
+    pub session_id: String,
+    pub seq: i64,
+    pub epoch: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub turn_id: Option<String>,
+    pub event: Value,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AcpPromptRequestNotification {
+    pub session_id: String,
+    pub request_id: Value,
+    /// `"permission"` | `"elicitation"`
+    pub kind: String,
+    pub method: String,
+    pub params: Value,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitChangedNotification {
+    pub worktree_id: String,
+    pub path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    pub dirty_count: usize,
+    pub ahead: u32,
+    pub behind: u32,
+    pub timestamp: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MailboxEventNotification {
+    pub run_id: String,
+    pub seq: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub from_session_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub to_session_id: Option<String>,
+    pub kind: String,
+    pub body: Value,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "topic", content = "payload")]
+pub enum DaemonNotification {
+    #[serde(rename = "pty.output")]
+    PtyOutput(PtyOutputNotification),
+    #[serde(rename = "acp.event")]
+    AcpEvent(AcpEventNotification),
+    #[serde(rename = "acp.prompt_request")]
+    AcpPromptRequest(AcpPromptRequestNotification),
+    #[serde(rename = "git.changed")]
+    GitChanged(GitChangedNotification),
+    #[serde(rename = "mailbox.event")]
+    MailboxEvent(MailboxEventNotification),
+}
+
+impl DaemonNotification {
+    pub fn topic(&self) -> &'static str {
+        match self {
+            Self::PtyOutput(_) => TOPIC_PTY_OUTPUT,
+            Self::AcpEvent(_) => TOPIC_ACP_EVENT,
+            Self::AcpPromptRequest(_) => TOPIC_ACP_PROMPT_REQUEST,
+            Self::GitChanged(_) => TOPIC_GIT_CHANGED,
+            Self::MailboxEvent(_) => TOPIC_MAILBOX_EVENT,
+        }
+    }
+
+    pub fn is_droppable(&self) -> bool {
+        matches!(self, Self::PtyOutput(_))
+    }
+
+    pub fn to_rpc_notification(&self) -> RpcNotification {
+        let params = match self {
+            Self::PtyOutput(p) => serde_json::to_value(p).unwrap_or(Value::Null),
+            Self::AcpEvent(p) => serde_json::to_value(p).unwrap_or(Value::Null),
+            Self::AcpPromptRequest(p) => serde_json::to_value(p).unwrap_or(Value::Null),
+            Self::GitChanged(p) => serde_json::to_value(p).unwrap_or(Value::Null),
+            Self::MailboxEvent(p) => serde_json::to_value(p).unwrap_or(Value::Null),
+        };
+        RpcNotification::new(self.topic(), params)
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct SubscriptionFilter {
+    pub topics: HashSet<String>,
+    pub filters: SubscriptionFilters,
+}
+
+impl SubscriptionFilter {
+    pub fn subscribe(&mut self, topics: Vec<String>, filters: SubscriptionFilters) {
+        for topic in topics {
+            self.topics.insert(topic);
+        }
+        if filters.pty_ids.is_some() {
+            self.filters.pty_ids = filters.pty_ids;
+        }
+        if filters.session_ids.is_some() {
+            self.filters.session_ids = filters.session_ids;
+        }
+        if filters.worktree_ids.is_some() {
+            self.filters.worktree_ids = filters.worktree_ids;
+        }
+        if filters.run_ids.is_some() {
+            self.filters.run_ids = filters.run_ids;
+        }
+    }
+
+    pub fn unsubscribe(&mut self, topics: &[String]) {
+        if topics.is_empty() {
+            self.topics.clear();
+            return;
+        }
+        for topic in topics {
+            self.topics.remove(topic);
+        }
+    }
+
+    pub fn active_topics(&self) -> Vec<String> {
+        let mut out: Vec<String> = self.topics.iter().cloned().collect();
+        out.sort();
+        out
+    }
+
+    pub fn matches(&self, notif: &DaemonNotification) -> bool {
+        if !self.topics.contains(notif.topic()) {
+            return false;
+        }
+        match notif {
+            DaemonNotification::PtyOutput(p) => match_opt(&self.filters.pty_ids, &p.pty_id),
+            DaemonNotification::AcpEvent(p) => match_opt(&self.filters.session_ids, &p.session_id),
+            DaemonNotification::AcpPromptRequest(p) => {
+                match_opt(&self.filters.session_ids, &p.session_id)
+            }
+            DaemonNotification::GitChanged(p) => {
+                match_opt(&self.filters.worktree_ids, &p.worktree_id)
+            }
+            DaemonNotification::MailboxEvent(p) => match_opt(&self.filters.run_ids, &p.run_id),
+        }
+    }
+}
+
+fn match_opt(allowed: &Option<Vec<String>>, id: &str) -> bool {
+    match allowed {
+        Some(list) if !list.is_empty() => list.iter().any(|x| x == id),
+        _ => true,
+    }
+}

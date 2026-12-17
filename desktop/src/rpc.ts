@@ -1,0 +1,481 @@
+export interface DaemonHealth {
+  status: string
+  version: string
+  pid: number
+  endpoint: string
+  active_ptys: number
+  core_db_paused: boolean
+}
+
+export type McpTransport = 'stdio' | 'http' | 'sse'
+
+export interface McpServerConfig {
+  id: string
+  name?: string | null
+  transport: McpTransport
+  command?: string | null
+  args: string[]
+  url?: string | null
+  env: Record<string, string>
+  headers: Record<string, string>
+  enabled: boolean
+  shared: boolean
+  extra_scrub_keys: string[]
+}
+
+export interface ProjectConfig {
+  env_vars: Record<string, string>
+  secret_connectors: Record<string, string>
+  symlink_paths: string[]
+  instructions_path?: string | null
+  disabled_skills: string[]
+  mcp_servers: McpServerConfig[]
+}
+
+export interface ProjectRecord {
+  id: string
+  name: string
+  root_path: string
+  config?: ProjectConfig
+  updated_at: number
+}
+
+export interface TaskFolderMemberRecord {
+  name: string
+  source_path: string
+  relative_path: string
+  is_git: boolean
+  branch: string | null
+}
+
+export interface TaskFolderMemberInput {
+  name: string
+  source_path: string
+  relative_path: string
+  is_git: boolean
+  branch?: string | null
+  base_ref?: string | null
+  symlink_paths?: string[]
+  shared_directories?: string[]
+  include_copies?: string[]
+  copy_budget_bytes?: number
+}
+
+export interface WorktreeRecord {
+  id: string
+  project_id: string
+  kind: 'git_worktree' | 'folder' | 'task_folder'
+  path: string
+  branch: string | null
+  members?: TaskFolderMemberRecord[]
+  archived_at: number | null
+  created_at: number
+}
+
+export type AgentKind = 'copilot' | 'antigravity'
+
+export type PermissionMode = 'ask' | 'accept-edits' | 'auto' | 'full-access'
+
+export interface ContextUsage {
+  used_tokens: number
+  context_window: number | null
+  cache_read_tokens: number
+  cache_write_tokens: number
+  auto_compact_at_tokens: number | null
+  cache_ttl_ms: number | null
+}
+
+export interface AgentSessionRecord {
+  id: string
+  project_id: string
+  worktree_id: string
+  agent_kind: AgentKind
+  native_session_id: string | null
+  model?: string | null
+  permission_mode: PermissionMode | string
+  context_epoch: number
+  compaction_deadline_at?: number | null
+  last_usage?: ContextUsage | null
+  status: string
+  created_at: number
+  updated_at: number
+}
+
+export interface JournalEventRecord {
+  seq: number
+  session_id: string
+  epoch: number
+  turn_id: string | null
+  event_type: string
+  payload: Record<string, unknown>
+  created_at: number
+}
+
+export interface RewindCheckpointRecord {
+  id: string
+  session_id: string
+  worktree_id: string
+  turn_id: string
+  git_tree_sha: string
+  created_at: number
+}
+
+export interface PtySessionInfo {
+  id: string
+  worktree_id: string | null
+  cwd: string
+  shell: string
+  cols: number
+  rows: number
+  exited: boolean
+  exit_code?: number | null
+  created_at: number
+}
+
+export interface PtySnapshot {
+  id: string
+  cols: number
+  rows: number
+  screen_text: string
+  raw_ansi_bytes: number
+  exited: boolean
+}
+
+export interface VaultHit {
+  message_id: number
+  session_id: string
+  project_id: string
+  role: string
+  snippet: string
+  created_at: number
+}
+
+export interface VaultPage {
+  hits: VaultHit[]
+  next_cursor: string | null
+  total_in_snapshot: number
+}
+
+export interface InsightRecord {
+  id: string
+  project_id: string
+  kind: 'decision' | 'failure_signature' | 'convention' | 'artifact'
+  summary: string
+  entities: string[]
+  token_cost: number
+  created_at: number
+}
+
+export interface GitFileStatus {
+  path: string
+  orig_path?: string | null
+  index_status: string
+  worktree_status: string
+}
+
+export interface GitStatusReport {
+  worktree_id: string
+  branch: string | null
+  head_sha: string | null
+  ahead: number
+  behind: number
+  staged: GitFileStatus[]
+  unstaged: GitFileStatus[]
+  untracked: string[]
+  conflicted: GitFileStatus[]
+}
+
+export interface GitDiffFile {
+  path: string
+  old_path?: string | null
+  additions: number
+  deletions: number
+  is_binary: boolean
+}
+
+export interface GitDiffResult {
+  files: GitDiffFile[]
+  raw_unified: string
+  truncated: boolean
+  base_ref?: string | null
+  merge_base_sha?: string | null
+}
+
+export interface HookTrustStatus {
+  found: boolean
+  trust_sha256: string | null
+  trusted: boolean
+  scripts: Record<string, unknown>
+  worktree: Record<string, unknown>
+}
+
+export interface HookRunResult {
+  hook: string
+  trust_sha256: string
+  exit_code: number
+  stdout: string
+  stderr: string
+  truncated: boolean
+  timed_out: boolean
+  duration_ms: number
+}
+
+export interface DiffCommentRecord {
+  id: string
+  worktree_id: string
+  file_path: string
+  side: 'old' | 'new'
+  line_number: number
+  end_line_number?: number | null
+  body: string
+  author: string
+  resolved: boolean
+  session_id?: string | null
+  created_at: number
+  updated_at: number
+}
+
+export interface AcpModelOption {
+  id: string
+  name: string
+  context_window?: number | null
+}
+
+export interface AcpConfigChoice {
+  value: string
+  label: string
+}
+
+export interface AcpSessionCapabilities {
+  current_model?: string | null
+  models: AcpModelOption[]
+  current_effort?: string | null
+  effort_options: AcpConfigChoice[]
+  effort_config_id?: string | null
+  current_context_window?: number | null
+  context_window_options: number[]
+  context_window_config_id?: string | null
+}
+
+export type AcpEvent =
+  | {
+      type: 'session_ready'
+      native_session_id: string
+      capabilities?: AcpSessionCapabilities
+    }
+  | { type: 'text_delta'; text: string }
+  | { type: 'thinking_delta'; text: string }
+  | {
+      type: 'tool_update'
+      call_id: string
+      name: string
+      status: string
+      child_agent_id: string | null
+      input?: unknown
+      output?: unknown
+      diff?: string | null
+    }
+  | { type: 'usage_update'; usage: ContextUsage }
+  | {
+      type: 'compaction_state'
+      phase: 'scheduled' | 'running' | 'completed' | 'released'
+      deadline_at_ms?: number | null
+      context_epoch: number
+    }
+  | {
+      type: 'child_session_event'
+      child_id: string
+      kind: 'artifact' | 'status' | 'step'
+      path?: string | null
+      summary: string
+    }
+  | {
+      type: 'request_prompt'
+      request_id: unknown
+      method: string
+      params: unknown
+    }
+  | { type: 'session_exit'; reason: string }
+
+export type NotificationTopic =
+  | 'pty.output'
+  | 'acp.event'
+  | 'acp.prompt_request'
+  | 'git.changed'
+  | 'mailbox.event'
+
+export interface SubscriptionFilters {
+  pty_ids?: string[]
+  session_ids?: string[]
+  worktree_ids?: string[]
+  run_ids?: string[]
+}
+
+export interface SubscriptionFilter {
+  topics: NotificationTopic[]
+  filters?: SubscriptionFilters
+}
+
+export type BridgeStatusState = 'connected' | 'reconnecting' | 'disconnected'
+
+export interface BridgeStatusNotification {
+  state: BridgeStatusState
+}
+
+export interface PtyOutputNotification {
+  pty_id: string
+  seq: number
+  data_b64: string
+  screen_text?: string | null
+  cols: number
+  rows: number
+  exited: boolean
+  exit_code?: number | null
+}
+
+export interface AcpEventNotification {
+  session_id: string
+  seq: number
+  epoch: number
+  turn_id?: string | null
+  event: AcpEvent
+}
+
+export interface PendingPromptRecord {
+  session_id: string
+  request_id: unknown
+  kind: 'permission' | 'elicitation'
+  method: string
+  params: unknown
+  created_at: number
+}
+
+export type AcpPromptRequestNotification = PendingPromptRecord
+
+export interface GitChangedNotification {
+  worktree_id: string
+  path: string
+  branch?: string | null
+  dirty_count: number
+  ahead: number
+  behind: number
+  timestamp: number
+}
+
+export interface MailboxEventNotification {
+  run_id: string
+  seq: number
+  from_session_id?: string | null
+  to_session_id?: string | null
+  kind: string
+  body: unknown
+  created_at: number
+}
+
+export interface MenuCommandNotification {
+  id: string
+}
+
+export type DaemonNotification =
+  | { method: 'bridge.status'; params: BridgeStatusNotification }
+  | { method: 'menu.command'; params: MenuCommandNotification }
+  | { method: 'pty.output'; params: PtyOutputNotification }
+  | { method: 'acp.event'; params: AcpEventNotification }
+  | { method: 'acp.prompt_request'; params: AcpPromptRequestNotification }
+  | { method: 'git.changed'; params: GitChangedNotification }
+  | { method: 'mailbox.event'; params: MailboxEventNotification }
+
+export interface DialogFilter {
+  name: string
+  extensions: string[]
+}
+
+declare global {
+  interface Window {
+    orca?: {
+      rpc: <T = unknown>(method: string, params?: Record<string, unknown>) => Promise<T>
+      onEvent: (cb: (event: DaemonNotification) => void) => () => void
+      pickDirectory: (opts?: { title?: string; defaultPath?: string }) => Promise<string | null>
+      pickFile: (opts?: {
+        title?: string
+        defaultPath?: string
+        filters?: DialogFilter[]
+      }) => Promise<string | null>
+      revealInExplorer: (targetPath: string) => Promise<boolean>
+      openExternal: (url: string) => Promise<boolean>
+      copyText: (text: string) => Promise<boolean>
+    }
+  }
+}
+
+export async function daemonRpc<T = unknown>(
+  method: string,
+  params: Record<string, unknown> = {},
+): Promise<T> {
+  if (!window.orca) {
+    throw new Error('Orca Electron bridge is not available (run inside Electron).')
+  }
+  return window.orca.rpc<T>(method, params)
+}
+
+export async function pickDirectory(opts?: {
+  title?: string
+  defaultPath?: string
+}): Promise<string | null> {
+  if (!window.orca?.pickDirectory) return null
+  return window.orca.pickDirectory(opts)
+}
+
+export async function pickFile(opts?: {
+  title?: string
+  defaultPath?: string
+  filters?: DialogFilter[]
+}): Promise<string | null> {
+  if (!window.orca?.pickFile) return null
+  return window.orca.pickFile(opts)
+}
+
+export async function revealInExplorer(targetPath: string): Promise<boolean> {
+  if (!window.orca?.revealInExplorer) return false
+  return window.orca.revealInExplorer(targetPath)
+}
+
+export async function copyToClipboard(text: string): Promise<boolean> {
+  if (window.orca?.copyText) return window.orca.copyText(text)
+  if (navigator.clipboard) {
+    await navigator.clipboard.writeText(text)
+    return true
+  }
+  return false
+}
+
+export function pathBasename(p: string): string {
+  const trimmed = p.replace(/[\\/]+$/, '')
+  const parts = trimmed.split(/[\\/]/)
+  return parts[parts.length - 1] || trimmed
+}
+
+export function pathParent(p: string): string {
+  const trimmed = p.replace(/[\\/]+$/, '')
+  const idx = Math.max(trimmed.lastIndexOf('\\'), trimmed.lastIndexOf('/'))
+  return idx > 0 ? trimmed.slice(0, idx) : trimmed
+}
+
+export function joinPath(base: string, ...segments: string[]): string {
+  const sep = base.includes('\\') ? '\\' : '/'
+  let out = base.replace(/[\\/]+$/, '')
+  for (const seg of segments) {
+    const clean = seg.replace(/^[\\/]+|[\\/]+$/g, '')
+    if (clean) out = `${out}${sep}${clean}`
+  }
+  return out
+}
+
+export function toRepoRelativePath(repoRoot: string, fullPath: string): string {
+  const normRoot = repoRoot.replace(/[\\/]+$/, '').replace(/\\/g, '/')
+  const normFull = fullPath.replace(/\\/g, '/')
+  if (normFull.toLowerCase().startsWith(`${normRoot.toLowerCase()}/`)) {
+    return normFull.slice(normRoot.length + 1)
+  }
+  return fullPath
+}

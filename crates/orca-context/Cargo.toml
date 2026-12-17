@@ -1,0 +1,14 @@
+[package]
+name = "orca-context"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+orca-protocol.workspace = true
+orca-workspace.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
