@@ -240,6 +240,12 @@ fn handle_work_item_claim(
         .unwrap_or(300_000);
     let now_ms = Utc::now().timestamp_millis();
 
+    if let Ok(reaped) = state.core_db.reap_expired_work_items(now_ms) {
+        for item in reaped {
+            emit_work_item_changed(state, &item, None);
+        }
+    }
+
     let claimed = state
         .core_db
         .claim_next_work_item(&owner_id, owner_bot, lease_ttl_ms, now_ms)
@@ -667,6 +673,34 @@ fn handle_eval_run(state: &Arc<DaemonState>, evals_root: &Path) -> Result<Value,
     let _ = state
         .index_db
         .set_cache("golden_eval:latest", &val, now_ms + 30 * 24 * 60 * 60 * 1000);
+
+    // Promote awaiting_eval model upgrade proposals when the eval suite passes cleanly.
+    if summary.total_cases > 0 && summary.failed_cases == 0 {
+        if let Ok(Some(cached)) = state.index_db.get_cache("model_upgrades:latest", now_ms) {
+            if let Ok(mut list) = serde_json::from_value::<Vec<ModelUpgradeProposal>>(cached) {
+                let mut changed = false;
+                for item in &mut list {
+                    if item.status == "awaiting_eval" {
+                        item.status = match item.policy {
+                            UpgradePolicy::AutoAfterEval => "auto_eligible".into(),
+                            UpgradePolicy::ProposeAfterEval => "ready_for_gate".into(),
+                            UpgradePolicy::Exact => "logged_only".into(),
+                        };
+                        changed = true;
+                    }
+                }
+                if changed {
+                    if let Ok(updated) = serde_json::to_value(list) {
+                        let _ = state.index_db.set_cache(
+                            "model_upgrades:latest",
+                            &updated,
+                            now_ms + 7 * 24 * 60 * 60 * 1000,
+                        );
+                    }
+                }
+            }
+        }
+    }
     Ok(val)
 }
 
@@ -985,7 +1019,7 @@ fn load_schedules_vec(state: &Arc<DaemonState>) -> Vec<Value> {
     let now_ms = Utc::now().timestamp_millis();
     state
         .index_db
-        .get_cache(BOT_SCHEDULES_CACHE_KEY, now_ms + 365 * 24 * 60 * 60 * 1000)
+        .get_cache(BOT_SCHEDULES_CACHE_KEY, now_ms)
         .ok()
         .flatten()
         .and_then(|v| v.as_array().cloned())
@@ -1841,5 +1875,90 @@ mod tests {
         .unwrap()
         .unwrap();
         assert_eq!(ok["id"], "child-app-1");
+    }
+
+    #[tokio::test]
+    async fn schedule_upsert_and_due_poll_enqueues_work_item() {
+        let dir = tempdir().unwrap();
+        let state = test_state(dir.path());
+        let config_root = dir.path().join("cfg");
+        let runs_root = dir.path().join("runs");
+        let evals_root = dir.path().join("evals");
+
+        let sched = try_handle_work_with_roots(
+            &state,
+            "bot.schedule_upsert",
+            json!({
+                "id": "sched-test-1",
+                "bot_id": "cos",
+                "label": "Daily check",
+                "interval_mins": 30,
+                "action": "poll_queue",
+                "enabled": true
+            }),
+            &config_root,
+            &runs_root,
+            &evals_root,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(sched["id"], "sched-test-1");
+
+        let loaded = load_schedules_vec(&state);
+        assert_eq!(loaded.len(), 1);
+
+        let now_ms = Utc::now().timestamp_millis();
+        let enqueued = run_due_bot_schedules(&state, now_ms);
+        assert_eq!(enqueued, 1);
+
+        // Immediately polling again must not re-enqueue before interval_mins elapses.
+        assert_eq!(run_due_bot_schedules(&state, now_ms + 5_000), 0);
+    }
+
+    #[tokio::test]
+    async fn eval_run_promotes_awaiting_eval_upgrade_to_ready_for_gate() {
+        let dir = tempdir().unwrap();
+        let state = test_state(dir.path());
+        let config_root = dir.path().join("cfg");
+        let runs_root = dir.path().join("runs");
+        let evals_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("evals");
+
+        let now_ms = Utc::now().timestamp_millis();
+        let proposal = json!([{
+            "bot_id": "cos",
+            "role": "drafter",
+            "family": "minimax",
+            "current_model": "minimax-m4",
+            "candidate_model": "minimax-m5",
+            "policy": "propose_after_eval",
+            "status": "awaiting_eval"
+        }]);
+        state
+            .index_db
+            .set_cache("model_upgrades:latest", &proposal, now_ms + 60_000)
+            .unwrap();
+
+        let _ = try_handle_work_with_roots(
+            &state,
+            "eval.run",
+            json!({}),
+            &config_root,
+            &runs_root,
+            &evals_root,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+
+        let cached = state
+            .index_db
+            .get_cache("model_upgrades:latest", now_ms)
+            .unwrap()
+            .unwrap();
+        assert_eq!(cached[0]["status"], "ready_for_gate");
     }
 }

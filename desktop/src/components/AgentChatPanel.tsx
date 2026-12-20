@@ -410,13 +410,20 @@ export function AgentChatPanel({ projectId, worktreeId }: Props) {
         <div className="acp-sessions-bar" role="tablist" aria-label="ACP sessions">
           {sessions.map((s) => {
             const isActive = s.id === activeSessionId
+            const isClosed = s.status === 'closed'
             return (
               <div
                 key={s.id}
                 role="tab"
                 aria-selected={isActive}
                 className={`acp-session-pill ${isActive ? 'active' : ''}`}
-                style={{ display: 'inline-flex', alignItems: 'center', gap: 6, cursor: 'pointer' }}
+                style={{
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  gap: 6,
+                  cursor: 'pointer',
+                  opacity: isClosed ? 0.65 : 1,
+                }}
                 onClick={() => void selectSession(s.id)}
               >
                 <span className={`acp-agent-dot ${s.agent_kind}`} />
@@ -425,17 +432,23 @@ export function AgentChatPanel({ projectId, worktreeId }: Props) {
                   {s.model || 'default'}
                 </span>
                 <span style={{ color: 'var(--muted-foreground)', opacity: 0.65, fontSize: 10 }}>
-                  e{s.context_epoch}
+                  {isClosed ? 'closed' : `e${s.context_epoch}`}
                 </span>
                 <button
                   type="button"
                   className="acp-btn acp-btn-ghost acp-btn-xs"
                   style={{ padding: '0 2px', marginLeft: 2 }}
-                  title="Close session (keeps journal history)"
-                  aria-label={`Close ${s.agent_kind} session`}
+                  title={isClosed ? 'Delete closed session history' : 'Close session (keeps journal history)'}
+                  aria-label={isClosed ? `Delete ${s.agent_kind} session` : `Close ${s.agent_kind} session`}
                   onClick={(e) => {
                     e.stopPropagation()
-                    void closeSession(s.id, false)
+                    if (isClosed) {
+                      if (window.confirm(`Permanently delete closed ${s.agent_kind} session and its journal history?`)) {
+                        void closeSession(s.id, true)
+                      }
+                    } else {
+                      void closeSession(s.id, false)
+                    }
                   }}
                 >
                   <X size={11} />
@@ -530,11 +543,27 @@ export function AgentChatPanel({ projectId, worktreeId }: Props) {
             type="button"
             className="acp-btn acp-btn-ghost acp-btn-xs"
             style={{ marginLeft: 'auto' }}
-            onClick={() => void closeSession(activeSession.id, false)}
-            title="Close session (keeps journal history)"
+            onClick={() => {
+              if (activeSession.status === 'closed') {
+                if (
+                  window.confirm(
+                    `Permanently delete closed ${activeSession.agent_kind} session and its journal history?`,
+                  )
+                ) {
+                  void closeSession(activeSession.id, true)
+                }
+              } else {
+                void closeSession(activeSession.id, false)
+              }
+            }}
+            title={
+              activeSession.status === 'closed'
+                ? 'Delete closed session history'
+                : 'Close session (keeps journal history)'
+            }
           >
             <X size={12} />
-            <span>Close</span>
+            <span>{activeSession.status === 'closed' ? 'Delete' : 'Close'}</span>
           </button>
         </div>
       )}

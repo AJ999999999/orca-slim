@@ -6,9 +6,9 @@ use crate::work_engine::{
 use chrono::Utc;
 use orca_acp::{AcpEvent, AcpLaunchOptions, AcpTransportSession};
 use orca_context::{
-    build_bot_kernel_blocks, compile_prompt_ir, BotRegistry, CacheTier, PromptBlock, TrustLevel,
+    build_bot_kernel_blocks, compile_prompt_ir, BotDefinition, BotRegistry, CacheTier, PromptBlock,
+    TrustLevel,
 };
-use orca_mcp::orca_work_tool_specs;
 use orca_protocol::{
     AgentKind, ClaimCheck, ClaimVerdict, CriticReport, DaemonNotification, DecisionGate,
     DecisionOption, DecisionSummary, EvalCheck, EvalReport, EvidenceRef, ModelPolicy, WorkItem,
@@ -35,6 +35,7 @@ const MAX_CAPTURED_OUTPUT_CHARS: usize = 32_000;
 pub struct AgentTurnRequest {
     pub session_id: String,
     pub agent: AgentKind,
+    pub project_id: Option<String>,
     pub cwd: PathBuf,
     pub instructions_text: String,
     pub prompt_text: String,
@@ -57,37 +58,26 @@ pub trait WorkAgentRunner: Send + Sync {
 }
 
 /// Production runner backed by `AcpTransportSession` (`copilot --acp` / `agy acp`).
-pub struct AcpWorkAgentRunner;
+/// Loads project MCP servers and auto-denies interactive `RequestPrompt` calls so headless
+/// bot execution stays read-only and never stalls on an unanswered approval prompt.
+pub struct AcpWorkAgentRunner {
+    pub state: Arc<DaemonState>,
+}
 
 impl WorkAgentRunner for AcpWorkAgentRunner {
     fn run_turn(
         &self,
         req: AgentTurnRequest,
     ) -> Pin<Box<dyn Future<Output = Result<AgentTurnOutput, String>> + Send + '_>> {
+        let state = Arc::clone(&self.state);
         Box::pin(async move {
             let started = Instant::now();
             let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
 
-            let reader = tokio::spawn(async move {
-                let mut text = String::new();
-                while let Some(ev) = ev_rx.recv().await {
-                    if let AcpEvent::TextDelta { text: chunk } = ev {
-                        if text.len() < MAX_CAPTURED_OUTPUT_CHARS {
-                            let remaining = MAX_CAPTURED_OUTPUT_CHARS - text.len();
-                            if chunk.len() <= remaining {
-                                text.push_str(&chunk);
-                            } else {
-                                let mut end = remaining;
-                                while !chunk.is_char_boundary(end) {
-                                    end -= 1;
-                                }
-                                text.push_str(&chunk[..end]);
-                            }
-                        }
-                    }
-                }
-                text
-            });
+            let mcp_servers = match req.project_id.as_deref() {
+                Some(pid) => crate::dispatch_mcp::resolve_mcp_servers_for_project(&state, pid).await,
+                None => Vec::new(),
+            };
 
             let sess = AcpTransportSession::start(
                 AcpLaunchOptions {
@@ -103,7 +93,7 @@ impl WorkAgentRunner for AcpWorkAgentRunner {
                     instructions_text: Some(req.instructions_text),
                     resume_native_id: None,
                     project_env: BTreeMap::new(),
-                    mcp_servers: vec![],
+                    mcp_servers,
                     require_pinned_model: req.require_pinned_model,
                     command_override: None,
                 },
@@ -111,6 +101,40 @@ impl WorkAgentRunner for AcpWorkAgentRunner {
             )
             .await
             .map_err(|e| format!("failed to start ACP session: {e}"))?;
+
+            let sess_reader = Arc::clone(&sess);
+            let reader = tokio::spawn(async move {
+                let mut text = String::new();
+                while let Some(ev) = ev_rx.recv().await {
+                    match ev {
+                        AcpEvent::TextDelta { text: chunk } => {
+                            if text.len() < MAX_CAPTURED_OUTPUT_CHARS {
+                                let remaining = MAX_CAPTURED_OUTPUT_CHARS - text.len();
+                                if chunk.len() <= remaining {
+                                    text.push_str(&chunk);
+                                } else {
+                                    let mut end = remaining;
+                                    while !chunk.is_char_boundary(end) {
+                                        end -= 1;
+                                    }
+                                    text.push_str(&chunk[..end]);
+                                }
+                            }
+                        }
+                        AcpEvent::RequestPrompt { request_id, .. } => {
+                            let _ = sess_reader
+                                .reply_prompt_error(
+                                    request_id,
+                                    -32001,
+                                    "headless work executor runs read-only and cannot prompt interactively",
+                                )
+                                .await;
+                        }
+                        _ => {}
+                    }
+                }
+                text
+            });
 
             let prompt_res = sess.prompt(&req.prompt_text).await;
             let _ = sess.close().await;
@@ -147,28 +171,72 @@ fn resolve_agent_kind(item: &WorkItem) -> AgentKind {
     AgentKind::Copilot
 }
 
-fn resolve_execution_cwd(state: &DaemonState, item: &WorkItem) -> Result<PathBuf, String> {
+fn resolve_execution_target(
+    state: &DaemonState,
+    item: &WorkItem,
+) -> Result<(Option<String>, PathBuf), String> {
     if let Some(wt_id) = item.payload.get("worktree_id").and_then(|v| v.as_str()) {
         if let Ok(Some(wt)) = state.core_db.get_worktree(wt_id) {
-            return Ok(PathBuf::from(wt.path));
+            return Ok((Some(wt.project_id), PathBuf::from(wt.path)));
         }
     }
     if let Some(proj_id) = item.payload.get("project_id").and_then(|v| v.as_str()) {
         if let Ok(Some(proj)) = state.core_db.get_project(proj_id) {
-            return Ok(PathBuf::from(proj.root_path));
+            return Ok((Some(proj.id), PathBuf::from(proj.root_path)));
         }
     }
     if let Ok(wts) = state.core_db.list_worktrees(None) {
         if let Some(wt) = wts.into_iter().find(|w| w.archived_at.is_none()) {
-            return Ok(PathBuf::from(wt.path));
+            return Ok((Some(wt.project_id), PathBuf::from(wt.path)));
         }
     }
     if let Ok(projects) = state.core_db.list_projects() {
         if let Some(proj) = projects.into_iter().next() {
-            return Ok(PathBuf::from(proj.root_path));
+            return Ok((Some(proj.id), PathBuf::from(proj.root_path)));
         }
     }
     Err("no registered project or worktree available for work item execution".into())
+}
+
+fn resolve_agent_provider(provider: Option<&str>, fallback: AgentKind) -> AgentKind {
+    match provider.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        Some("antigravity") | Some("agy") => AgentKind::Antigravity,
+        Some("copilot") => AgentKind::Copilot,
+        _ => fallback,
+    }
+}
+
+fn resolve_critic_policy(
+    bot: Option<&BotDefinition>,
+    fallback_agent: AgentKind,
+    fallback_model: Option<String>,
+    fallback_require_pin: bool,
+) -> (AgentKind, Option<String>, bool) {
+    if let Some(pipe) = bot.and_then(|b| b.review_pipeline.as_ref()) {
+        if pipe.enabled {
+            if let Some(step) = pipe
+                .steps
+                .iter()
+                .find(|s| !s.use_bot_model && s.role != "drafter")
+            {
+                let agent = resolve_agent_provider(step.provider.as_deref(), fallback_agent);
+                let model = step
+                    .pinned_model
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned)
+                    .or(fallback_model);
+                let require_pin = step
+                    .pinned_model
+                    .as_deref()
+                    .map(|s| !s.trim().is_empty())
+                    .unwrap_or(fallback_require_pin);
+                return (agent, model, require_pin);
+            }
+        }
+    }
+    (fallback_agent, fallback_model, fallback_require_pin)
 }
 
 fn resolve_model_policy(policy: Option<&ModelPolicy>) -> (Option<String>, bool) {
@@ -181,21 +249,6 @@ fn resolve_model_policy(policy: Option<&ModelPolicy>) -> (Option<String>, bool) 
     }
 }
 
-fn format_orca_work_contract_block() -> String {
-    let tools: Vec<String> = orca_work_tool_specs()
-        .into_iter()
-        .map(|s| {
-            format!(
-                "- `{}` ({}): {}",
-                s.name,
-                if s.read_only { "read-only" } else { "write" },
-                s.description
-            )
-        })
-        .collect();
-    format!("Available typed Orca work tools (via daemon RPC `work_tool.call`):\n{}", tools.join("\n"))
-}
-
 fn build_writer_prompt(item: &WorkItem) -> String {
     let user_prompt = item
         .payload
@@ -203,14 +256,13 @@ fn build_writer_prompt(item: &WorkItem) -> String {
         .and_then(|v| v.as_str())
         .unwrap_or(&item.title);
     format!(
-        "Work Item ID: {}\nApp: {} ({})\nLane: {}\nTitle: {}\n\nTask:\n{}\n\n{}\n\nProvide a concise, evidence-backed response summarizing your analysis, proposed changes or actions, and concrete verification steps.",
+        "Work Item ID: {}\nApp: {} ({})\nLane: {}\nTitle: {}\n\nTask:\n{}\n\nProvide a concise, evidence-backed response summarizing your analysis, proposed changes or actions, and concrete verification steps.",
         item.id,
         item.app_id,
         item.app_kind.as_str(),
         item.lane.as_str(),
         item.title,
         user_prompt,
-        format_orca_work_contract_block()
     )
 }
 
@@ -426,7 +478,8 @@ fn fail_or_requeue(
 }
 
 /// Executes a single already-claimed (`Leased`) work item through:
-/// `executing` -> `eval_running` -> `critic_review` -> `review_ready` (or bounce/failed).
+/// `executing` -> `eval_running` -> `critic_review` -> `review_ready` (or requeue/failed).
+/// Guarantees any unexpected error after claiming triggers `fail_or_requeue` so nothing stalls.
 pub async fn execute_claimed_work_item(
     state: &Arc<DaemonState>,
     runner: &dyn WorkAgentRunner,
@@ -435,37 +488,47 @@ pub async fn execute_claimed_work_item(
     item: WorkItem,
     now_ms: i64,
 ) -> Result<WorkItem, String> {
-    let registry = match BotRegistry::load(config_root) {
-        Ok(reg) => reg,
+    let item_id = item.id.clone();
+    match run_claimed_work_item_inner(state, runner, config_root, runs_root, item, now_ms).await {
+        Ok(done) => Ok(done),
         Err(err) => {
-            fail_or_requeue(state, &item, format!("bot registry load failed: {err}"), now_ms);
-            return Err(err);
-        }
-    };
-
-    let cwd = match resolve_execution_cwd(state, &item) {
-        Ok(path) => path,
-        Err(err) => {
-            fail_or_requeue(state, &item, err.clone(), now_ms);
-            return Err(err);
-        }
-    };
-
-    let writer_blocks =
-        match build_bot_kernel_blocks(&registry, item.owner_bot, Some(&item.app_id), false) {
-            Ok(b) => b,
-            Err(err) => {
-                fail_or_requeue(state, &item, format!("writer kernel build failed: {err}"), now_ms);
-                return Err(err);
+            if let Ok(Some(current)) = state.core_db.get_work_item(&item_id) {
+                let in_flight = matches!(
+                    current.state,
+                    WorkItemState::Leased
+                        | WorkItemState::Executing
+                        | WorkItemState::EvalRunning
+                        | WorkItemState::CriticReview
+                );
+                if in_flight && current.lease_owner.as_deref() == Some(EXECUTOR_OWNER_ID) {
+                    fail_or_requeue(state, &current, err.clone(), Utc::now().timestamp_millis());
+                }
             }
-        };
+            Err(err)
+        }
+    }
+}
+
+async fn run_claimed_work_item_inner(
+    state: &Arc<DaemonState>,
+    runner: &dyn WorkAgentRunner,
+    config_root: &Path,
+    runs_root: &Path,
+    item: WorkItem,
+    now_ms: i64,
+) -> Result<WorkItem, String> {
+    let registry = BotRegistry::load(config_root).map_err(|e| format!("bot registry load failed: {e}"))?;
+    let (project_id, cwd) = resolve_execution_target(state, &item)?;
+    let bot_def = registry.get_bot(item.owner_bot);
+
+    let writer_blocks = build_bot_kernel_blocks(&registry, item.owner_bot, Some(&item.app_id), false)
+        .map_err(|e| format!("writer kernel build failed: {e}"))?;
     let writer_instructions = compile_prompt_ir(&writer_blocks);
-    let (model, require_pinned_model) = resolve_model_policy(
-        registry
-            .get_bot(item.owner_bot)
-            .and_then(|b| b.model_policy.as_ref()),
-    );
-    let agent = resolve_agent_kind(&item);
+    let (writer_model, writer_require_pin) =
+        resolve_model_policy(bot_def.and_then(|b| b.model_policy.as_ref()));
+    let writer_agent = resolve_agent_kind(&item);
+    let (critic_agent, critic_model, critic_require_pin) =
+        resolve_critic_policy(bot_def, writer_agent, writer_model.clone(), writer_require_pin);
 
     // 1. Leased -> Executing
     let item = state
@@ -486,26 +549,19 @@ pub async fn execute_claimed_work_item(
     emit_work_item_changed(state, &item, None);
 
     let writer_session_id = format!("wi-writer-{}", Uuid::new_v4().simple());
-    let writer_out = match runner
+    let writer_out = runner
         .run_turn(AgentTurnRequest {
             session_id: writer_session_id.clone(),
-            agent,
+            agent: writer_agent,
+            project_id: project_id.clone(),
             cwd: cwd.clone(),
             instructions_text: writer_instructions,
             prompt_text: build_writer_prompt(&item),
-            model: model.clone(),
-            require_pinned_model,
+            model: writer_model,
+            require_pinned_model: writer_require_pin,
             is_critic: false,
         })
-        .await
-    {
-        Ok(out) => out,
-        Err(err) => {
-            let ts = Utc::now().timestamp_millis();
-            fail_or_requeue(state, &item, err.clone(), ts);
-            return Err(err);
-        }
-    };
+        .await?;
 
     // 2. Executing -> EvalRunning
     let eval_ts = Utc::now().timestamp_millis();
@@ -560,7 +616,6 @@ pub async fn execute_claimed_work_item(
         .map_err(|(_, msg)| msg)?;
 
     if !eval_report.passed {
-        fail_or_requeue(state, &item, eval_report.summary.clone(), eval_ts);
         return Err(eval_report.summary);
     }
 
@@ -582,36 +637,24 @@ pub async fn execute_claimed_work_item(
         })
         .map_err(|e| e.to_string())?;
 
-    let critic_blocks =
-        match build_bot_kernel_blocks(&registry, item.owner_bot, Some(&item.app_id), true) {
-            Ok(b) => b,
-            Err(err) => {
-                fail_or_requeue(state, &item, format!("critic kernel build failed: {err}"), critic_ts);
-                return Err(err);
-            }
-        };
+    let critic_blocks = build_bot_kernel_blocks(&registry, item.owner_bot, Some(&item.app_id), true)
+        .map_err(|e| format!("critic kernel build failed: {e}"))?;
     let critic_instructions = compile_prompt_ir(&critic_blocks);
     let critic_session_id = format!("wi-critic-{}", Uuid::new_v4().simple());
-    let critic_out = match runner
+    let critic_out = runner
         .run_turn(AgentTurnRequest {
             session_id: critic_session_id.clone(),
-            agent,
+            agent: critic_agent,
+            project_id,
             cwd,
             instructions_text: critic_instructions,
             prompt_text: build_critic_prompt(&item, &writer_out.text, &eval_report.summary),
-            model,
-            require_pinned_model,
+            model: critic_model,
+            require_pinned_model: critic_require_pin,
             is_critic: true,
         })
         .await
-    {
-        Ok(out) => out,
-        Err(err) => {
-            let ts = Utc::now().timestamp_millis();
-            fail_or_requeue(state, &item, format!("critic turn failed: {err}"), ts);
-            return Err(err);
-        }
-    };
+        .map_err(|e| format!("critic turn failed: {e}"))?;
 
     let done_ts = Utc::now().timestamp_millis();
     let critic_report = parse_critic_report(
@@ -718,8 +761,14 @@ pub async fn execute_claimed_work_item(
             Ok(ready)
         }
         Err((_, msg)) => {
+            // If critic wrong_count bounced the item to Executing while retries remain,
+            // requeue it cleanly so the executor loop picks up the retry right away.
             if let Ok(Some(current)) = state.core_db.get_work_item(&item.id) {
-                emit_work_item_changed(state, &current, None);
+                if current.state == WorkItemState::Executing && current.attempt < current.max_attempts {
+                    fail_or_requeue(state, &current, msg.clone(), done_ts);
+                } else {
+                    emit_work_item_changed(state, &current, None);
+                }
             }
             Err(msg)
         }
@@ -739,6 +788,11 @@ pub async fn drain_queued_work_items(
             break;
         }
         let now_ms = Utc::now().timestamp_millis();
+        if let Ok(reaped) = state.core_db.reap_expired_work_items(now_ms) {
+            for item in reaped {
+                emit_work_item_changed(state, &item, None);
+            }
+        }
         let claimed = match state.core_db.claim_next_work_item(
             EXECUTOR_OWNER_ID,
             None,
@@ -797,7 +851,9 @@ pub fn spawn_work_executor_loop(state: Arc<DaemonState>) {
     });
 
     tokio::spawn(async move {
-        let runner = AcpWorkAgentRunner;
+        let runner = AcpWorkAgentRunner {
+            state: Arc::clone(&state),
+        };
         // Attempt any work items that were already queued before restart.
         wake.notify_one();
         loop {
@@ -984,10 +1040,11 @@ mod tests {
         };
 
         let processed = drain_queued_work_items(&state, &runner, &config_root, &runs_root).await;
-        assert_eq!(processed, 1);
+        assert_eq!(processed, 3); // retries immediately via Queued bounce until max_attempts=3
 
         let item = state.core_db.get_work_item("wi-exec-2").unwrap().unwrap();
-        assert_eq!(item.state, WorkItemState::Executing);
+        assert_eq!(item.state, WorkItemState::Failed);
+        assert_eq!(item.attempt, item.max_attempts);
         assert!(item
             .last_error
             .as_deref()
@@ -998,5 +1055,80 @@ mod tests {
             .list_decision_gates(None, true, 50)
             .unwrap()
             .is_empty());
+    }
+
+    #[tokio::test]
+    async fn executor_uses_review_pipeline_critic_model_distinct_from_writer() {
+        let dir = tempdir().unwrap();
+        let config_root = dir.path().join("cfg");
+        let runs_root = dir.path().join("runs");
+        std::fs::create_dir_all(config_root.join("bots/cos")).unwrap();
+        std::fs::write(
+            config_root.join("bots/cos/bot.yaml"),
+            r#"
+id: cos
+name: Chief of Staff
+model_policy:
+  provider: copilot
+  family: minimax
+  pinned_model: magpie/workbuddy-ai/minimax-m4
+  upgrade_policy: propose_after_eval
+  fallback_models: []
+  on_missing_pin: fail_closed
+review_pipeline:
+  enabled: true
+  max_rounds: 3
+  steps:
+    - role: drafter
+      use_bot_model: true
+    - role: reviewer
+      use_bot_model: false
+      provider: copilot
+      family: deepseek
+      pinned_model: magpie/workbuddy-ai/deepseek-v4.1-flash
+      upgrade_policy: propose_after_eval
+"#,
+        )
+        .unwrap();
+
+        let state = setup_state(dir.path());
+        state
+            .core_db
+            .enqueue_work_item(&EnqueueWorkItemInput {
+                id: "wi-exec-3".into(),
+                app_id: "fleet".into(),
+                app_kind: AppKind::Service,
+                owner_bot: BotId::Cos,
+                dedupe_key: "k-exec-3".into(),
+                title: "Cross-family review check".into(),
+                priority: 10,
+                payload: json!({ "prompt": "Audit plan." }),
+                now_ms: 1000,
+                lane: WorkLane::Ops,
+                campaign_id: None,
+                wave_id: None,
+                track: None,
+            })
+            .unwrap();
+
+        let runner = FakeRunner {
+            seen_requests: StdMutex::new(vec![]),
+            writer_reply: "Draft plan prepared.".into(),
+            critic_reply: r#"{"summary":"ok","wrong_count":0,"doubtful_count":0,"claims":[]}"#.into(),
+        };
+
+        let processed = drain_queued_work_items(&state, &runner, &config_root, &runs_root).await;
+        assert_eq!(processed, 1);
+
+        let seen = runner.seen_requests.lock().unwrap();
+        assert_eq!(seen.len(), 2);
+        assert_eq!(
+            seen[0].model.as_deref(),
+            Some("magpie/workbuddy-ai/minimax-m4")
+        );
+        assert_eq!(
+            seen[1].model.as_deref(),
+            Some("magpie/workbuddy-ai/deepseek-v4.1-flash")
+        );
     }
 }

@@ -257,18 +257,37 @@ impl CoreDb {
         Ok(item)
     }
 
-    pub fn claim_next_work_item(
-        &self,
-        owner_id: &str,
-        owner_bot: Option<BotId>,
-        lease_ttl_ms: i64,
-        now_ms: i64,
-    ) -> StorageResult<Option<WorkItem>> {
+    /// Transitions items whose final lease expired to `failed` and removes their expired `app_locks`.
+    /// Returns the newly-failed items so callers can emit `WorkItemChanged`.
+    pub fn reap_expired_work_items(&self, now_ms: i64) -> StorageResult<Vec<WorkItem>> {
         self.assert_active()?;
         let mut conn = self.lock_conn();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let reaped = Self::reap_expired_work_items_tx(&tx, now_ms)?;
+        tx.commit()?;
+        Ok(reaped)
+    }
 
-        // Reap items whose final lease expired so they transition to failed instead of stalling forever.
+    fn reap_expired_work_items_tx(
+        tx: &rusqlite::Transaction<'_>,
+        now_ms: i64,
+    ) -> StorageResult<Vec<WorkItem>> {
+        let mut stmt = tx.prepare(
+            "SELECT id FROM work_items
+             WHERE attempt >= max_attempts
+               AND state IN ('leased', 'executing', 'eval_running', 'critic_review')
+               AND lease_expires_at IS NOT NULL
+               AND lease_expires_at < ?1",
+        )?;
+        let expired_ids: Vec<String> = stmt
+            .query_map(params![now_ms], |r| r.get(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        drop(stmt);
+
+        if expired_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+
         tx.execute(
             "DELETE FROM app_locks
              WHERE expires_at <= ?1
@@ -294,6 +313,30 @@ impl CoreDb {
                AND lease_expires_at < ?1",
             params![now_ms],
         )?;
+
+        let select_sql = format!("SELECT {WORK_ITEM_COLS} FROM work_items WHERE id = ?1");
+        let mut reaped = Vec::with_capacity(expired_ids.len());
+        for id in expired_ids {
+            if let Some(item) = tx.query_row(&select_sql, params![id], map_work_item).optional()? {
+                reaped.push(item);
+            }
+        }
+        Ok(reaped)
+    }
+
+    pub fn claim_next_work_item(
+        &self,
+        owner_id: &str,
+        owner_bot: Option<BotId>,
+        lease_ttl_ms: i64,
+        now_ms: i64,
+    ) -> StorageResult<Option<WorkItem>> {
+        self.assert_active()?;
+        let mut conn = self.lock_conn();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        // Reap items whose final lease expired so they transition to failed instead of stalling forever.
+        let _ = Self::reap_expired_work_items_tx(&tx, now_ms)?;
 
         let bot_filter = owner_bot.map(|b| b.as_str().to_string());
         let candidate_sql = format!(
@@ -1150,11 +1193,35 @@ mod tests {
         });
         assert!(matches!(requeue, Err(StorageError::Forbidden(_))));
 
-        // After wi-1's lease expires, wi-1 is skipped (attempt == max_attempts) and wi-2 is claimed!
+        // After wi-1's lease expires, wi-1 is reaped to Failed (attempt == max_attempts) and wi-2 is claimed!
         let next = db
             .claim_next_work_item("bot-2", Some(BotId::Sre), 1000, 9_500)
             .unwrap()
             .unwrap();
         assert_eq!(next.id, "wi-2");
+        let wi1_after = db.get_work_item("wi-1").unwrap().unwrap();
+        assert_eq!(wi1_after.state, WorkItemState::Failed);
+    }
+
+    #[test]
+    fn reap_expired_work_items_returns_newly_failed_items() {
+        let db = CoreDb::open_in_memory().unwrap();
+        let wi = sample_input("wi-reap-1", "app-a", "key-reap-1");
+        db.enqueue_work_item(&wi).unwrap();
+        // Default max_attempts = 3: exhaust all 3 attempts with expired leases.
+        db.claim_next_work_item("bot-1", Some(BotId::Sre), 500, 1_000)
+            .unwrap()
+            .unwrap();
+        db.claim_next_work_item("bot-1", Some(BotId::Sre), 500, 2_000)
+            .unwrap()
+            .unwrap();
+        db.claim_next_work_item("bot-1", Some(BotId::Sre), 500, 3_000)
+            .unwrap()
+            .unwrap();
+        assert!(db.reap_expired_work_items(3_200).unwrap().is_empty());
+        let reaped = db.reap_expired_work_items(4_000).unwrap();
+        assert_eq!(reaped.len(), 1);
+        assert_eq!(reaped[0].id, "wi-reap-1");
+        assert_eq!(reaped[0].state, WorkItemState::Failed);
     }
 }

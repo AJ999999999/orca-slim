@@ -49,7 +49,7 @@ export interface ChatTurnItem {
   streaming?: boolean
 }
 
-export type CompactionPhase = 'idle' | 'scheduled' | 'running' | 'completed' | 'released'
+export type CompactionPhase = 'idle' | 'scheduled' | 'running' | 'completed' | 'released' | 'skipped' | 'failed'
 
 export interface CompactionViewState {
   phase: CompactionPhase

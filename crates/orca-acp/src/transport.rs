@@ -7,7 +7,7 @@ use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::process::Stdio;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, Command};
@@ -131,6 +131,8 @@ pub struct AcpTransportSession {
     pub profile: AcpProviderProfile,
     pub capabilities: AcpSessionCapabilities,
     next_id: AtomicU64,
+    instructions_text: Option<String>,
+    sent_instructions: AtomicBool,
     stdin: Arc<Mutex<ChildStdin>>,
     pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, String>>>>>,
     child: Mutex<Child>,
@@ -258,6 +260,11 @@ impl AcpTransportSession {
             profile: profile.clone(),
             capabilities: AcpSessionCapabilities::default(),
             next_id: AtomicU64::new(1),
+            instructions_text: opts
+                .instructions_text
+                .clone()
+                .filter(|s| !s.trim().is_empty()),
+            sent_instructions: AtomicBool::new(false),
             stdin: Arc::new(Mutex::new(stdin)),
             pending,
             child: Mutex::new(child),
@@ -383,11 +390,22 @@ impl AcpTransportSession {
     }
 
     pub async fn prompt(&self, text: &str) -> AcpResult<Value> {
+        let final_text = if self.profile.instructions_delivery == InstructionsDelivery::EachStart
+            && !self.sent_instructions.swap(true, Ordering::SeqCst)
+        {
+            if let Some(ref instr) = self.instructions_text {
+                format!("{instr}\n\n---\n\n{text}")
+            } else {
+                text.to_string()
+            }
+        } else {
+            text.to_string()
+        };
         self.request(
             "session/prompt",
             json!({
                 "sessionId": self.native_session_id,
-                "prompt": [{ "type": "text", "text": text }]
+                "prompt": [{ "type": "text", "text": final_text }]
             }),
         )
         .await
@@ -1152,5 +1170,92 @@ rl.on('line', (line) => {
             copilot_caps.effort_config_id.as_deref(),
             Some("reasoning_effort")
         );
+    }
+
+    #[test]
+    fn probe_session_id_validator_rejects_traversal_and_accepts_slugs() {
+        assert!(!is_safe_probe_session_id(""));
+        assert!(!is_safe_probe_session_id("."));
+        assert!(!is_safe_probe_session_id(".."));
+        assert!(!is_safe_probe_session_id("../copilot"));
+        assert!(!is_safe_probe_session_id("a/b"));
+        assert!(!is_safe_probe_session_id("a\\b"));
+        assert!(!is_safe_probe_session_id("id..escape"));
+        assert!(is_safe_probe_session_id("abc-123_DEF.456"));
+    }
+
+    #[tokio::test]
+    async fn copilot_each_start_prepends_instructions_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let script_path = dir.path().join("mock_copilot_instr.py");
+        let log_path = dir.path().join("prompts.jsonl");
+        let script = r#"
+import json, sys
+log_path = sys.argv[1]
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    mid = msg.get("id")
+    method = msg.get("method")
+    if method == "initialize":
+        resp = {"jsonrpc": "2.0", "id": mid, "result": {"protocolVersion": 1}}
+    elif method == "session/new":
+        resp = {"jsonrpc": "2.0", "id": mid, "result": {"sessionId": "cp-1"}}
+    elif method == "session/set_config_option":
+        resp = {"jsonrpc": "2.0", "id": mid, "result": {"ok": True}}
+    elif method == "session/prompt":
+        with open(log_path, "a", encoding="utf-8") as f:
+            f.write(json.dumps(msg["params"]["prompt"]) + "\n")
+        resp = {"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}}
+    else:
+        continue
+    sys.stdout.write(json.dumps(resp) + "\n")
+    sys.stdout.flush()
+"#;
+        std::fs::write(&script_path, script).unwrap();
+
+        let (ev_tx, _ev_rx) = mpsc::unbounded_channel();
+        let sess = AcpTransportSession::start(
+            AcpLaunchOptions {
+                session_id: "s-instr".into(),
+                agent: AgentKind::Copilot,
+                cwd: dir.path().to_path_buf(),
+                additional_dirs: vec![],
+                skill_dirs: vec![],
+                permission_mode: PermissionMode::Ask,
+                model: None,
+                effort: None,
+                context_window: None,
+                instructions_text: Some("SENTINEL_SOUL_INSTRUCTIONS".into()),
+                resume_native_id: None,
+                project_env: BTreeMap::new(),
+                mcp_servers: vec![],
+                require_pinned_model: false,
+                command_override: Some((
+                    "python".into(),
+                    vec![
+                        script_path.to_string_lossy().into_owned(),
+                        log_path.to_string_lossy().into_owned(),
+                    ],
+                )),
+            },
+            ev_tx,
+        )
+        .await
+        .unwrap();
+
+        sess.prompt("first user message").await.unwrap();
+        sess.prompt("second user message").await.unwrap();
+        sess.close().await.unwrap();
+
+        let recorded = std::fs::read_to_string(&log_path).unwrap();
+        let lines: Vec<&str> = recorded.lines().collect();
+        assert_eq!(lines.len(), 2);
+        assert!(lines[0].contains("SENTINEL_SOUL_INSTRUCTIONS"));
+        assert!(lines[0].contains("first user message"));
+        assert!(!lines[1].contains("SENTINEL_SOUL_INSTRUCTIONS"));
+        assert!(lines[1].contains("second user message"));
     }
 }

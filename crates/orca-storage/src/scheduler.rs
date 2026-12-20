@@ -961,4 +961,43 @@ mod tests {
         db.finish_background_job(&job_id, true, 2_100).unwrap();
         assert_eq!(db.scheduler_counts().unwrap().pending_bg_jobs, 0);
     }
+
+    #[test]
+    fn background_jobs_retry_on_failure_and_recover_stale_running() {
+        let (db, pid, run_id) = setup_db();
+        let job_id = db
+            .enqueue_background_job(
+                "distill_episode",
+                &pid,
+                None,
+                None,
+                Some(&run_id),
+                &serde_json::json!({ "text": "retry me" }),
+                1_000,
+                1_000,
+            )
+            .unwrap();
+
+        // Attempt 1 fails -> retried with backoff (30s)
+        let claimed1 = db.claim_due_background_jobs(2_000, 2).unwrap();
+        assert_eq!(claimed1.len(), 1);
+        assert_eq!(claimed1[0].attempts, 1);
+        db.finish_background_job(&job_id, false, 2_100).unwrap();
+        assert!(db.claim_due_background_jobs(10_000, 2).unwrap().is_empty());
+
+        // After backoff expires, attempt 2 runs and goes stale (>10m)
+        let claimed2 = db.claim_due_background_jobs(35_000, 2).unwrap();
+        assert_eq!(claimed2.len(), 1);
+        assert_eq!(claimed2[0].attempts, 2);
+
+        // Stale recovery requeues attempt 3
+        let claimed3 = db.claim_due_background_jobs(35_000 + 11 * 60_000, 2).unwrap();
+        assert_eq!(claimed3.len(), 1);
+        assert_eq!(claimed3[0].attempts, 3);
+
+        // Attempt 3 fails -> terminal failed
+        db.finish_background_job(&job_id, false, 35_000 + 11 * 60_000 + 100)
+            .unwrap();
+        assert_eq!(db.scheduler_counts().unwrap().pending_bg_jobs, 0);
+    }
 }
