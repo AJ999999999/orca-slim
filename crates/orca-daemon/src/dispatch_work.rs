@@ -81,10 +81,6 @@ pub async fn try_handle_work_with_roots(
         "wave.transition" => Some(handle_wave_transition(state, &params)),
         "app.list" => Some(handle_app_list(state, config_root)),
         "campaign.list" => Some(handle_campaign_list(state, config_root)),
-        "work_tool.list" => Some(
-            serde_json::to_value(orca_mcp::orca_work_tool_specs()).map_err(internal),
-        ),
-        "work_tool.call" => Some(handle_work_tool_call(state, &params, config_root, runs_root)),
         _ => None,
     }
 }
@@ -318,34 +314,6 @@ fn handle_work_item_transition(
 
     emit_work_item_changed(state, &updated, None);
     serde_json::to_value(updated).map_err(internal)
-}
-
-fn handle_work_tool_call(
-    state: &Arc<DaemonState>,
-    params: &Value,
-    config_root: &Path,
-    runs_root: &Path,
-) -> Result<Value, (i32, String)> {
-    let tool_name = req_str(params, "tool")?;
-    let args = params.get("args").cloned().unwrap_or_else(|| json!({}));
-    let call = orca_mcp::translate_orca_work_tool(&tool_name, args)
-        .map_err(|e| (-32602, e))?;
-    match call.rpc_method.as_str() {
-        "work_item.get" => handle_work_item_get(state, &call.params),
-        "work_item.enqueue" => handle_work_item_enqueue(state, &call.params, config_root, runs_root),
-        "eval.report" => handle_eval_report(state),
-        "review.get_pack" => handle_review_get_pack(state, &call.params, runs_root),
-        "insights.query" => {
-            let query = call.params.get("query").and_then(Value::as_str);
-            let limit = call.params.get("limit").and_then(Value::as_u64).unwrap_or(10) as usize;
-            let hits = state
-                .index_db
-                .query_insights(query, None, 4096, limit)
-                .map_err(map_storage_err)?;
-            serde_json::to_value(hits).map_err(internal)
-        }
-        other => Err((-32602, format!("unsupported work_tool rpc target: {other}"))),
-    }
 }
 
 fn handle_work_item_get(state: &Arc<DaemonState>, params: &Value) -> Result<Value, (i32, String)> {
@@ -668,39 +636,15 @@ fn handle_eval_run(state: &Arc<DaemonState>, evals_root: &Path) -> Result<Value,
     let val = json!({
         "summary": summary,
         "cases": cases,
+        // Fixture validation checks JSON self-consistency only; it never runs a live model eval
+        // and therefore must not promote awaiting_eval upgrade proposals.
+        "fixture_only": true,
+        "promotions_applied": false,
     });
     let now_ms = Utc::now().timestamp_millis();
     let _ = state
         .index_db
         .set_cache("golden_eval:latest", &val, now_ms + 30 * 24 * 60 * 60 * 1000);
-
-    // Promote awaiting_eval model upgrade proposals when the eval suite passes cleanly.
-    if summary.total_cases > 0 && summary.failed_cases == 0 {
-        if let Ok(Some(cached)) = state.index_db.get_cache("model_upgrades:latest", now_ms) {
-            if let Ok(mut list) = serde_json::from_value::<Vec<ModelUpgradeProposal>>(cached) {
-                let mut changed = false;
-                for item in &mut list {
-                    if item.status == "awaiting_eval" {
-                        item.status = match item.policy {
-                            UpgradePolicy::AutoAfterEval => "auto_eligible".into(),
-                            UpgradePolicy::ProposeAfterEval => "ready_for_gate".into(),
-                            UpgradePolicy::Exact => "logged_only".into(),
-                        };
-                        changed = true;
-                    }
-                }
-                if changed {
-                    if let Ok(updated) = serde_json::to_value(list) {
-                        let _ = state.index_db.set_cache(
-                            "model_upgrades:latest",
-                            &updated,
-                            now_ms + 7 * 24 * 60 * 60 * 1000,
-                        );
-                    }
-                }
-            }
-        }
-    }
     Ok(val)
 }
 
@@ -1917,7 +1861,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn eval_run_promotes_awaiting_eval_upgrade_to_ready_for_gate() {
+    async fn eval_run_does_not_promote_awaiting_eval_upgrade_without_live_model_eval() {
         let dir = tempdir().unwrap();
         let state = test_state(dir.path());
         let config_root = dir.path().join("cfg");
@@ -1942,7 +1886,7 @@ mod tests {
             .set_cache("model_upgrades:latest", &proposal, now_ms + 60_000)
             .unwrap();
 
-        let _ = try_handle_work_with_roots(
+        let resp = try_handle_work_with_roots(
             &state,
             "eval.run",
             json!({}),
@@ -1953,12 +1897,14 @@ mod tests {
         .await
         .unwrap()
         .unwrap();
+        assert_eq!(resp["fixture_only"], true);
+        assert_eq!(resp["promotions_applied"], false);
 
         let cached = state
             .index_db
             .get_cache("model_upgrades:latest", now_ms)
             .unwrap()
             .unwrap();
-        assert_eq!(cached[0]["status"], "ready_for_gate");
+        assert_eq!(cached[0]["status"], "awaiting_eval");
     }
 }

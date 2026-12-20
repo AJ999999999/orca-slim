@@ -6,9 +6,10 @@ use crate::work_engine::{
 use chrono::Utc;
 use orca_acp::{AcpEvent, AcpLaunchOptions, AcpTransportSession};
 use orca_context::{
-    build_bot_kernel_blocks, compile_prompt_ir, BotDefinition, BotRegistry, CacheTier, PromptBlock,
-    TrustLevel,
+    build_bot_kernel_blocks, compile_prompt_ir, load_skill_index, resolve_project_config,
+    BotDefinition, BotRegistry, CacheTier, PromptBlock, TrustLevel,
 };
+use orca_workspace::fs_ops::open_contained_regular_file;
 use orca_protocol::{
     AgentKind, ClaimCheck, ClaimVerdict, CriticReport, DaemonNotification, DecisionGate,
     DecisionOption, DecisionSummary, EvalCheck, EvalReport, EvidenceRef, ModelPolicy, WorkItem,
@@ -74,9 +75,19 @@ impl WorkAgentRunner for AcpWorkAgentRunner {
             let started = Instant::now();
             let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
 
-            let mcp_servers = match req.project_id.as_deref() {
-                Some(pid) => crate::dispatch_mcp::resolve_mcp_servers_for_project(&state, pid).await,
-                None => Vec::new(),
+            let (mcp_servers, project_env) = match req.project_id.as_deref() {
+                Some(pid) => {
+                    let servers = crate::dispatch_mcp::resolve_mcp_servers_for_project(&state, pid).await;
+                    let env = state
+                        .core_db
+                        .get_project(pid)
+                        .ok()
+                        .flatten()
+                        .map(|p| resolve_project_config(None, None, None, Some(&p.config)).env_vars)
+                        .unwrap_or_default();
+                    (servers, env)
+                }
+                None => (Vec::new(), BTreeMap::new()),
             };
 
             let sess = AcpTransportSession::start(
@@ -92,7 +103,7 @@ impl WorkAgentRunner for AcpWorkAgentRunner {
                     context_window: None,
                     instructions_text: Some(req.instructions_text),
                     resume_native_id: None,
-                    project_env: BTreeMap::new(),
+                    project_env,
                     mcp_servers,
                     require_pinned_model: req.require_pinned_model,
                     command_override: None,
@@ -521,8 +532,38 @@ async fn run_claimed_work_item_inner(
     let (project_id, cwd) = resolve_execution_target(state, &item)?;
     let bot_def = registry.get_bot(item.owner_bot);
 
-    let writer_blocks = build_bot_kernel_blocks(&registry, item.owner_bot, Some(&item.app_id), false)
+    let mut writer_blocks = build_bot_kernel_blocks(&registry, item.owner_bot, Some(&item.app_id), false)
         .map_err(|e| format!("writer kernel build failed: {e}"))?;
+    if let Some(pid) = project_id.as_deref() {
+        if let Ok(Some(project)) = state.core_db.get_project(pid) {
+            let resolved_cfg = resolve_project_config(None, None, None, Some(&project.config));
+            if let Some(ref instr_rel) = resolved_cfg.instructions_path {
+                if let Ok(content) =
+                    open_contained_regular_file(&cwd, Path::new(instr_rel), 32 * 1024)
+                {
+                    writer_blocks.push(PromptBlock {
+                        id: "project.instructions".into(),
+                        label: format!("Project Instructions ({instr_rel})"),
+                        trust: TrustLevel::UntrustedRepo,
+                        cache_tier: CacheTier::SessionStable,
+                        max_bytes: Some(32 * 1024),
+                        body: content,
+                    });
+                }
+            }
+            let skill_idx = load_skill_index(&[cwd.clone()], &resolved_cfg.disabled_skills);
+            if !skill_idx.rendered.is_empty() {
+                writer_blocks.push(PromptBlock {
+                    id: "project.skills".into(),
+                    label: "Available Project Skills".into(),
+                    trust: TrustLevel::UntrustedRepo,
+                    cache_tier: CacheTier::SessionStable,
+                    max_bytes: Some(12 * 1024),
+                    body: skill_idx.rendered,
+                });
+            }
+        }
+    }
     let writer_instructions = compile_prompt_ir(&writer_blocks);
     let (writer_model, writer_require_pin) =
         resolve_model_policy(bot_def.and_then(|b| b.model_policy.as_ref()));

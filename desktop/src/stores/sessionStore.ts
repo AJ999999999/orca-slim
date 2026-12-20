@@ -352,7 +352,12 @@ interface SessionState {
     worktreeId: string,
     agent: AgentKind,
     permissionMode?: PermissionMode,
-    launchPrefs?: { model?: string; effort?: string; contextWindow?: number },
+    launchPrefs?: {
+      model?: string
+      effort?: string
+      contextWindow?: number
+      resumeNativeId?: string
+    },
   ) => Promise<AgentSessionRecord | null>
   closeSession: (sessionId: string, deleteRecord?: boolean) => Promise<void>
   capabilitiesBySession: Record<string, AcpSessionCapabilities>
@@ -620,6 +625,7 @@ export const useSessionStore = create<SessionState>((set, get) => ({
           model: launchPrefs?.model || undefined,
           effort: launchPrefs?.effort || undefined,
           context_window: launchPrefs?.contextWindow || undefined,
+          resume_native_id: launchPrefs?.resumeNativeId || undefined,
         },
       )
       const sessions = await daemonRpc<AgentSessionRecord[]>('session.list', {

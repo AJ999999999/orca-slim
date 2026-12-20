@@ -539,10 +539,39 @@ export function AgentChatPanel({ projectId, worktreeId }: Props) {
             </select>
           </span>
 
+          {activeSession.status === 'closed' && activeSession.native_session_id && (
+            <button
+              type="button"
+              className="acp-btn acp-btn-ghost acp-btn-xs"
+              style={{ marginLeft: 'auto' }}
+              disabled={busy}
+              onClick={() => {
+                void startSession(
+                  activeSession.project_id,
+                  activeSession.worktree_id,
+                  activeSession.agent_kind,
+                  (activeSession.permission_mode as PermissionMode) || 'auto',
+                  {
+                    model: activeSession.model || undefined,
+                    resumeNativeId: activeSession.native_session_id || undefined,
+                  },
+                )
+              }}
+              title="Resume this closed session with its native session ID"
+            >
+              <RefreshCw size={12} />
+              <span>Resume</span>
+            </button>
+          )}
+
           <button
             type="button"
             className="acp-btn acp-btn-ghost acp-btn-xs"
-            style={{ marginLeft: 'auto' }}
+            style={
+              activeSession.status === 'closed' && activeSession.native_session_id
+                ? undefined
+                : { marginLeft: 'auto' }
+            }
             onClick={() => {
               if (activeSession.status === 'closed') {
                 if (
@@ -572,7 +601,7 @@ export function AgentChatPanel({ projectId, worktreeId }: Props) {
         <ContextMeterBar
           usage={usage}
           compaction={compaction}
-          disabled={!activeSessionId}
+          disabled={!activeSessionId || activeSession.status === 'closed'}
           onCompactNow={() => void compactSession({ force: true })}
           onToggleAutoCompact={(disabled) =>
             void compactSession({ autoCompactDisabled: disabled })
@@ -616,7 +645,7 @@ export function AgentChatPanel({ projectId, worktreeId }: Props) {
       />
 
       <PromptComposer
-        disabled={!activeSessionId || busy}
+        disabled={!activeSessionId || busy || activeSession?.status === 'closed'}
         promptInFlight={promptInFlight}
         draftKey={queueKey}
         queuedMessages={sessionQueue}
