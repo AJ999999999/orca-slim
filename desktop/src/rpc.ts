@@ -303,6 +303,7 @@ export type NotificationTopic =
   | 'acp.prompt_request'
   | 'git.changed'
   | 'mailbox.event'
+  | 'scheduler.state'
 
 export interface SubscriptionFilters {
   pty_ids?: string[]
@@ -372,6 +373,66 @@ export interface MailboxEventNotification {
   created_at: number
 }
 
+export interface SchedulerStateNotification {
+  active_agents: number
+  review_wip: number
+  queued_count: number
+  pending_bg_jobs: number
+  paused_reason?: string | null
+  estimated_rho?: number | null
+  timestamp: number
+}
+
+export interface ReviewQueueTask {
+  task_id: string
+  run_id: string
+  assigned_agent: string
+  status: string
+  priority: number
+  max_review_minutes: number
+  retry_count: number
+  drift_commits: number
+  submitted_at?: number | null
+  review_started_at?: number | null
+  age_minutes: number
+  score: number
+  spec: Record<string, unknown>
+}
+
+export interface ReviewQueueResponse {
+  blocking_prompts: PendingPromptRecord[]
+  deliverables: ReviewQueueTask[]
+}
+
+export interface SchedulerMetricsResponse {
+  window_minutes: number
+  sample_count: number
+  resolved_count: number
+  avg_wait_ms?: number | null
+  avg_service_ms?: number | null
+  c_s?: number | null
+  rework_rate_p?: number | null
+  rho?: number | null
+  target_rho: number
+  max_review_wip: number
+  counts: {
+    queued: number
+    active_agents: number
+    ready_for_review: number
+    in_review: number
+    pending_bg_jobs: number
+  }
+  pending_prompts: number
+  review_wip: number
+  paused_reason?: string | null
+  littles_law_check: {
+    avg_wip_l: number
+    arrival_rate_lambda_per_hr: number
+    avg_cycle_w_hr: number
+    expected_l: number
+  }
+}
+
 export interface MenuCommandNotification {
   id: string
 }
@@ -384,6 +445,7 @@ export type DaemonNotification =
   | { method: 'acp.prompt_request'; params: AcpPromptRequestNotification }
   | { method: 'git.changed'; params: GitChangedNotification }
   | { method: 'mailbox.event'; params: MailboxEventNotification }
+  | { method: 'scheduler.state'; params: SchedulerStateNotification }
 
 export interface DialogFilter {
   name: string

@@ -1,6 +1,6 @@
 import type { McpServerConfig } from '../rpc'
 
-export type RightPaneTab = 'diff' | 'vault'
+export type RightPaneTab = 'diff' | 'vault' | 'review'
 export type DiffViewMode = 'unified' | 'side-by-side'
 export type DiffScope = 'unstaged' | 'staged' | 'branch'
 export type SettingsTab = 'project' | 'mcp' | 'hooks'

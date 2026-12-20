@@ -159,6 +159,7 @@ impl CoreDb {
         )?;
         conn.execute_batch(CORE_SCHEMA)?;
         conn.execute_batch(crate::diff_comments::DIFF_COMMENTS_SCHEMA)?;
+        crate::scheduler::migrate_scheduler_schema(conn)?;
         Ok(())
     }
 

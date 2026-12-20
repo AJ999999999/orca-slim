@@ -1,11 +1,12 @@
 import type { ReactNode } from 'react'
 import { Group, Panel, Separator, useDefaultLayout } from 'react-resizable-panels'
-import { Database, GitCompare, X } from 'lucide-react'
+import { Database, GitCompare, ListChecks, X } from 'lucide-react'
 import { useLayoutStore } from '../../stores/layoutStore'
 import { Sidebar } from './Sidebar'
 import { Topbar } from './Topbar'
 import { VisibleTerminalPanel } from '../VisibleTerminalPanel'
 import { VaultInsightsPanel } from '../VaultInsightsPanel'
+import { ReviewQueuePanel } from '../ReviewQueuePanel'
 import { DiffPanel } from '../diff/DiffPanel'
 
 interface Props {
@@ -125,6 +126,13 @@ export function WorkbenchLayout({
                         <Database size={13} />
                         Vault & Insights
                       </button>
+                      <button
+                        className={`pane-tab ${rightPaneTab === 'review' ? 'active' : ''}`}
+                        onClick={() => setRightPaneTab('review')}
+                      >
+                        <ListChecks size={13} />
+                        Review
+                      </button>
                     </div>
                     <button
                       className="icon-btn"
@@ -138,6 +146,8 @@ export function WorkbenchLayout({
                   <div className="right-pane-content">
                     {rightPaneTab === 'diff' ? (
                       <DiffPanel worktreeId={activeWorktreeId} />
+                    ) : rightPaneTab === 'review' ? (
+                      <ReviewQueuePanel />
                     ) : (
                       <VaultInsightsPanel activeProjectId={activeProjectId} />
                     )}

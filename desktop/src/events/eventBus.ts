@@ -10,6 +10,7 @@ import {
   type MenuCommandNotification,
   type NotificationTopic,
   type PtyOutputNotification,
+  type SchedulerStateNotification,
   type SubscriptionFilters,
 } from '../rpc'
 
@@ -21,6 +22,7 @@ export interface EventPayloadMap {
   'acp.prompt_request': AcpPromptRequestNotification
   'git.changed': GitChangedNotification
   'mailbox.event': MailboxEventNotification
+  'scheduler.state': SchedulerStateNotification
 }
 
 export type EventMethod = keyof EventPayloadMap
@@ -39,6 +41,7 @@ const DAEMON_TOPICS = new Set<EventMethod>([
   'acp.prompt_request',
   'git.changed',
   'mailbox.event',
+  'scheduler.state',
 ])
 
 function matchesFilter(topic: EventMethod, params: unknown, filters?: SubscriptionFilters): boolean {

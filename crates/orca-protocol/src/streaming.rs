@@ -8,6 +8,7 @@ pub const TOPIC_ACP_EVENT: &str = "acp.event";
 pub const TOPIC_ACP_PROMPT_REQUEST: &str = "acp.prompt_request";
 pub const TOPIC_GIT_CHANGED: &str = "git.changed";
 pub const TOPIC_MAILBOX_EVENT: &str = "mailbox.event";
+pub const TOPIC_SCHEDULER_STATE: &str = "scheduler.state";
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SubscriptionFilters {
@@ -95,6 +96,19 @@ pub struct MailboxEventNotification {
     pub created_at: i64,
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SchedulerStateNotification {
+    pub active_agents: usize,
+    pub review_wip: usize,
+    pub queued_count: usize,
+    pub pending_bg_jobs: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub paused_reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub estimated_rho: Option<f64>,
+    pub timestamp: i64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "topic", content = "payload")]
 pub enum DaemonNotification {
@@ -108,6 +122,8 @@ pub enum DaemonNotification {
     GitChanged(GitChangedNotification),
     #[serde(rename = "mailbox.event")]
     MailboxEvent(MailboxEventNotification),
+    #[serde(rename = "scheduler.state")]
+    SchedulerState(SchedulerStateNotification),
 }
 
 impl DaemonNotification {
@@ -118,11 +134,12 @@ impl DaemonNotification {
             Self::AcpPromptRequest(_) => TOPIC_ACP_PROMPT_REQUEST,
             Self::GitChanged(_) => TOPIC_GIT_CHANGED,
             Self::MailboxEvent(_) => TOPIC_MAILBOX_EVENT,
+            Self::SchedulerState(_) => TOPIC_SCHEDULER_STATE,
         }
     }
 
     pub fn is_droppable(&self) -> bool {
-        matches!(self, Self::PtyOutput(_))
+        matches!(self, Self::PtyOutput(_) | Self::SchedulerState(_))
     }
 
     pub fn to_rpc_notification(&self) -> RpcNotification {
@@ -132,6 +149,7 @@ impl DaemonNotification {
             Self::AcpPromptRequest(p) => serde_json::to_value(p).unwrap_or(Value::Null),
             Self::GitChanged(p) => serde_json::to_value(p).unwrap_or(Value::Null),
             Self::MailboxEvent(p) => serde_json::to_value(p).unwrap_or(Value::Null),
+            Self::SchedulerState(p) => serde_json::to_value(p).unwrap_or(Value::Null),
         };
         RpcNotification::new(self.topic(), params)
     }
@@ -192,6 +210,7 @@ impl SubscriptionFilter {
                 match_opt(&self.filters.worktree_ids, &p.worktree_id)
             }
             DaemonNotification::MailboxEvent(p) => match_opt(&self.filters.run_ids, &p.run_id),
+            DaemonNotification::SchedulerState(_) => true,
         }
     }
 }

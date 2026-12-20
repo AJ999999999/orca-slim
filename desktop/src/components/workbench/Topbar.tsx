@@ -2,11 +2,13 @@ import {
   Command,
   Database,
   GitCompare,
+  ListChecks,
   PanelLeft,
   Settings,
   TerminalSquare,
 } from 'lucide-react'
 import { useLayoutStore } from '../../stores/layoutStore'
+import { useSchedulerStore } from '../../stores/schedulerStore'
 import { useWorkspaceStore } from '../../stores/workspaceStore'
 
 export function Topbar() {
@@ -24,6 +26,10 @@ export function Topbar() {
   } = useLayoutStore()
 
   const { health, projects, worktrees, activeProjectId, activeWorktreeId } = useWorkspaceStore()
+  const reviewWip = useSchedulerStore(
+    (s) => s.liveState?.review_wip ?? s.blockingPrompts.length + s.deliverables.length,
+  )
+  const pausedReason = useSchedulerStore((s) => s.liveState?.paused_reason ?? null)
 
   const activeProject = projects.find((p) => p.id === activeProjectId) ?? null
   const activeWorktree = worktrees.find((w) => w.id === activeWorktreeId) ?? null
@@ -99,6 +105,18 @@ export function Topbar() {
           >
             <Database size={14} />
             <span>Vault</span>
+          </button>
+          <button
+            className={`topbar-toggle ${rightPaneOpen && rightPaneTab === 'review' ? 'active' : ''}`}
+            onClick={() => toggleRightPane('review')}
+            title={
+              pausedReason
+                ? `Review Queue (${reviewWip} waiting · paused: ${pausedReason})`
+                : `Toggle Review Queue (${reviewWip} waiting)`
+            }
+          >
+            <ListChecks size={14} />
+            <span>Review{reviewWip > 0 ? ` (${reviewWip})` : ''}</span>
           </button>
         </div>
 

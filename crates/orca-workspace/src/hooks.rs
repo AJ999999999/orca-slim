@@ -13,6 +13,7 @@ pub struct OrcaYamlScripts {
     pub initialize: Option<String>,
     pub refresh: Option<String>,
     pub archive: Option<String>,
+    pub pre_review: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

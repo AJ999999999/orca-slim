@@ -9,6 +9,7 @@ import { eventBus } from './events/eventBus'
 import { revealInExplorer } from './rpc'
 import { useGitStore } from './stores/gitStore'
 import { initLayoutBridgeSync, useLayoutStore } from './stores/layoutStore'
+import { initSchedulerEventSync, useSchedulerStore } from './stores/schedulerStore'
 import { useTerminalStore } from './stores/terminalStore'
 import { initWorkspaceEventSync, useWorkspaceStore } from './stores/workspaceStore'
 
@@ -28,12 +29,15 @@ export function App() {
     void refresh()
     const stopBridgeSync = initLayoutBridgeSync()
     const stopWorkspaceSync = initWorkspaceEventSync()
+    const stopSchedulerSync = initSchedulerEventSync()
+    void useSchedulerStore.getState().refreshMetrics()
     const stopMenuSync = eventBus.subscribe('menu.command', ({ id }) => {
       void useCommandRegistry.getState().execute(id)
     })
     return () => {
       stopBridgeSync()
       stopWorkspaceSync()
+      stopSchedulerSync()
       stopMenuSync()
     }
   }, [refresh])
@@ -140,6 +144,13 @@ export function App() {
         shortcut: 'Ctrl+Shift+V',
         keywords: ['search', 'fts5', 'insights', 'memory'],
         run: () => useLayoutStore.getState().toggleRightPane('vault'),
+      },
+      {
+        id: 'workbench.toggleReviewQueue',
+        title: 'Toggle Review Queue & Pressure',
+        category: 'Workbench',
+        keywords: ['review', 'queue', 'scheduler', 'wip', 'rho'],
+        run: () => useLayoutStore.getState().toggleRightPane('review'),
       },
       {
         id: 'workbench.openSettings',

@@ -28,7 +28,10 @@ function loadPersistedLayout(): PersistedLayout {
       sidebarOpen: typeof parsed.sidebarOpen === 'boolean' ? parsed.sidebarOpen : defaults.sidebarOpen,
       rightPaneOpen: typeof parsed.rightPaneOpen === 'boolean' ? parsed.rightPaneOpen : defaults.rightPaneOpen,
       bottomPaneOpen: typeof parsed.bottomPaneOpen === 'boolean' ? parsed.bottomPaneOpen : defaults.bottomPaneOpen,
-      rightPaneTab: parsed.rightPaneTab === 'vault' || parsed.rightPaneTab === 'diff' ? parsed.rightPaneTab : defaults.rightPaneTab,
+      rightPaneTab:
+        parsed.rightPaneTab === 'vault' || parsed.rightPaneTab === 'diff' || parsed.rightPaneTab === 'review'
+          ? parsed.rightPaneTab
+          : defaults.rightPaneTab,
     }
   } catch {
     return defaults
