@@ -64,18 +64,32 @@ pub async fn run_compaction_tick(state: &Arc<DaemonState>, now_ms: i64) {
         emit_compaction_state(state, &session_id, rec.context_epoch, "running", None);
 
         let maybe_acp = state.active_sessions.lock().await.get(&session_id).cloned();
-        if let Some(acp) = maybe_acp {
-            if let Err(e) = acp.compact(None).await {
-                warn!("idle compaction failed for session {session_id}: {e}");
+        let phase = match maybe_acp {
+            None => {
+                rec.compaction_deadline_at = None;
+                rec.updated_at = Utc::now().timestamp_millis();
+                let _ = state.core_db.upsert_agent_session(&rec);
+                "skipped"
             }
-        }
+            Some(acp) => match acp.compact(None).await {
+                Ok(_) => {
+                    rec.context_epoch += 1;
+                    rec.compaction_deadline_at = None;
+                    rec.updated_at = Utc::now().timestamp_millis();
+                    let _ = state.core_db.upsert_agent_session(&rec);
+                    "completed"
+                }
+                Err(e) => {
+                    warn!("idle compaction failed for session {session_id}: {e}");
+                    rec.compaction_deadline_at = None;
+                    rec.updated_at = Utc::now().timestamp_millis();
+                    let _ = state.core_db.upsert_agent_session(&rec);
+                    "failed"
+                }
+            },
+        };
 
-        rec.context_epoch += 1;
-        rec.compaction_deadline_at = None;
-        rec.updated_at = Utc::now().timestamp_millis();
-        let _ = state.core_db.upsert_agent_session(&rec);
-
-        emit_compaction_state(state, &session_id, rec.context_epoch, "completed", None);
+        emit_compaction_state(state, &session_id, rec.context_epoch, phase, None);
 
         let action = {
             let mut comp = state.compaction.lock().await;

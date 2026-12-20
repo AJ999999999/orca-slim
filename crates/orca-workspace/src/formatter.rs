@@ -210,41 +210,26 @@ pub fn format_editor_text(
         .spawn()
         .map_err(|e| WorkspaceError::Formatter(format!("failed to spawn '{}': {e}", argv[0])))?;
 
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let stdout_handle = stdout_pipe.map(|mut out| {
+        std::thread::spawn(move || read_capped_and_drain(&mut out, MAX_FORMAT_BYTES + 1))
+    });
+    let stderr_handle = stderr_pipe.map(|mut err| {
+        std::thread::spawn(move || read_capped_and_drain(&mut err, 4096))
+    });
+
     if let Some(mut stdin) = child.stdin.take() {
-        stdin.write_all(content.as_bytes()).map_err(|e| {
-            WorkspaceError::Formatter(format!("failed writing stdin to formatter: {e}"))
-        })?;
+        let content_bytes = content.as_bytes().to_vec();
+        std::thread::spawn(move || {
+            let _ = stdin.write_all(&content_bytes);
+        });
     }
 
     let deadline = Instant::now() + DEFAULT_FORMAT_TIMEOUT;
-    loop {
+    let status = loop {
         match child.try_wait()? {
-            Some(status) => {
-                let mut stdout_buf = Vec::new();
-                let mut stderr_buf = Vec::new();
-                if let Some(out) = child.stdout.take() {
-                    out.take((MAX_FORMAT_BYTES + 1) as u64)
-                        .read_to_end(&mut stdout_buf)?;
-                }
-                if let Some(err) = child.stderr.take() {
-                    err.take(4096).read_to_end(&mut stderr_buf)?;
-                }
-                if !status.success() {
-                    let msg = String::from_utf8_lossy(&stderr_buf).trim().to_string();
-                    return Err(WorkspaceError::Formatter(format!(
-                        "formatter exited with {}: {}",
-                        status.code().unwrap_or(-1),
-                        if msg.is_empty() { "unknown error" } else { &msg }
-                    )));
-                }
-                if stdout_buf.len() > MAX_FORMAT_BYTES {
-                    return Err(WorkspaceError::Formatter(
-                        "formatter output exceeded 4 MiB limit".into(),
-                    ));
-                }
-                let formatted = String::from_utf8_lossy(&stdout_buf).into_owned();
-                return Ok(FormatResult::Formatted { text: formatted });
-            }
+            Some(status) => break status,
             None => {
                 if Instant::now() >= deadline {
                     let _ = child.kill();
@@ -254,7 +239,48 @@ pub fn format_editor_text(
                 std::thread::sleep(Duration::from_millis(20));
             }
         }
+    };
+
+    let stdout_buf = stdout_handle
+        .and_then(|h| h.join().ok())
+        .transpose()?
+        .unwrap_or_default();
+    let stderr_buf = stderr_handle
+        .and_then(|h| h.join().ok())
+        .transpose()?
+        .unwrap_or_default();
+
+    if !status.success() {
+        let msg = String::from_utf8_lossy(&stderr_buf).trim().to_string();
+        return Err(WorkspaceError::Formatter(format!(
+            "formatter exited with {}: {}",
+            status.code().unwrap_or(-1),
+            if msg.is_empty() { "unknown error" } else { &msg }
+        )));
     }
+    if stdout_buf.len() > MAX_FORMAT_BYTES {
+        return Err(WorkspaceError::Formatter(
+            "formatter output exceeded 4 MiB limit".into(),
+        ));
+    }
+    let formatted = String::from_utf8_lossy(&stdout_buf).into_owned();
+    Ok(FormatResult::Formatted { text: formatted })
+}
+
+fn read_capped_and_drain(reader: &mut impl Read, cap: usize) -> std::io::Result<Vec<u8>> {
+    let mut kept = Vec::new();
+    let mut chunk = [0u8; 8192];
+    loop {
+        let n = reader.read(&mut chunk)?;
+        if n == 0 {
+            break;
+        }
+        if kept.len() < cap {
+            let take = (cap - kept.len()).min(n);
+            kept.extend_from_slice(&chunk[..take]);
+        }
+    }
+    Ok(kept)
 }
 
 #[cfg(test)]

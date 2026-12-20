@@ -268,6 +268,33 @@ impl CoreDb {
         let mut conn = self.lock_conn();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
+        // Reap items whose final lease expired so they transition to failed instead of stalling forever.
+        tx.execute(
+            "DELETE FROM app_locks
+             WHERE expires_at <= ?1
+               AND work_item_id IN (
+                 SELECT id FROM work_items
+                 WHERE attempt >= max_attempts
+                   AND state IN ('leased', 'executing', 'eval_running', 'critic_review')
+                   AND lease_expires_at IS NOT NULL
+                   AND lease_expires_at < ?1
+               )",
+            params![now_ms],
+        )?;
+        tx.execute(
+            "UPDATE work_items
+             SET state = 'failed',
+                 lease_owner = NULL,
+                 lease_expires_at = NULL,
+                 last_error = COALESCE(last_error, 'lease expired after max attempts'),
+                 updated_at = ?1
+             WHERE attempt >= max_attempts
+               AND state IN ('leased', 'executing', 'eval_running', 'critic_review')
+               AND lease_expires_at IS NOT NULL
+               AND lease_expires_at < ?1",
+            params![now_ms],
+        )?;
+
         let bot_filter = owner_bot.map(|b| b.as_str().to_string());
         let candidate_sql = format!(
             "SELECT {WORK_ITEM_COLS} FROM work_items w

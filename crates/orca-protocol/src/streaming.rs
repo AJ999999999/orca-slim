@@ -202,32 +202,47 @@ pub struct SubscriptionFilter {
 impl SubscriptionFilter {
     pub fn subscribe(&mut self, topics: Vec<String>, filters: SubscriptionFilters) {
         for topic in topics {
+            match topic.as_str() {
+                "pty.output" => self.filters.pty_ids = filters.pty_ids.clone(),
+                "acp.event" | "acp.prompt_request" => {
+                    self.filters.session_ids = filters.session_ids.clone();
+                }
+                "git.changed" | "fs.changed" => {
+                    self.filters.worktree_ids = filters.worktree_ids.clone();
+                }
+                "mailbox.event" => self.filters.run_ids = filters.run_ids.clone(),
+                "work_item.changed" => {
+                    self.filters.work_item_ids = filters.work_item_ids.clone();
+                }
+                _ => {}
+            }
             self.topics.insert(topic);
-        }
-        if filters.pty_ids.is_some() {
-            self.filters.pty_ids = filters.pty_ids;
-        }
-        if filters.session_ids.is_some() {
-            self.filters.session_ids = filters.session_ids;
-        }
-        if filters.worktree_ids.is_some() {
-            self.filters.worktree_ids = filters.worktree_ids;
-        }
-        if filters.run_ids.is_some() {
-            self.filters.run_ids = filters.run_ids;
-        }
-        if !filters.work_item_ids.is_empty() {
-            self.filters.work_item_ids = filters.work_item_ids;
         }
     }
 
     pub fn unsubscribe(&mut self, topics: &[String]) {
         if topics.is_empty() {
             self.topics.clear();
+            self.filters = SubscriptionFilters::default();
             return;
         }
         for topic in topics {
             self.topics.remove(topic);
+        }
+        if !self.topics.contains("pty.output") {
+            self.filters.pty_ids = None;
+        }
+        if !self.topics.contains("acp.event") && !self.topics.contains("acp.prompt_request") {
+            self.filters.session_ids = None;
+        }
+        if !self.topics.contains("git.changed") && !self.topics.contains("fs.changed") {
+            self.filters.worktree_ids = None;
+        }
+        if !self.topics.contains("mailbox.event") {
+            self.filters.run_ids = None;
+        }
+        if !self.topics.contains("work_item.changed") {
+            self.filters.work_item_ids.clear();
         }
     }
 

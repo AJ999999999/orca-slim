@@ -58,14 +58,19 @@ export function BotScorecardPanel() {
       .catch(() => setWaves([]))
   }, [tab, daemonUnavailable])
 
-  const handleApproveUpgrade = async (botId: Parameters<typeof botApplyModelUpgrade>[0]['bot_id'], role: string, candidate: string) => {
+  const handleApproveUpgrade = async (
+    botId: Parameters<typeof botApplyModelUpgrade>[0]['bot_id'],
+    role: string,
+    candidate: string,
+    evalPassed: boolean,
+  ) => {
     setUpgradingBot(botId)
     try {
       await botApplyModelUpgrade({
         bot_id: botId,
         role,
         target_model: candidate,
-        eval_passed: true,
+        eval_passed: evalPassed,
       })
       await refresh()
     } finally {
@@ -227,25 +232,40 @@ export function BotScorecardPanel() {
                               {bot.model_policy.upgrade_policy}
                             </span>
                           )}
-                          {bot.pending_upgrade && (
-                            <button
-                              type="button"
-                              className="pill-btn active mono"
-                              disabled={upgradingBot === bot.bot_id}
-                              title={`Approve upgrade ${bot.pending_upgrade.current_model} -> ${bot.pending_upgrade.candidate_model} (${bot.pending_upgrade.status})`}
-                              onClick={() =>
-                                void handleApproveUpgrade(
-                                  bot.bot_id,
-                                  bot.pending_upgrade!.role,
-                                  bot.pending_upgrade!.candidate_model,
-                                )
-                              }
-                            >
-                              {upgradingBot === bot.bot_id
-                                ? 'Upgrading...'
-                                : `Approve ${bot.pending_upgrade.candidate_model}`}
-                            </button>
-                          )}
+                          {bot.pending_upgrade && (() => {
+                            const pu = bot.pending_upgrade
+                            const requiresEval =
+                              pu.policy === 'propose_after_eval' || pu.policy === 'auto_after_eval'
+                            const evalVerified =
+                              pu.status === 'ready_for_gate' || pu.status === 'auto_eligible'
+                            const canApprove = !requiresEval || evalVerified
+                            return (
+                              <button
+                                type="button"
+                                className={`pill-btn mono ${canApprove ? 'active' : ''}`}
+                                disabled={upgradingBot === bot.bot_id || !canApprove}
+                                title={
+                                  canApprove
+                                    ? `Approve upgrade ${pu.current_model} -> ${pu.candidate_model} (${pu.status})`
+                                    : `Eval required before approving ${pu.candidate_model} (status: ${pu.status})`
+                                }
+                                onClick={() =>
+                                  void handleApproveUpgrade(
+                                    bot.bot_id,
+                                    pu.role,
+                                    pu.candidate_model,
+                                    evalVerified,
+                                  )
+                                }
+                              >
+                                {upgradingBot === bot.bot_id
+                                  ? 'Upgrading...'
+                                  : canApprove
+                                    ? `Approve ${pu.candidate_model}`
+                                    : `Eval needed (${pu.candidate_model})`}
+                              </button>
+                            )
+                          })()}
                         </div>
                       )}
 

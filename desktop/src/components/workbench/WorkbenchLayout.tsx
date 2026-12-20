@@ -1,6 +1,6 @@
 import type { ReactNode } from 'react'
 import { Group, Panel, Separator, useDefaultLayout } from 'react-resizable-panels'
-import { Bot, Database, FileCode2, GitCompare, Inbox, X } from 'lucide-react'
+import { Bot, Database, FileCode2, GitCompare, Inbox, ListChecks, X } from 'lucide-react'
 import { useLayoutStore } from '../../stores/layoutStore'
 import { Sidebar } from './Sidebar'
 import { Topbar } from './Topbar'
@@ -9,6 +9,7 @@ import { VaultInsightsPanel } from '../VaultInsightsPanel'
 import { DiffPanel } from '../diff/DiffPanel'
 import { FileEditorPanel } from '../editor/FileEditorPanel'
 import { DecisionInboxPanel } from '../review/DecisionInboxPanel'
+import { ReviewQueuePanel } from '../ReviewQueuePanel'
 import { BotScorecardPanel } from '../bots/BotScorecardPanel'
 import { BotHomeChatPanel } from '../bots/BotHomeChatPanel'
 import { PanelErrorBoundary } from './PanelErrorBoundary'
@@ -206,6 +207,15 @@ export function WorkbenchLayout({
                                 <Bot size={13} />
                                 Bots
                               </button>
+                              <button
+                                role="tab"
+                                aria-selected={rightPaneTab === 'review'}
+                                className={`pane-tab ${rightPaneTab === 'review' ? 'active' : ''}`}
+                                onClick={() => setRightPaneTab('review')}
+                              >
+                                <ListChecks size={13} />
+                                Review
+                              </button>
                             </div>
                             <button
                               className="icon-btn"
@@ -227,6 +237,8 @@ export function WorkbenchLayout({
                                 <DecisionInboxPanel />
                               ) : rightPaneTab === 'scorecard' ? (
                                 <BotScorecardPanel />
+                              ) : rightPaneTab === 'review' ? (
+                                <ReviewQueuePanel />
                               ) : (
                                 <VaultInsightsPanel activeProjectId={activeProjectId} />
                               )}

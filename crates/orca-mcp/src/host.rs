@@ -132,7 +132,13 @@ impl SharedMcpHost {
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
 
-        let child = cmd.spawn()?;
+        let mut child = cmd.spawn()?;
+        if let Some(mut stdout) = child.stdout.take() {
+            tokio::spawn(async move {
+                let mut sink = tokio::io::sink();
+                let _ = tokio::io::copy(&mut stdout, &mut sink).await;
+            });
+        }
         let pid = child.id();
         let started_at = Utc::now().timestamp_millis();
 

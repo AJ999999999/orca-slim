@@ -175,7 +175,8 @@ impl AcpTransportSession {
             .envs(&sealed_env)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null());
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
 
         let mut child = cmd.spawn()?;
         let stdin = child
@@ -242,6 +243,9 @@ impl AcpTransportSession {
                         let _ = ev_tx.send(AcpEvent::UsageUpdate { usage });
                     }
                 }
+            }
+            for (_, tx) in pending_reader.lock().await.drain() {
+                let _ = tx.send(Err("acp stdout closed before response".into()));
             }
             let _ = ev_tx.send(AcpEvent::SessionExit {
                 reason: "stdout closed".into(),
@@ -472,12 +476,27 @@ impl AcpTransportSession {
             "method": method,
             "params": params,
         });
-        self.write_json(&req).await?;
+        if let Err(err) = self.write_json(&req).await {
+            self.pending.lock().await.remove(&id);
+            return Err(err);
+        }
 
-        match rx.await {
-            Ok(Ok(val)) => Ok(val),
-            Ok(Err(e)) => Err(AcpError::Protocol(e)),
-            Err(_) => Err(AcpError::Protocol("acp response channel closed".into())),
+        let timeout_dur = match method {
+            "session/prompt" => std::time::Duration::from_secs(900),
+            "session/compact" => std::time::Duration::from_secs(120),
+            _ => std::time::Duration::from_secs(60),
+        };
+        match tokio::time::timeout(timeout_dur, rx).await {
+            Ok(Ok(Ok(val))) => Ok(val),
+            Ok(Ok(Err(e))) => Err(AcpError::Protocol(e)),
+            Ok(Err(_)) => Err(AcpError::Protocol("acp response channel closed".into())),
+            Err(_) => {
+                self.pending.lock().await.remove(&id);
+                Err(AcpError::Protocol(format!(
+                    "acp request '{method}' timed out after {}s",
+                    timeout_dur.as_secs()
+                )))
+            }
         }
     }
 
@@ -547,14 +566,26 @@ pub async fn discover_agent_capabilities(
             let _ = sess.close().await;
 
             // Copilot cannot delete sessions over ACP; clean up its disposable session-state dir if present.
-            if agent == AgentKind::Copilot && !native_id.is_empty() && !native_id.contains(['/', '\\']) {
+            if agent == AgentKind::Copilot && is_safe_probe_session_id(&native_id) {
                 if let Ok(home) = std::env::var("COPILOT_HOME").or_else(|_| {
                     std::env::var("USERPROFILE")
                         .or_else(|_| std::env::var("HOME"))
                         .map(|h| format!("{h}/.copilot"))
                 }) {
-                    let state_dir = PathBuf::from(home).join("session-state").join(&native_id);
-                    let _ = std::fs::remove_dir_all(state_dir);
+                    let state_root = PathBuf::from(home).join("session-state");
+                    let state_dir = state_root.join(&native_id);
+                    if let (Ok(canon_root), Ok(meta)) = (
+                        std::fs::canonicalize(&state_root),
+                        std::fs::symlink_metadata(&state_dir),
+                    ) {
+                        if !meta.file_type().is_symlink() && meta.is_dir() {
+                            if let Ok(canon_dir) = std::fs::canonicalize(&state_dir) {
+                                if canon_dir.starts_with(&canon_root) && canon_dir != canon_root {
+                                    let _ = std::fs::remove_dir_all(canon_dir);
+                                }
+                            }
+                        }
+                    }
                 }
             }
             Ok(caps)
@@ -568,6 +599,16 @@ pub async fn discover_agent_capabilities(
 
     let _ = std::fs::remove_dir_all(&probe_dir);
     res
+}
+
+fn is_safe_probe_session_id(id: &str) -> bool {
+    !id.is_empty()
+        && id != "."
+        && id != ".."
+        && !id.contains("..")
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
 }
 
 fn flatten_config_option_choices(options_val: Option<&Value>) -> Vec<AcpConfigChoice> {

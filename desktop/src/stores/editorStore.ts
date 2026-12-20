@@ -222,6 +222,19 @@ export const useEditorStore = create<EditorState>((set, get) => ({
     const wtId = get().worktreeId
     const tab = get().tabs.find((t) => t.path === path)
     if (!wtId || !tab || tab.saving) return false
+    if (tab.truncated && !opts?.force) {
+      set((s) => ({
+        tabs: s.tabs.map((t) =>
+          t.path === path
+            ? {
+                ...t,
+                error: 'File was truncated (>4 MiB) on read. Saving is disabled to prevent data loss.',
+              }
+            : t,
+        ),
+      }))
+      return false
+    }
 
     set((s) => ({
       tabs: s.tabs.map((t) => (t.path === path ? { ...t, saving: true, error: null } : t)),

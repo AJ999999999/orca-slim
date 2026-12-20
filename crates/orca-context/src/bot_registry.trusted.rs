@@ -313,9 +313,13 @@ impl BotRegistry {
                 &format!("bots/{slug}/bot.yaml"),
                 DEFAULT_BOT_FILE_MAX_BYTES,
             )?;
-            let parsed_yaml: Option<RawBotYaml> = yaml_opt
-                .as_ref()
-                .and_then(|(s, _)| serde_yaml::from_str(s).ok());
+            let parsed_yaml: Option<RawBotYaml> = match yaml_opt.as_ref() {
+                Some((s, _)) => Some(
+                    serde_yaml::from_str(s)
+                        .map_err(|e| format!("failed to parse bots/{slug}/bot.yaml: {e}"))?,
+                ),
+                None => None,
+            };
             if let Some(ref raw) = parsed_yaml {
                 if let Some(ref declared_id) = raw.id {
                     validate_slug(declared_id)?;

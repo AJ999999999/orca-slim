@@ -590,6 +590,18 @@ impl CoreDb {
         }
         let mut conn = self.lock_conn();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        // Recover stale running jobs left behind by a crash/restart (10 min lease).
+        let stale_before_ms = now_ms - 10 * 60_000;
+        tx.execute(
+            "UPDATE background_jobs
+             SET status = CASE WHEN attempts < 3 THEN 'pending' ELSE 'failed' END,
+                 not_before = CASE WHEN attempts < 3 THEN ?1 ELSE not_before END,
+                 updated_at = ?1
+             WHERE status = 'running' AND updated_at < ?2",
+            params![now_ms, stale_before_ms],
+        )?;
+
         let rows: Vec<(
             String,
             String,
@@ -674,12 +686,36 @@ impl CoreDb {
 
     pub fn finish_background_job(&self, job_id: &str, ok: bool, now_ms: i64) -> StorageResult<()> {
         self.assert_active()?;
-        let status = if ok { "done" } else { "failed" };
         let conn = self.lock_conn();
-        conn.execute(
-            "UPDATE background_jobs SET status = ?1, updated_at = ?2 WHERE id = ?3",
-            params![status, now_ms, job_id],
-        )?;
+        if ok {
+            conn.execute(
+                "UPDATE background_jobs SET status = 'done', updated_at = ?1 WHERE id = ?2",
+                params![now_ms, job_id],
+            )?;
+        } else {
+            let attempts: i64 = conn
+                .query_row(
+                    "SELECT attempts FROM background_jobs WHERE id = ?1",
+                    params![job_id],
+                    |r| r.get(0),
+                )
+                .optional()?
+                .unwrap_or(3);
+            if attempts < 3 {
+                let backoff_ms = 30_000i64 << attempts.saturating_sub(1).min(4);
+                conn.execute(
+                    "UPDATE background_jobs
+                     SET status = 'pending', not_before = ?1, updated_at = ?2
+                     WHERE id = ?3",
+                    params![now_ms + backoff_ms, now_ms, job_id],
+                )?;
+            } else {
+                conn.execute(
+                    "UPDATE background_jobs SET status = 'failed', updated_at = ?1 WHERE id = ?2",
+                    params![now_ms, job_id],
+                )?;
+            }
+        }
         Ok(())
     }
 

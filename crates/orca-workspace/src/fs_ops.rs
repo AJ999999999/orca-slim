@@ -190,15 +190,29 @@ pub fn stat_contained_file(root: &Path, rel_path: &str) -> WorkspaceResult<FsSta
             size_bytes: Some(sym_meta.len()),
         });
     }
-    let bytes = fs::read(&canonical_candidate)?;
+    let digest = stream_sha256_hex(&canonical_candidate)?;
     Ok(FsStatResult {
         path: norm,
         exists: true,
         is_file: true,
-        sha256: Some(sha256_hex(&bytes)),
+        sha256: Some(digest),
         mtime_ms: Some(mtime_ms(&sym_meta)),
         size_bytes: Some(sym_meta.len()),
     })
+}
+
+fn stream_sha256_hex(path: &Path) -> WorkspaceResult<String> {
+    let mut file = File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 65536];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(format!("{:x}", hasher.finalize()))
 }
 
 /// Atomically writes a contained file (temp file in same directory + rename) with optional

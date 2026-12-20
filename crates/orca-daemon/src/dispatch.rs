@@ -363,19 +363,20 @@ async fn dispatch_inner(
                 .get("force")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
-            state.watchers.unwatch_worktree(&id).await;
             if let Some(wt) = state.core_db.get_worktree(&id).map_err(internal)? {
                 if wt.archived_at.is_none() && wt.kind == WorktreeKind::GitWorktree {
                     if let Some(proj) = state.core_db.get_project(&wt.project_id).map_err(internal)?
                     {
-                        let _ = remove_worktree(
+                        remove_worktree(
                             &PathBuf::from(&proj.root_path),
                             &PathBuf::from(&wt.path),
                             force,
-                        );
+                        )
+                        .map_err(internal)?;
                     }
                 }
             }
+            state.watchers.unwatch_worktree(&id).await;
             let deleted = state.core_db.delete_worktree(&id).map_err(internal)?;
             Ok(json!({ "deleted": deleted }))
         }
