@@ -431,11 +431,11 @@ export function AgentChatPanel({ projectId, worktreeId }: Props) {
                   type="button"
                   className="acp-btn acp-btn-ghost acp-btn-xs"
                   style={{ padding: '0 2px', marginLeft: 2 }}
-                  title="Close session"
+                  title="Close session (keeps journal history)"
                   aria-label={`Close ${s.agent_kind} session`}
                   onClick={(e) => {
                     e.stopPropagation()
-                    void closeSession(s.id, true)
+                    void closeSession(s.id, false)
                   }}
                 >
                   <X size={11} />
@@ -530,8 +530,8 @@ export function AgentChatPanel({ projectId, worktreeId }: Props) {
             type="button"
             className="acp-btn acp-btn-ghost acp-btn-xs"
             style={{ marginLeft: 'auto' }}
-            onClick={() => void closeSession(activeSession.id, true)}
-            title="Close session"
+            onClick={() => void closeSession(activeSession.id, false)}
+            title="Close session (keeps journal history)"
           >
             <X size={12} />
             <span>Close</span>

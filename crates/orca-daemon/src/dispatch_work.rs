@@ -1080,6 +1080,79 @@ fn handle_bot_schedule_run(
     Ok(json!({ "schedule": entry, "work_item": wi }))
 }
 
+/// Scans persisted bot schedules and enqueues work items for any enabled schedule whose interval has elapsed.
+pub fn run_due_bot_schedules(state: &Arc<DaemonState>, now_ms: i64) -> usize {
+    let mut items = load_schedules_vec(state);
+    if items.is_empty() {
+        return 0;
+    }
+
+    let mut changed = false;
+    let mut enqueued = 0usize;
+    for item in &mut items {
+        let enabled = item.get("enabled").and_then(Value::as_bool).unwrap_or(true);
+        if !enabled {
+            continue;
+        }
+        let interval_mins = item
+            .get("interval_mins")
+            .and_then(Value::as_u64)
+            .unwrap_or(60)
+            .max(1);
+        let interval_ms = (interval_mins as i64).saturating_mul(60_000);
+        let last_run_at = item.get("last_run_at").and_then(Value::as_i64);
+        let is_due = match last_run_at {
+            None => true,
+            Some(prev) => now_ms.saturating_sub(prev) >= interval_ms,
+        };
+        if !is_due {
+            continue;
+        }
+
+        let Some(id) = item.get("id").and_then(Value::as_str).map(ToOwned::to_owned) else {
+            continue;
+        };
+        let bot_s = item.get("bot_id").and_then(Value::as_str).unwrap_or("cos");
+        let bot_id = BotId::from_str(bot_s).unwrap_or(BotId::Cos);
+        let label = item
+            .get("label")
+            .and_then(Value::as_str)
+            .unwrap_or("Scheduled run");
+        let action = item.get("action").cloned().unwrap_or(Value::Null);
+        let wi_id = format!("sched-wi-{}", Uuid::new_v4().simple());
+
+        if let Ok(wi) = state.core_db.enqueue_work_item(&EnqueueWorkItemInput {
+            id: wi_id,
+            app_id: "fleet".into(),
+            app_kind: AppKind::Service,
+            owner_bot: bot_id,
+            dedupe_key: format!("sched:{id}:{}", now_ms / interval_ms),
+            title: format!("[Schedule] {label}"),
+            priority: 1,
+            payload: json!({ "schedule_id": id, "action": action }),
+            now_ms,
+            lane: WorkLane::Ops,
+            campaign_id: None,
+            wave_id: None,
+            track: None,
+        }) {
+            item["last_run_at"] = json!(now_ms);
+            changed = true;
+            enqueued += 1;
+            emit_work_item_changed(state, &wi, None);
+        }
+    }
+
+    if changed {
+        let _ = state.index_db.set_cache(
+            BOT_SCHEDULES_CACHE_KEY,
+            &Value::Array(items),
+            now_ms + 365 * 24 * 60 * 60 * 1000,
+        );
+    }
+    enqueued
+}
+
 fn handle_bot_metrics(state: &Arc<DaemonState>, params: &Value) -> Result<Value, (i32, String)> {
     let bots: Vec<BotId> = match params.get("bot_id").and_then(Value::as_str) {
         Some(bot_s) => {

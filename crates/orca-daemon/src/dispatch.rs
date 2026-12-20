@@ -61,70 +61,22 @@ pub fn spawn_acp_event_pump(
     mut ev_rx: mpsc::UnboundedReceiver<AcpEvent>,
 ) {
     tokio::spawn(async move {
-        while let Some(ev) = ev_rx.recv().await {
-            let epoch = state
+        const DELTA_FLUSH_WINDOW: std::time::Duration = std::time::Duration::from_millis(60);
+
+        let lookup_epoch = |state: &DaemonState, session_id: &str| -> i64 {
+            state
                 .core_db
-                .get_agent_session(&session_id)
+                .get_agent_session(session_id)
                 .ok()
                 .flatten()
                 .map(|r| r.context_epoch)
-                .unwrap_or(1);
+                .unwrap_or(1)
+        };
 
-            match &ev {
-                AcpEvent::RequestPrompt {
-                    request_id,
-                    method,
-                    params,
-                } => {
-                    let kind = if method.to_ascii_lowercase().contains("elicit") {
-                        "elicitation"
-                    } else {
-                        "permission"
-                    };
-                    let notif = AcpPromptRequestNotification {
-                        session_id: session_id.clone(),
-                        request_id: request_id.clone(),
-                        kind: kind.to_string(),
-                        method: method.clone(),
-                        params: params.clone(),
-                        created_at: Utc::now().timestamp_millis(),
-                    };
-                    let key = (session_id.clone(), canonical_request_id_key(request_id));
-                    state.pending_prompts.lock().await.insert(key, notif.clone());
-                    state
-                        .event_bus
-                        .publish(DaemonNotification::AcpPromptRequest(notif));
-                }
-                AcpEvent::UsageUpdate { usage } => {
-                    let now_ms = Utc::now().timestamp_millis();
-                    let action = {
-                        let mut comp = state.compaction.lock().await;
-                        comp.on_usage_observed(&session_id, usage, now_ms)
-                    };
-                    if let Ok(Some(mut rec)) = state.core_db.get_agent_session(&session_id) {
-                        rec.last_usage = Some(usage.clone());
-                        if let CompactionAction::Schedule { deadline_at_ms } = action {
-                            rec.compaction_deadline_at = Some(deadline_at_ms);
-                        }
-                        rec.updated_at = now_ms;
-                        let _ = state.core_db.upsert_agent_session(&rec);
-                    }
-                    if let CompactionAction::Schedule { deadline_at_ms } = action {
-                        emit_compaction_state(
-                            &state,
-                            &session_id,
-                            epoch,
-                            "scheduled",
-                            Some(deadline_at_ms),
-                        );
-                    }
-                }
-                _ => {}
-            }
-
-            if let Ok(payload) = serde_json::to_value(&ev) {
+        let emit_event = |state: &DaemonState, session_id: &str, epoch: i64, ev: &AcpEvent| {
+            if let Ok(payload) = serde_json::to_value(ev) {
                 if let Ok(seq) = state.core_db.append_journal_event(
-                    &session_id,
+                    session_id,
                     epoch,
                     None,
                     "acp.event",
@@ -134,12 +86,167 @@ pub fn spawn_acp_event_pump(
                     state
                         .event_bus
                         .publish(DaemonNotification::AcpEvent(AcpEventNotification {
-                            session_id: session_id.clone(),
+                            session_id: session_id.to_string(),
                             seq,
                             epoch,
                             turn_id: None,
                             event: payload,
                         }));
+                }
+            }
+        };
+
+        let mut pending_text = String::new();
+        let mut pending_thinking = String::new();
+        let mut flush_deadline: Option<tokio::time::Instant> = None;
+
+        let flush_pending = |state: &DaemonState,
+                             session_id: &str,
+                             pending_thinking: &mut String,
+                             pending_text: &mut String,
+                             flush_deadline: &mut Option<tokio::time::Instant>| {
+            if pending_thinking.is_empty() && pending_text.is_empty() {
+                *flush_deadline = None;
+                return;
+            }
+            let epoch = lookup_epoch(state, session_id);
+            if !pending_thinking.is_empty() {
+                let text = std::mem::take(pending_thinking);
+                emit_event(state, session_id, epoch, &AcpEvent::ThinkingDelta { text });
+            }
+            if !pending_text.is_empty() {
+                let text = std::mem::take(pending_text);
+                emit_event(state, session_id, epoch, &AcpEvent::TextDelta { text });
+            }
+            *flush_deadline = None;
+        };
+
+        loop {
+            let next_ev = match flush_deadline {
+                Some(deadline) => tokio::select! {
+                    ev = ev_rx.recv() => ev,
+                    _ = tokio::time::sleep_until(deadline) => {
+                        flush_pending(
+                            &state,
+                            &session_id,
+                            &mut pending_thinking,
+                            &mut pending_text,
+                            &mut flush_deadline,
+                        );
+                        continue;
+                    }
+                },
+                None => ev_rx.recv().await,
+            };
+
+            let Some(ev) = next_ev else {
+                flush_pending(
+                    &state,
+                    &session_id,
+                    &mut pending_thinking,
+                    &mut pending_text,
+                    &mut flush_deadline,
+                );
+                break;
+            };
+
+            match ev {
+                AcpEvent::TextDelta { text } => {
+                    if !pending_thinking.is_empty() {
+                        flush_pending(
+                            &state,
+                            &session_id,
+                            &mut pending_thinking,
+                            &mut pending_text,
+                            &mut flush_deadline,
+                        );
+                    }
+                    pending_text.push_str(&text);
+                    if flush_deadline.is_none() {
+                        flush_deadline = Some(tokio::time::Instant::now() + DELTA_FLUSH_WINDOW);
+                    }
+                    continue;
+                }
+                AcpEvent::ThinkingDelta { text } => {
+                    if !pending_text.is_empty() {
+                        flush_pending(
+                            &state,
+                            &session_id,
+                            &mut pending_thinking,
+                            &mut pending_text,
+                            &mut flush_deadline,
+                        );
+                    }
+                    pending_thinking.push_str(&text);
+                    if flush_deadline.is_none() {
+                        flush_deadline = Some(tokio::time::Instant::now() + DELTA_FLUSH_WINDOW);
+                    }
+                    continue;
+                }
+                other => {
+                    flush_pending(
+                        &state,
+                        &session_id,
+                        &mut pending_thinking,
+                        &mut pending_text,
+                        &mut flush_deadline,
+                    );
+                    let epoch = lookup_epoch(&state, &session_id);
+
+                    match &other {
+                        AcpEvent::RequestPrompt {
+                            request_id,
+                            method,
+                            params,
+                        } => {
+                            let kind = if method.to_ascii_lowercase().contains("elicit") {
+                                "elicitation"
+                            } else {
+                                "permission"
+                            };
+                            let notif = AcpPromptRequestNotification {
+                                session_id: session_id.clone(),
+                                request_id: request_id.clone(),
+                                kind: kind.to_string(),
+                                method: method.clone(),
+                                params: params.clone(),
+                                created_at: Utc::now().timestamp_millis(),
+                            };
+                            let key = (session_id.clone(), canonical_request_id_key(request_id));
+                            state.pending_prompts.lock().await.insert(key, notif.clone());
+                            state
+                                .event_bus
+                                .publish(DaemonNotification::AcpPromptRequest(notif));
+                        }
+                        AcpEvent::UsageUpdate { usage } => {
+                            let now_ms = Utc::now().timestamp_millis();
+                            let action = {
+                                let mut comp = state.compaction.lock().await;
+                                comp.on_usage_observed(&session_id, usage, now_ms)
+                            };
+                            if let Ok(Some(mut rec)) = state.core_db.get_agent_session(&session_id)
+                            {
+                                rec.last_usage = Some(usage.clone());
+                                if let CompactionAction::Schedule { deadline_at_ms } = action {
+                                    rec.compaction_deadline_at = Some(deadline_at_ms);
+                                }
+                                rec.updated_at = now_ms;
+                                let _ = state.core_db.upsert_agent_session(&rec);
+                            }
+                            if let CompactionAction::Schedule { deadline_at_ms } = action {
+                                emit_compaction_state(
+                                    &state,
+                                    &session_id,
+                                    epoch,
+                                    "scheduled",
+                                    Some(deadline_at_ms),
+                                );
+                            }
+                        }
+                        _ => {}
+                    }
+
+                    emit_event(&state, &session_id, epoch, &other);
                 }
             }
         }

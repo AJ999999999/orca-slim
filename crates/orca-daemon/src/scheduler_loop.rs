@@ -358,6 +358,8 @@ pub async fn run_scheduler_tick(state: &Arc<DaemonState>, now_ms: i64) -> Option
         return None;
     }
 
+    let _ = crate::dispatch_work::run_due_bot_schedules(state, now_ms);
+
     let counts = state.core_db.scheduler_counts().ok()?;
     let pending_prompts = state.pending_prompts.lock().await.len();
     let review_wip = counts.ready_for_review + counts.in_review + pending_prompts;

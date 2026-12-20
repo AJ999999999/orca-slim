@@ -119,10 +119,10 @@ export function BotScorecardPanel() {
             className="secondary"
             disabled={runningEval || daemonUnavailable}
             onClick={() => void runGoldenEval()}
-            title="Run Golden Eval Suite"
+            title="Validate Golden Eval JSON fixtures (schema/consistency check, no live model run)"
           >
             {runningEval ? <Loader2 size={12} className="spin" /> : <Play size={12} />}
-            Run Golden Eval
+            Validate Fixtures
           </button>
           <button
             type="button"
@@ -147,9 +147,9 @@ export function BotScorecardPanel() {
       )}
 
       {evalSummary && (
-        <div className="scorecard-eval-banner">
+        <div className="scorecard-eval-banner" title="Validates Golden Eval JSON fixture self-consistency only; does not run live model evaluations.">
           <Activity size={13} className="muted-icon" />
-          <span>Golden Eval:</span>
+          <span>Fixture Check:</span>
           <span
             className={`badge ${
               evalSummary.total_cases > 0 && evalSummary.failed_cases === 0

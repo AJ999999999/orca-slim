@@ -649,7 +649,7 @@ export const useSessionStore = create<SessionState>((set, get) => ({
     }
   },
 
-  closeSession: async (sessionId, deleteRecord = true) => {
+  closeSession: async (sessionId, deleteRecord = false) => {
     set({ error: null })
     try {
       if (get().activeSessionId === sessionId) {

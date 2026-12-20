@@ -242,7 +242,11 @@ export function Sidebar() {
                     className="icon-btn danger"
                     title="Remove project"
                     aria-label="Remove project"
-                    onClick={() => void deleteProject(p.id)}
+                    onClick={() => {
+                      if (window.confirm(`Remove project "${p.name}" from Orca? (Files on disk will not be deleted.)`)) {
+                        void deleteProject(p.id)
+                      }
+                    }}
                   >
                     <Trash2 size={12} />
                   </button>
@@ -489,7 +493,11 @@ export function Sidebar() {
                     <button
                       className="icon-btn"
                       title="Archive worktree"
-                      onClick={() => void archiveWorktree(w.id)}
+                      onClick={() => {
+                        if (window.confirm(`Archive worktree "${label}"?`)) {
+                          void archiveWorktree(w.id)
+                        }
+                      }}
                     >
                       <Archive size={12} />
                     </button>
@@ -498,7 +506,11 @@ export function Sidebar() {
                     <button
                       className="icon-btn danger"
                       title="Remove worktree"
-                      onClick={() => void removeWorktree(w.id, false)}
+                      onClick={() => {
+                        if (window.confirm(`Remove worktree "${label}"? Uncommitted changes may block removal.`)) {
+                          void removeWorktree(w.id, false)
+                        }
+                      }}
                     >
                       <Trash2 size={12} />
                     </button>

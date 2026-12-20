@@ -335,13 +335,6 @@ export function HandoffDispatchModal({ projectId, worktreeId, onClose }: Props) 
               ),
             )
 
-            // Verify HMAC nonce & fetch brief
-            await daemonRpc('dispatch.fetch_brief', {
-              dispatch_id: dispatch.dispatch_id,
-              nonce: dispatch.nonce,
-              run_id: run.id,
-            })
-
             const sess = await daemonRpc<AgentSessionRecord>('session.start', {
               project_id: projectId,
               worktree_id: targetWt,
@@ -359,7 +352,7 @@ export function HandoffDispatchModal({ projectId, worktreeId, onClose }: Props) 
 
             void daemonRpc('session.prompt', {
               session_id: sess.id,
-              text: `[Run ${run.id.slice(0, 8)} · Dispatch ${dispatch.dispatch_id.slice(0, 8)}]\n\n${w.taskPrompt.trim()}`,
+              text: `[Run ${run.id} · Dispatch ${dispatch.dispatch_id} · Nonce ${dispatch.nonce}]\n\n${w.taskPrompt.trim()}`,
             })
               .then(() => {
                 setWorkerStatuses((prev) =>
