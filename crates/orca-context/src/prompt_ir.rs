@@ -105,33 +105,6 @@ pub fn add_trusted_kernel_block(
     Ok(())
 }
 
-/// A prompt block tagged with its ontology scope (`Session`, `App`, `Campaign`, `Global`)
-/// for deterministic filtering and Anti-OAS amnesic re-runs.
-#[derive(Debug, Clone)]
-pub struct ScopedContextBlock {
-    pub scope: orca_protocol::ContextScope,
-    pub block: PromptBlock,
-    /// When false, omitted during an Anti-OAS amnesic re-derivation (prevents old memory hijack).
-    pub is_kernel_invariant: bool,
-}
-
-/// Compiles blocks with strict per-scope byte caps. When `amnesic` is true (Anti-OAS mode),
-/// historical `App`/`Campaign`/`Global` memory blocks are stripped while keeping `SOUL.md` kernel
-/// invariants and current `Session` primary evidence intact.
-pub fn compile_scoped_context(scoped: &[ScopedContextBlock], amnesic: bool) -> String {
-    let mut kept = Vec::with_capacity(scoped.len());
-    for entry in scoped {
-        if amnesic
-            && !entry.is_kernel_invariant
-            && entry.scope != orca_protocol::ContextScope::Session
-        {
-            continue;
-        }
-        kept.push(entry.block.clone());
-    }
-    compile_prompt_ir(&kept)
-}
-
 /// Returns true when an error message indicates rate limit / daily quota exhaustion (`429`).
 pub fn is_quota_error(err: &str) -> bool {
     let lower = err.to_ascii_lowercase();
@@ -301,50 +274,7 @@ mod tests {
     }
 
     #[test]
-    fn amnesic_scoped_context_strips_historical_memory_and_fallback_rotates_on_429() {
-        let blocks = vec![
-            ScopedContextBlock {
-                scope: orca_protocol::ContextScope::Global,
-                is_kernel_invariant: true,
-                block: PromptBlock {
-                    id: "soul".into(),
-                    label: "SOUL".into(),
-                    trust: TrustLevel::TrustedKernel,
-                    cache_tier: CacheTier::ImmutableKernel,
-                    max_bytes: None,
-                    body: "Kernel rule".into(),
-                },
-            },
-            ScopedContextBlock {
-                scope: orca_protocol::ContextScope::App,
-                is_kernel_invariant: false,
-                block: PromptBlock {
-                    id: "old-mem".into(),
-                    label: "Old App Lesson".into(),
-                    trust: TrustLevel::TrustedKernel,
-                    cache_tier: CacheTier::SessionStable,
-                    max_bytes: None,
-                    body: "Historical assumption".into(),
-                },
-            },
-            ScopedContextBlock {
-                scope: orca_protocol::ContextScope::Session,
-                is_kernel_invariant: false,
-                block: PromptBlock {
-                    id: "raw-err".into(),
-                    label: "Raw Pod Log".into(),
-                    trust: TrustLevel::UntrustedExternal,
-                    cache_tier: CacheTier::TurnDelta,
-                    max_bytes: None,
-                    body: "OOMKilled".into(),
-                },
-            },
-        ];
-        let amnesic = compile_scoped_context(&blocks, true);
-        assert!(amnesic.contains("Kernel rule"));
-        assert!(amnesic.contains("OOMKilled"));
-        assert!(!amnesic.contains("Historical assumption"));
-
+    fn fallback_rotates_on_429() {
         assert!(is_quota_error("HTTP 429 RESOURCE_EXHAUSTED: daily limit"));
         assert!(!is_quota_error("syntax error on line 4"));
         let pol = orca_protocol::ModelPolicy {

@@ -8,7 +8,6 @@ pub mod env_sealer;
 pub mod handoff;
 pub mod prompt_ir;
 pub mod skills;
-pub mod sleep_dream;
 
 pub use adapters::{
     gitlab_dedupe_key, jira_dedupe_key, openshift_dedupe_key, wrap_untrusted_external,
@@ -27,11 +26,8 @@ pub use distiller::{distill_episode, DistilledInsight};
 pub use env_sealer::{build_sealed_child_env, seal_shared_tool_env, ChildEnvRole, SealedEnvRequest};
 pub use handoff::{clean_terminal_transcript, StructuredHandoffPacket};
 pub use prompt_ir::{
-    add_trusted_kernel_block, build_immutable_kernel, compile_prompt_ir, compile_scoped_context,
-    fence_quoted_text, is_quota_error, next_fallback_model, sanitize_inline_untrusted, CacheTier,
-    PromptBlock, ScopedContextBlock, TrustLevel, MAX_TRUSTED_KERNEL_BLOCK_BYTES,
+    add_trusted_kernel_block, build_immutable_kernel, compile_prompt_ir, fence_quoted_text,
+    is_quota_error, next_fallback_model, sanitize_inline_untrusted, CacheTier, PromptBlock,
+    TrustLevel, MAX_TRUSTED_KERNEL_BLOCK_BYTES,
 };
 pub use skills::{load_skill_index, SkillEntry, SkillIndex};
-pub use sleep_dream::{
-    consolidate_memory_entries, hook_deny_to_decision_gate, MemoryEntry, DEFAULT_MEMORY_DECAY_DAYS,
-};
