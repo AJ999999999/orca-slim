@@ -37,6 +37,7 @@ pub struct DaemonState {
     pub pty_host: PtyHost,
     pub active_sessions: Mutex<HashMap<String, Arc<AcpTransportSession>>>,
     pub compaction: Mutex<IdleCompactionController>,
+    pub scheduler: Mutex<crate::scheduler_loop::SchedulerRuntime>,
     pub event_bus: EventBus,
     pub mcp_host: SharedMcpHost,
     pub pending_prompts: Mutex<HashMap<(String, String), AcpPromptRequestNotification>>,
@@ -515,6 +516,7 @@ async fn dispatch_inner(
                     orca_storage::StorageError::Forbidden(msg) => (-32003, msg),
                     other => internal(other),
                 })?;
+            let _ = state.core_db.mark_task_running(&brief.task_id, now);
             let run_id = params
                 .get("run_id")
                 .and_then(Value::as_str)
@@ -556,33 +558,128 @@ async fn dispatch_inner(
                     created_at: msg.created_at,
                 }));
 
-            // Auto-distill durable insights on task settlement / decision gates.
+            // Enqueue episode distillation onto the reserved background lane instead of running inline.
             if kind == "worker_done" || kind == "decision_gate" || kind == "handoff" {
+                let now = Utc::now().timestamp_millis();
                 if let (Some(project_id), Some(text)) = (
                     params.get("project_id").and_then(Value::as_str),
                     body.get("summary").and_then(Value::as_str),
                 ) {
-                    let now = Utc::now().timestamp_millis();
-                    for item in distill_episode(text) {
-                        let _ = state.index_db.insert_insight(&InsightRecord {
-                            id: Uuid::new_v4().to_string(),
-                            project_id: project_id.to_string(),
-                            worktree_id: params
-                                .get("worktree_id")
-                                .and_then(Value::as_str)
-                                .map(ToOwned::to_owned),
-                            session_id: from_session_id.map(ToOwned::to_owned),
-                            run_id: Some(run_id.clone()),
-                            kind: item.kind,
-                            summary: item.summary,
-                            entities: item.entities,
-                            token_cost: item.token_cost,
-                            created_at: now,
-                        });
+                    let _ = state.core_db.enqueue_background_job(
+                        "distill_episode",
+                        project_id,
+                        params.get("worktree_id").and_then(Value::as_str),
+                        from_session_id,
+                        Some(&run_id),
+                        &json!({ "text": text }),
+                        now,
+                        now,
+                    );
+                }
+                if kind == "worker_done" {
+                    if let Some(task_id) = body.get("task_id").and_then(Value::as_str) {
+                        let diff_lines = body.get("diff_lines").and_then(Value::as_i64);
+                        let drift_commits = body
+                            .get("drift_commits")
+                            .and_then(Value::as_i64)
+                            .unwrap_or(0);
+                        let _ = crate::scheduler_loop::run_pre_review_gate(
+                            state,
+                            task_id,
+                            &run_id,
+                            params.get("project_id").and_then(Value::as_str),
+                            params.get("worktree_id").and_then(Value::as_str),
+                            diff_lines,
+                            drift_commits,
+                            now,
+                        )
+                        .await;
                     }
                 }
             }
             Ok(serde_json::to_value(msg).map_err(internal)?)
+        }
+        "review.queue" => {
+            let now = Utc::now().timestamp_millis();
+            let mut blocking_prompts: Vec<AcpPromptRequestNotification> = state
+                .pending_prompts
+                .lock()
+                .await
+                .values()
+                .cloned()
+                .collect();
+            blocking_prompts.sort_by_key(|p| p.created_at);
+            let deliverables = state
+                .core_db
+                .list_review_queue_tasks(now)
+                .map_err(internal)?;
+            Ok(json!({
+                "blocking_prompts": blocking_prompts,
+                "deliverables": deliverables,
+            }))
+        }
+        "review.start" => {
+            let task_id = req_str(&params, "task_id")?;
+            let now = Utc::now().timestamp_millis();
+            state
+                .core_db
+                .start_task_review(&task_id, now)
+                .map_err(internal)?;
+            Ok(json!({ "task_id": task_id, "review_started_at": now }))
+        }
+        "review.resolve" => {
+            let task_id = req_str(&params, "task_id")?;
+            let outcome = req_str(&params, "outcome")?;
+            let now = Utc::now().timestamp_millis();
+            let next_status = state
+                .core_db
+                .resolve_task_review(&task_id, &outcome, now)
+                .map_err(internal)?;
+            Ok(json!({
+                "task_id": task_id,
+                "outcome": outcome,
+                "status": next_status,
+                "resolved_at": now,
+            }))
+        }
+        "scheduler.metrics" => {
+            let window_minutes = params
+                .get("window_minutes")
+                .and_then(Value::as_i64)
+                .unwrap_or(60);
+            let now = Utc::now().timestamp_millis();
+            let counts = state.core_db.scheduler_counts().map_err(internal)?;
+            let pending_prompts = state.pending_prompts.lock().await.len();
+            let review_wip = counts.ready_for_review + counts.in_review + pending_prompts;
+            let metrics = state
+                .core_db
+                .compute_scheduler_metrics(window_minutes, now, review_wip)
+                .map_err(internal)?;
+            let (paused_reason, target_rho, max_review_wip) = {
+                let rt = state.scheduler.lock().await;
+                (
+                    rt.last_paused_reason.clone(),
+                    rt.config.target_rho,
+                    rt.config.max_review_wip,
+                )
+            };
+            Ok(json!({
+                "window_minutes": metrics.window_minutes,
+                "sample_count": metrics.sample_count,
+                "resolved_count": metrics.resolved_count,
+                "avg_wait_ms": metrics.avg_wait_ms,
+                "avg_service_ms": metrics.avg_service_ms,
+                "c_s": metrics.c_s,
+                "rework_rate_p": metrics.rework_rate_p,
+                "rho": metrics.rho,
+                "target_rho": target_rho,
+                "max_review_wip": max_review_wip,
+                "counts": counts,
+                "pending_prompts": pending_prompts,
+                "review_wip": review_wip,
+                "paused_reason": paused_reason,
+                "littles_law_check": metrics.littles_law_check,
+            }))
         }
         "mailbox.read" => {
             let run_id = req_str(&params, "run_id")?;

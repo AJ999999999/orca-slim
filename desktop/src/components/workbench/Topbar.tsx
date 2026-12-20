@@ -4,6 +4,7 @@ import {
   FileCode2,
   GitCompare,
   Inbox,
+  ListChecks,
   Moon,
   PanelLeft,
   Search,
@@ -13,6 +14,7 @@ import {
 } from 'lucide-react'
 import { useLayoutStore } from '../../stores/layoutStore'
 import { useReviewInboxStore } from '../../stores/reviewInboxStore'
+import { useSchedulerStore } from '../../stores/schedulerStore'
 import { useWorkspaceStore } from '../../stores/workspaceStore'
 
 const isMac = typeof navigator !== 'undefined' && navigator.userAgent.includes('Mac')
@@ -37,6 +39,10 @@ export function Topbar() {
 
   const { health, projects, worktrees, activeProjectId, activeWorktreeId } = useWorkspaceStore()
   const pendingGatesCount = useReviewInboxStore((s) => s.gates.length)
+  const reviewWip = useSchedulerStore(
+    (s) => s.liveState?.review_wip ?? s.blockingPrompts.length + s.deliverables.length,
+  )
+  const pausedReason = useSchedulerStore((s) => s.liveState?.paused_reason ?? null)
 
   const activeProject = projects.find((p) => p.id === activeProjectId) ?? null
   const activeWorktree = worktrees.find((w) => w.id === activeWorktreeId) ?? null
@@ -141,6 +147,18 @@ export function Topbar() {
           >
             <Bot size={13} />
             <span>Bots</span>
+          </button>
+          <button
+            className={`topbar-toggle ${rightPaneOpen && rightPaneTab === 'review' ? 'active' : ''}`}
+            onClick={() => toggleRightPane('review')}
+            title={
+              pausedReason
+                ? `Review Queue (${reviewWip} waiting · paused: ${pausedReason})`
+                : `Toggle Review Queue (${reviewWip} waiting)`
+            }
+          >
+            <ListChecks size={13} />
+            <span>Review{reviewWip > 0 ? ` (${reviewWip})` : ''}</span>
           </button>
         </div>
 

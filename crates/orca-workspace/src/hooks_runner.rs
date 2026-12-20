@@ -83,6 +83,7 @@ pub fn run_trusted_hook(opts: &HookRunOptions) -> WorkspaceResult<HookRunResult>
         "initialize" => loaded.config.scripts.initialize.as_deref(),
         "refresh" => loaded.config.scripts.refresh.as_deref(),
         "archive" => loaded.config.scripts.archive.as_deref(),
+        "pre_review" => loaded.config.scripts.pre_review.as_deref(),
         other => {
             return Err(WorkspaceError::HookNotFound(format!(
                 "unknown hook name: {other}"

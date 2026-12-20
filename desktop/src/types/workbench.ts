@@ -1,6 +1,6 @@
 import type { McpServerConfig } from '../rpc'
 
-export type RightPaneTab = 'editor' | 'diff' | 'vault' | 'inbox' | 'scorecard'
+export type RightPaneTab = 'editor' | 'diff' | 'vault' | 'inbox' | 'scorecard' | 'review'
 
 export type WorkItemState =
   | 'queued'

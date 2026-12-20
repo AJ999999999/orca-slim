@@ -161,6 +161,7 @@ impl CoreDb {
         conn.execute_batch(crate::diff_comments::DIFF_COMMENTS_SCHEMA)?;
         conn.execute_batch(crate::work_items::WORK_ITEMS_SCHEMA)?;
         crate::work_items::migrate_work_items_ontology(&conn)?;
+        crate::scheduler::migrate_scheduler_schema(conn)?;
         Ok(())
     }
 

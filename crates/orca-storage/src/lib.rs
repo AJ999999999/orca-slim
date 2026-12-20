@@ -3,6 +3,7 @@ pub mod diff_comments;
 pub mod index_db;
 pub mod mailbox;
 pub mod work_items;
+pub mod scheduler;
 
 pub use core_db::CoreDb;
 pub use diff_comments::*;
@@ -12,6 +13,10 @@ pub use mailbox::{
     TaskRecord,
 };
 pub use work_items::{EnqueueWorkItemInput, TransitionWorkItemArgs, DEFAULT_MAX_ATTEMPTS};
+pub use scheduler::{
+    BackgroundJobRecord, LittlesLawCheck, PromotedTask, ReviewQueueTask, SchedulerCounts,
+    SchedulerMetrics,
+};
 
 use thiserror::Error;
 

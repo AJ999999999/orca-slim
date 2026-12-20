@@ -11,6 +11,7 @@ import {
   type MenuCommandNotification,
   type NotificationTopic,
   type PtyOutputNotification,
+  type SchedulerStateNotification,
   type SubscriptionFilters,
   type WorkItemChangedNotification,
 } from '../rpc'
@@ -27,6 +28,7 @@ export interface EventPayloadMap {
   'fs.changed': FsChangedNotification
   'mailbox.event': MailboxEventNotification
   'work_item.changed': WorkItemChangedNotification
+  'scheduler.state': SchedulerStateNotification
 }
 
 export type EventMethod = keyof EventPayloadMap
@@ -47,6 +49,7 @@ const DAEMON_TOPICS = new Set<EventMethod>([
   'fs.changed',
   'mailbox.event',
   TOPIC_WORK_ITEM_CHANGED,
+  'scheduler.state',
 ])
 
 function matchesFilter(topic: EventMethod, params: unknown, filters?: SubscriptionFilters): boolean {

@@ -293,6 +293,9 @@ rl.on('line', (line) => {
             pty_host: PtyHost::new(dir.path().join("sb")),
             active_sessions: Mutex::new(HashMap::new()),
             compaction: Mutex::new(IdleCompactionController::new(CompactionConfig::default())),
+            scheduler: Mutex::new(crate::scheduler_loop::SchedulerRuntime::new(
+                crate::scheduler_loop::SchedulerConfig::default(),
+            )),
             event_bus: EventBus::new(),
             mcp_host: SharedMcpHost::new(),
             pending_prompts: Mutex::new(HashMap::new()),

@@ -5,6 +5,7 @@ mod dispatch_git;
 mod dispatch_mcp;
 mod dispatch_work;
 mod events;
+mod scheduler_loop;
 mod server;
 mod watchers;
 mod work_engine;
@@ -13,6 +14,7 @@ use anyhow::Result;
 use clap::Parser;
 use dispatch::DaemonState;
 use events::EventBus;
+use scheduler_loop::{SchedulerConfig, SchedulerRuntime};
 use watchers::WorktreeWatcherRegistry;
 use orca_acp::{CompactionConfig, IdleCompactionController};
 use orca_mcp::SharedMcpHost;
@@ -77,6 +79,7 @@ async fn main() -> Result<()> {
         pty_host,
         active_sessions: Mutex::new(HashMap::new()),
         compaction: Mutex::new(IdleCompactionController::new(CompactionConfig::default())),
+        scheduler: Mutex::new(SchedulerRuntime::new(SchedulerConfig::default())),
         event_bus: EventBus::new(),
         mcp_host: SharedMcpHost::new(),
         pending_prompts: Mutex::new(HashMap::new()),
@@ -105,10 +108,11 @@ async fn main() -> Result<()> {
         }
     });
 
-    // Restore persisted idle-compaction deadlines and start the 5s ticker.
+    // Restore persisted idle-compaction deadlines and start background tickers.
     compaction_loop::restore_persisted_deadlines(&state).await;
     compaction_loop::spawn_compaction_loop(Arc::clone(&state));
     work_engine::spawn_work_engine_loop(Arc::clone(&state));
+    scheduler_loop::spawn_scheduler_loop(Arc::clone(&state));
 
     // Start debounced git & external-edit watchers for all active registered worktrees.
     state

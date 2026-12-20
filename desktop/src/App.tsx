@@ -12,6 +12,7 @@ import { useGitStore } from './stores/gitStore'
 import { initLayoutBridgeSync, useLayoutStore } from './stores/layoutStore'
 import { initBotScorecardSync } from './stores/botScorecardStore'
 import { initReviewInboxSync } from './stores/reviewInboxStore'
+import { initSchedulerEventSync, useSchedulerStore } from './stores/schedulerStore'
 import { useTerminalStore } from './stores/terminalStore'
 import { initWorkspaceEventSync, useWorkspaceStore } from './stores/workspaceStore'
 
@@ -33,6 +34,8 @@ export function App() {
     const stopWorkspaceSync = initWorkspaceEventSync()
     const stopInboxSync = initReviewInboxSync()
     const stopBotSync = initBotScorecardSync()
+    const stopSchedulerSync = initSchedulerEventSync()
+    void useSchedulerStore.getState().refreshMetrics()
     const stopMenuSync = eventBus.subscribe('menu.command', ({ id }) => {
       void useCommandRegistry.getState().execute(id)
     })
@@ -41,6 +44,7 @@ export function App() {
       stopWorkspaceSync()
       stopInboxSync()
       stopBotSync()
+      stopSchedulerSync()
       stopMenuSync()
     }
   }, [refresh])
@@ -215,6 +219,13 @@ export function App() {
         shortcut: 'Ctrl+Shift+B',
         keywords: ['bots', 'scorecard', 'eval', 'apps', 'campaigns'],
         run: () => useLayoutStore.getState().toggleRightPane('scorecard'),
+      },
+      {
+        id: 'workbench.toggleReviewQueue',
+        title: 'Toggle Review Queue & Pressure',
+        category: 'Workbench',
+        keywords: ['review', 'queue', 'scheduler', 'wip', 'rho'],
+        run: () => useLayoutStore.getState().toggleRightPane('review'),
       },
       {
         id: 'workbench.openSettings',
