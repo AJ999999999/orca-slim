@@ -5,13 +5,17 @@ import {
   type BridgeStatusNotification,
   type BridgeStatusState,
   type DaemonNotification,
+  type FsChangedNotification,
   type GitChangedNotification,
   type MailboxEventNotification,
   type MenuCommandNotification,
   type NotificationTopic,
   type PtyOutputNotification,
   type SubscriptionFilters,
+  type WorkItemChangedNotification,
 } from '../rpc'
+
+export const TOPIC_WORK_ITEM_CHANGED = 'work_item.changed' as const
 
 export interface EventPayloadMap {
   'bridge.status': BridgeStatusNotification
@@ -20,7 +24,9 @@ export interface EventPayloadMap {
   'acp.event': AcpEventNotification
   'acp.prompt_request': AcpPromptRequestNotification
   'git.changed': GitChangedNotification
+  'fs.changed': FsChangedNotification
   'mailbox.event': MailboxEventNotification
+  'work_item.changed': WorkItemChangedNotification
 }
 
 export type EventMethod = keyof EventPayloadMap
@@ -38,7 +44,9 @@ const DAEMON_TOPICS = new Set<EventMethod>([
   'acp.event',
   'acp.prompt_request',
   'git.changed',
+  'fs.changed',
   'mailbox.event',
+  TOPIC_WORK_ITEM_CHANGED,
 ])
 
 function matchesFilter(topic: EventMethod, params: unknown, filters?: SubscriptionFilters): boolean {
@@ -50,11 +58,14 @@ function matchesFilter(topic: EventMethod, params: unknown, filters?: Subscripti
   if ((topic === 'acp.event' || topic === 'acp.prompt_request') && filters.session_ids?.length) {
     return typeof p.session_id === 'string' && filters.session_ids.includes(p.session_id)
   }
-  if (topic === 'git.changed' && filters.worktree_ids?.length) {
+  if ((topic === 'git.changed' || topic === 'fs.changed') && filters.worktree_ids?.length) {
     return typeof p.worktree_id === 'string' && filters.worktree_ids.includes(p.worktree_id)
   }
   if (topic === 'mailbox.event' && filters.run_ids?.length) {
     return typeof p.run_id === 'string' && filters.run_ids.includes(p.run_id)
+  }
+  if (topic === TOPIC_WORK_ITEM_CHANGED && filters.work_item_ids?.length) {
+    return typeof p.work_item_id === 'string' && filters.work_item_ids.includes(p.work_item_id)
   }
   return true
 }
@@ -158,15 +169,23 @@ export class OrcaEventBus {
       const ids = mergeFiltersFor(acpCombined, 'session_ids')
       if (ids) out.session_ids = ids
     }
-    const git = this.entries.get('git.changed')
-    if (git?.size) {
-      const ids = mergeFiltersFor(git, 'worktree_ids')
+    const wtCombined = new Set<SubscriptionEntry>([
+      ...(this.entries.get('git.changed') ?? []),
+      ...(this.entries.get('fs.changed') ?? []),
+    ])
+    if (wtCombined.size) {
+      const ids = mergeFiltersFor(wtCombined, 'worktree_ids')
       if (ids) out.worktree_ids = ids
     }
     const mailbox = this.entries.get('mailbox.event')
     if (mailbox?.size) {
       const ids = mergeFiltersFor(mailbox, 'run_ids')
       if (ids) out.run_ids = ids
+    }
+    const workItems = this.entries.get(TOPIC_WORK_ITEM_CHANGED)
+    if (workItems?.size) {
+      const ids = mergeFiltersFor(workItems, 'work_item_ids')
+      if (ids) out.work_item_ids = ids
     }
     return out
   }

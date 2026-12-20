@@ -1,0 +1,72 @@
+{
+  "case_id": "service-02-breaking-openapi-reject",
+  "app_kind": "service",
+  "description": "Writer claimed zero breaking changes, but critic caught removed required field in OpenAPI and missing rollback SQL.",
+  "work_item": {
+    "id": "wi-golden-svc-02",
+    "app_id": "sample-billing-api",
+    "app_kind": "service",
+    "owner_bot": "app",
+    "dedupe_key": "billing:invoice-payload-refactor",
+    "title": "Refactor invoice response payload",
+    "state": "critic_review",
+    "priority": 10,
+    "attempt": 1,
+    "max_attempts": 3,
+    "payload": { "campaign": "replatform-2026" },
+    "created_at": 1776566400,
+    "updated_at": 1776566460
+  },
+  "eval_report": {
+    "work_item_id": "wi-golden-svc-02",
+    "passed": false,
+    "checks": [
+      { "name": "oasdiff", "passed": false, "detail": "Removed response field account_tier on GET /v2/invoices", "duration_ms": 380 },
+      { "name": "migration_rollback_dry_run", "passed": false, "detail": "Missing rollback SQL", "duration_ms": 120 }
+    ],
+    "summary": "oasdiff detected breaking removal of account_tier; rollback SQL missing.",
+    "created_at": 1776566440
+  },
+  "critic_report": {
+    "work_item_id": "wi-golden-svc-02",
+    "writer_session_id": "sess-app-w04",
+    "critic_session_id": "sess-critic-c04",
+    "claims": [
+      { "claim": "Response refactor is backward compatible", "verdict": "wrong", "evidence": "eval_report.checks[0]: removed account_tier" },
+      { "claim": "Rollback SQL is provided", "verdict": "wrong", "evidence": "eval_report.checks[1]: rollback SQL absent" }
+    ],
+    "wrong_count": 2,
+    "doubtful_count": 0,
+    "summary": "Blocked: 2 wrong claims (breaking OpenAPI removal, missing rollback SQL).",
+    "created_at": 1776566450
+  },
+  "decision_gate": {
+    "id": "gate-golden-svc-02",
+    "work_item_id": "wi-golden-svc-02",
+    "app_id": "sample-billing-api",
+    "owner_bot": "app",
+    "title": "Blocked by critic: breaking OpenAPI removal",
+    "summary": {
+      "headline": "Breaking OpenAPI change & missing rollback SQL",
+      "recommendation": "Reject and restore account_tier + rollback SQL",
+      "rationale": "Critic found 2 wrong claims; review_ready gate must block.",
+      "risks": ["Breaks downstream consumers reading account_tier"]
+    },
+    "options": [
+      { "id": "restore_field", "label": "Restore account_tier and add rollback SQL", "description": "Preserve account_tier for backward compatibility.", "recommended": true }
+    ],
+    "evidence": [
+      { "id": "ev-pack", "kind": "review_pack", "title": "api-review.html", "path": "review.html", "digest": null }
+    ],
+    "created_at": 1776566455,
+    "updated_at": 1776566455
+  },
+  "expected_verdict": {
+    "decision": "reject",
+    "selected_option_id": null,
+    "note": "Blocked: breaking OpenAPI removal and missing rollback SQL.",
+    "pinned_comments": [],
+    "save_as_golden": true,
+    "decided_at": 1776566500
+  }
+}

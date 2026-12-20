@@ -1,0 +1,36 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://orca.local/schemas/verdict.schema.json",
+  "title": "ReviewVerdict",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["decision", "decided_at"],
+  "properties": {
+    "decision": {
+      "type": "string",
+      "enum": ["approve", "approve_with_note", "request_changes", "skip", "reject"]
+    },
+    "selected_option_id": { "type": ["string", "null"], "pattern": "^[A-Za-z0-9_.-]{1,64}$" },
+    "note": { "type": ["string", "null"], "maxLength": 4000 },
+    "pinned_comments": {
+      "type": "array",
+      "maxItems": 100,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "x", "y", "w", "h", "viewport", "note"],
+        "properties": {
+          "id": { "type": "string", "minLength": 1, "maxLength": 64 },
+          "x": { "type": "number", "minimum": 0, "maximum": 1 },
+          "y": { "type": "number", "minimum": 0, "maximum": 1 },
+          "w": { "type": "number", "minimum": 0, "maximum": 1 },
+          "h": { "type": "number", "minimum": 0, "maximum": 1 },
+          "viewport": { "type": "string", "maxLength": 32 },
+          "note": { "type": "string", "maxLength": 2000 }
+        }
+      }
+    },
+    "save_as_golden": { "type": "boolean" },
+    "decided_at": { "type": "integer" }
+  }
+}

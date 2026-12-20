@@ -7,7 +7,69 @@
   "scripts": {
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
-    "start": "electron ."
+    "start": "electron .",
+    "pack:win": "npm run build && electron-builder --win portable --x64"
+  },
+  "build": {
+    "appId": "com.orca-slim.desktop",
+    "productName": "Orca Slim",
+    "directories": {
+      "output": "release"
+    },
+    "asar": true,
+    "files": [
+      "dist/**/*",
+      "electron/**/*",
+      "package.json"
+    ],
+    "extraResources": [
+      {
+        "from": "../target/release/orca-daemon.exe",
+        "to": "bin/orca-daemon.exe"
+      },
+      {
+        "from": "../target/release/orca-cli.exe",
+        "to": "bin/orca-cli.exe"
+      },
+      {
+        "from": "../bots",
+        "to": "config/bots"
+      },
+      {
+        "from": "../roles",
+        "to": "config/roles"
+      },
+      {
+        "from": "../apps",
+        "to": "config/apps"
+      },
+      {
+        "from": "../campaigns",
+        "to": "config/campaigns"
+      },
+      {
+        "from": "../skills",
+        "to": "config/skills"
+      },
+      {
+        "from": "../evals",
+        "to": "config/evals"
+      }
+    ],
+    "win": {
+      "target": [
+        {
+          "target": "portable",
+          "arch": [
+            "x64"
+          ]
+        }
+      ],
+      "signAndEditExecutable": false
+    },
+    "portable": {
+      "artifactName": "Orca-Slim-${version}-portable.exe"
+    }
   },
   "dependencies": {
     "@codemirror/commands": "^6.11.2",
@@ -41,6 +103,7 @@
     "@types/react-dom": "^19.1.2",
     "@vitejs/plugin-react": "^4.4.1",
     "electron": "^35.2.0",
+    "electron-builder": "^26.18.0",
     "typescript": "^5.8.3",
     "vite": "^6.3.5"
   },

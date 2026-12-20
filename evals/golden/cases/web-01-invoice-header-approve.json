@@ -1,0 +1,74 @@
+{
+  "case_id": "web-01-invoice-header-approve",
+  "app_kind": "web",
+  "description": "Clean dual-viewport UI update with 0 console errors and explicit CTA copy change approved.",
+  "work_item": {
+    "id": "wi-golden-web-01",
+    "app_id": "sample-web-portal",
+    "app_kind": "web",
+    "owner_bot": "app",
+    "dedupe_key": "portal:invoices-header-migration",
+    "title": "Migrate invoices header CTA and table spacing",
+    "state": "review_ready",
+    "priority": 10,
+    "attempt": 1,
+    "max_attempts": 3,
+    "payload": { "campaign": "replatform-2026" },
+    "created_at": 1776566400,
+    "updated_at": 1776566460
+  },
+  "eval_report": {
+    "work_item_id": "wi-golden-web-01",
+    "passed": true,
+    "checks": [
+      { "name": "playwright_1440x900", "passed": true, "detail": "0 console errors", "duration_ms": 1420 },
+      { "name": "playwright_390x844", "passed": true, "detail": "0 overflow elements", "duration_ms": 1180 },
+      { "name": "axe_core", "passed": true, "detail": "0 serious/critical violations", "duration_ms": 340 }
+    ],
+    "summary": "All 3 deterministic UI checks passed on seeded portal fixture.",
+    "created_at": 1776566440
+  },
+  "critic_report": {
+    "work_item_id": "wi-golden-web-01",
+    "writer_session_id": "sess-app-w01",
+    "critic_session_id": "sess-critic-c01",
+    "claims": [
+      { "claim": "Both 1440x900 and 390x844 captures passed with 0 console errors", "verdict": "pass", "evidence": "eval_report.checks[0..1]" },
+      { "claim": "Zero accessibility regressions", "verdict": "pass", "evidence": "eval_report.checks[2]" }
+    ],
+    "wrong_count": 0,
+    "doubtful_count": 0,
+    "summary": "All 2 claims verified against eval_report.",
+    "created_at": 1776566450
+  },
+  "decision_gate": {
+    "id": "gate-golden-web-01",
+    "work_item_id": "wi-golden-web-01",
+    "app_id": "sample-web-portal",
+    "owner_bot": "app",
+    "title": "Approve invoices header migration",
+    "summary": {
+      "headline": "Invoices header CTA & table spacing migrated cleanly",
+      "recommendation": "Accept new CTA & table layout",
+      "rationale": "Both desktop and mobile viewports passed Playwright and axe-core checks with 0 errors.",
+      "risks": ["Button label changed from Export CSV to Download CSV"]
+    },
+    "options": [
+      { "id": "accept_visual_delta", "label": "Accept new CTA & table layout", "description": "Ship updated CTA copy and table spacing.", "recommended": true },
+      { "id": "revert_cta_copy", "label": "Revert CTA copy to Export CSV", "description": "Keep table spacing, revert button label." }
+    ],
+    "evidence": [
+      { "id": "ev-pack", "kind": "review_pack", "title": "ui-review.html", "path": "review.html", "digest": null }
+    ],
+    "created_at": 1776566455,
+    "updated_at": 1776566455
+  },
+  "expected_verdict": {
+    "decision": "approve",
+    "selected_option_id": "accept_visual_delta",
+    "note": null,
+    "pinned_comments": [],
+    "save_as_golden": true,
+    "decided_at": 1776566500
+  }
+}

@@ -357,6 +357,10 @@ interface SessionState {
   closeSession: (sessionId: string, deleteRecord?: boolean) => Promise<void>
   capabilitiesBySession: Record<string, AcpSessionCapabilities>
   effortBySession: Record<string, string>
+  catalogByAgent: Partial<Record<AgentKind, AcpSessionCapabilities>>
+  discoveringAgent: AgentKind | null
+  discoveryErrorByAgent: Partial<Record<AgentKind, string | null>>
+  discoverModels: (agent: AgentKind, force?: boolean) => Promise<AcpSessionCapabilities | null>
   sendPrompt: (text: string, sessionIdOverride?: string) => Promise<void>
   cancelSession: (sessionIdOverride?: string) => Promise<void>
   setOption: (
@@ -393,6 +397,9 @@ export const useSessionStore = create<SessionState>((set, get) => ({
   activeSessionId: null,
   capabilitiesBySession: {},
   effortBySession: {},
+  catalogByAgent: {},
+  discoveringAgent: null,
+  discoveryErrorByAgent: {},
   events: [],
   turns: [],
   checkpoints: [],
@@ -571,6 +578,35 @@ export const useSessionStore = create<SessionState>((set, get) => ({
     })
   },
 
+  discoverModels: async (agent, force = false) => {
+    if (!force && get().catalogByAgent[agent]) {
+      return get().catalogByAgent[agent] ?? null
+    }
+    set((s) => ({
+      discoveringAgent: agent,
+      discoveryErrorByAgent: { ...s.discoveryErrorByAgent, [agent]: null },
+    }))
+    try {
+      const caps = await daemonRpc<AcpSessionCapabilities>('agent.discover_models', {
+        agent,
+        force,
+      })
+      set((s) => ({
+        catalogByAgent: { ...s.catalogByAgent, [agent]: caps },
+        discoveringAgent: s.discoveringAgent === agent ? null : s.discoveringAgent,
+        discoveryErrorByAgent: { ...s.discoveryErrorByAgent, [agent]: null },
+      }))
+      return caps
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err)
+      set((s) => ({
+        discoveringAgent: s.discoveringAgent === agent ? null : s.discoveringAgent,
+        discoveryErrorByAgent: { ...s.discoveryErrorByAgent, [agent]: msg },
+      }))
+      return null
+    }
+  },
+
   startSession: async (projectId, worktreeId, agent, permissionMode = 'auto', launchPrefs) => {
     set({ busy: true, error: null })
     try {
@@ -732,7 +768,10 @@ export const useSessionStore = create<SessionState>((set, get) => ({
     if (!sid) return
     set({ error: null })
     try {
-      await daemonRpc('session.set_option', {
+      const res = await daemonRpc<{
+        ok?: boolean
+        capabilities?: AcpSessionCapabilities | null
+      }>('session.set_option', {
         session_id: sid,
         config_id: configId,
         value,
@@ -740,7 +779,19 @@ export const useSessionStore = create<SessionState>((set, get) => ({
       set((s) => {
         let nextUsage = s.usage
         const nextEffort = { ...s.effortBySession }
-        if ((configId === 'effort' || configId === 'reasoning_effort') && typeof value === 'string') {
+        const nextCaps = { ...s.capabilitiesBySession }
+        if (res?.capabilities) {
+          nextCaps[sid] = res.capabilities
+          if (res.capabilities.current_effort) {
+            nextEffort[sid] = res.capabilities.current_effort
+          }
+        }
+        if (
+          (configId === 'effort' ||
+            configId === 'reasoning_effort' ||
+            configId === 'thought_level') &&
+          typeof value === 'string'
+        ) {
           nextEffort[sid] = value
         }
         if (configId === 'context_window' && typeof value === 'number' && s.activeSessionId === sid) {
@@ -756,6 +807,7 @@ export const useSessionStore = create<SessionState>((set, get) => ({
         return {
           usage: nextUsage,
           effortBySession: nextEffort,
+          capabilitiesBySession: nextCaps,
           sessions: s.sessions.map((rec) => {
             if (rec.id !== sid) return rec
             if (configId === 'model' && typeof value === 'string') {

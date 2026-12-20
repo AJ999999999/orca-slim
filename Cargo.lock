@@ -722,10 +722,13 @@ dependencies = [
 name = "orca-context"
 version = "0.1.0"
 dependencies = [
+ "hex",
  "orca-protocol",
  "orca-workspace",
  "serde",
  "serde_json",
+ "serde_yaml",
+ "sha2",
  "tempfile",
  "thiserror 2.0.21",
 ]
@@ -737,6 +740,8 @@ dependencies = [
  "anyhow",
  "chrono",
  "clap",
+ "hex",
+ "notify",
  "orca-acp",
  "orca-context",
  "orca-mcp",
@@ -746,6 +751,7 @@ dependencies = [
  "orca-workspace",
  "serde",
  "serde_json",
+ "sha2",
  "tempfile",
  "tokio",
  "tracing",

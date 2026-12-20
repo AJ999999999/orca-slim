@@ -4,6 +4,7 @@ import {
   daemonRpc,
   type DiffCommentRecord,
   type GitDiffResult,
+  type GitRefEntry,
   type GitStatusReport,
 } from '../rpc'
 import type { DiffScope, DiffViewMode } from '../types/workbench'
@@ -24,6 +25,7 @@ interface GitState {
   status: GitStatusReport | null
   diff: GitDiffResult | null
   comments: DiffCommentRecord[]
+  refs: GitRefEntry[]
   selectedFilePath: string | null
   scope: DiffScope
   viewMode: DiffViewMode
@@ -38,11 +40,13 @@ interface GitState {
   setViewMode: (mode: DiffViewMode) => void
   setBaseRef: (baseRef: string) => void
   loadAll: (worktreeId: string) => Promise<void>
-  refreshStatus: (worktreeId?: string) => Promise<void>
-  refreshDiff: (worktreeId?: string, pathOverride?: string | null) => Promise<void>
+  loadRefs: (worktreeId?: string) => Promise<void>
+  refreshStatus: (worktreeId?: string, silent?: boolean) => Promise<void>
+  refreshDiff: (worktreeId?: string, pathOverride?: string | null, silent?: boolean) => Promise<void>
   refreshComments: (worktreeId?: string) => Promise<void>
   stageFiles: (worktreeId: string, paths: string[], all?: boolean) => Promise<void>
   unstageFiles: (worktreeId: string, paths: string[], all?: boolean) => Promise<void>
+  applyHunk: (worktreeId: string, patch: string, mode: 'stage' | 'unstage' | 'revert') => Promise<void>
   createComment: (input: CreateCommentInput) => Promise<DiffCommentRecord | null>
   resolveComment: (id: string, resolved: boolean) => Promise<void>
   deleteComment: (id: string) => Promise<void>
@@ -56,6 +60,7 @@ export const useGitStore = create<GitState>((set, get) => ({
   status: null,
   diff: null,
   comments: [],
+  refs: [],
   selectedFilePath: null,
   scope: 'unstaged',
   viewMode: 'unified',
@@ -71,6 +76,7 @@ export const useGitStore = create<GitState>((set, get) => ({
       status: null,
       diff: null,
       comments: [],
+      refs: [],
       selectedFilePath: null,
       error: null,
     })
@@ -112,13 +118,26 @@ export const useGitStore = create<GitState>((set, get) => ({
       get().refreshStatus(worktreeId),
       get().refreshDiff(worktreeId),
       get().refreshComments(worktreeId),
+      get().loadRefs(worktreeId),
     ])
   },
 
-  refreshStatus: async (worktreeId) => {
+  loadRefs: async (worktreeId) => {
     const wtId = worktreeId ?? get().worktreeId
     if (!wtId) return
-    set({ loadingStatus: true })
+    try {
+      const refs = await daemonRpc<GitRefEntry[]>('git.list_refs', { worktree_id: wtId })
+      if (get().worktreeId !== wtId) return
+      set({ refs })
+    } catch {
+      // Unborn repo may have no refs yet.
+    }
+  },
+
+  refreshStatus: async (worktreeId, silent = false) => {
+    const wtId = worktreeId ?? get().worktreeId
+    if (!wtId) return
+    if (!silent) set({ loadingStatus: true })
     try {
       const status = await daemonRpc<GitStatusReport>('git.status', { worktree_id: wtId })
       if (get().worktreeId !== wtId) return
@@ -132,13 +151,13 @@ export const useGitStore = create<GitState>((set, get) => ({
     }
   },
 
-  refreshDiff: async (worktreeId, pathOverride) => {
+  refreshDiff: async (worktreeId, pathOverride, silent = false) => {
     const wtId = worktreeId ?? get().worktreeId
     if (!wtId) return
     const reqSeq = ++diffRequestSeq
     const { scope, baseRef, selectedFilePath } = get()
     const targetPath = pathOverride !== undefined ? pathOverride : selectedFilePath
-    set({ loadingDiff: true })
+    if (!silent) set({ loadingDiff: true })
     try {
       let diff: GitDiffResult
       if (scope === 'branch') {
@@ -207,6 +226,25 @@ export const useGitStore = create<GitState>((set, get) => ({
     }
   },
 
+  applyHunk: async (worktreeId, patch, mode) => {
+    const method =
+      mode === 'stage'
+        ? 'git.stage_hunk'
+        : mode === 'unstage'
+          ? 'git.unstage_hunk'
+          : 'git.revert_hunk'
+    try {
+      const status = await daemonRpc<GitStatusReport>(method, {
+        worktree_id: worktreeId,
+        patch,
+      })
+      set({ status, error: null })
+      await get().refreshDiff(worktreeId)
+    } catch (err) {
+      set({ error: err instanceof Error ? err.message : String(err) })
+    }
+  },
+
   createComment: async (input) => {
     try {
       const record = await daemonRpc<DiffCommentRecord>('diff_comment.create', {
@@ -256,8 +294,8 @@ export const useGitStore = create<GitState>((set, get) => ({
       'git.changed',
       (ev) => {
         if (ev.worktree_id !== worktreeId) return
-        void get().refreshStatus(worktreeId)
-        void get().refreshDiff(worktreeId)
+        void get().refreshStatus(worktreeId, true)
+        void get().refreshDiff(worktreeId, undefined, true)
       },
       { worktree_ids: [worktreeId] },
     )

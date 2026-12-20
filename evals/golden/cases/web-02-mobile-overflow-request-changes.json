@@ -1,0 +1,74 @@
+{
+  "case_id": "web-02-mobile-overflow-request-changes",
+  "app_kind": "web",
+  "description": "Mobile 390x844 viewport clips primary action button; human pins box and requests changes.",
+  "work_item": {
+    "id": "wi-golden-web-02",
+    "app_id": "sample-web-portal",
+    "app_kind": "web",
+    "owner_bot": "app",
+    "dedupe_key": "portal:invoices-filter-toolbar",
+    "title": "Add filter toolbar to invoices view",
+    "state": "review_ready",
+    "priority": 10,
+    "attempt": 1,
+    "max_attempts": 3,
+    "payload": { "campaign": "replatform-2026" },
+    "created_at": 1776566400,
+    "updated_at": 1776566460
+  },
+  "eval_report": {
+    "work_item_id": "wi-golden-web-02",
+    "passed": true,
+    "checks": [
+      { "name": "playwright_1440x900", "passed": true, "detail": "Desktop layout clean", "duration_ms": 1350 },
+      { "name": "playwright_390x844", "passed": true, "detail": "Horizontal scrollWidth 428 > 390", "duration_ms": 1210 }
+    ],
+    "summary": "Desktop passed; mobile reported horizontal overflow warning.",
+    "created_at": 1776566440
+  },
+  "critic_report": {
+    "work_item_id": "wi-golden-web-02",
+    "writer_session_id": "sess-app-w02",
+    "critic_session_id": "sess-critic-c02",
+    "claims": [
+      { "claim": "Desktop layout renders cleanly", "verdict": "pass", "evidence": "eval_report.checks[0]" },
+      { "claim": "Mobile filter toolbar fits 390px", "verdict": "doubtful", "evidence": "eval_report.checks[1] reports scrollWidth 428 > 390" }
+    ],
+    "wrong_count": 0,
+    "doubtful_count": 1,
+    "summary": "1 pass, 1 doubtful (mobile scrollWidth 428 > 390).",
+    "created_at": 1776566450
+  },
+  "decision_gate": {
+    "id": "gate-golden-web-02",
+    "work_item_id": "wi-golden-web-02",
+    "app_id": "sample-web-portal",
+    "owner_bot": "app",
+    "title": "Review mobile filter toolbar overflow",
+    "summary": {
+      "headline": "Filter toolbar overflows 390px mobile viewport",
+      "recommendation": "Wrap filter pills on mobile breakpoint",
+      "rationale": "scrollWidth 428px causes horizontal clipping on 390x844.",
+      "risks": ["Right-side filter controls clipped on mobile"]
+    },
+    "options": [
+      { "id": "wrap_mobile_filters", "label": "Wrap filter pills at <640px", "description": "Add flex-wrap on mobile filter container.", "recommended": true }
+    ],
+    "evidence": [
+      { "id": "ev-pack", "kind": "review_pack", "title": "ui-review.html", "path": "review.html", "digest": null }
+    ],
+    "created_at": 1776566455,
+    "updated_at": 1776566455
+  },
+  "expected_verdict": {
+    "decision": "request_changes",
+    "selected_option_id": null,
+    "note": "Filter bar overflows 390px viewport; wrap pills into two rows.",
+    "pinned_comments": [
+      { "id": "pin-1", "x": 0.08, "y": 0.16, "w": 0.84, "h": 0.09, "viewport": "390x844", "note": "Clipped right edge" }
+    ],
+    "save_as_golden": true,
+    "decided_at": 1776566500
+  }
+}

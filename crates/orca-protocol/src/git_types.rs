@@ -112,3 +112,73 @@ pub struct TaskFolderMemberInput {
     #[serde(default)]
     pub copy_budget_bytes: u64,
 }
+
+/// Result of reading a worktree-contained file for editing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FsReadResult {
+    pub path: String,
+    pub content: String,
+    pub sha256: String,
+    pub mtime_ms: i64,
+    pub size_bytes: u64,
+    pub truncated: bool,
+}
+
+/// Result of atomically writing a worktree-contained file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FsWriteResult {
+    pub path: String,
+    pub sha256: String,
+    pub mtime_ms: i64,
+    pub size_bytes: u64,
+}
+
+/// Metadata probe for a worktree-contained file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FsStatResult {
+    pub path: String,
+    pub exists: bool,
+    pub is_file: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mtime_ms: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub size_bytes: Option<u64>,
+}
+
+/// Single entry returned by `fs.list`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FsEntry {
+    pub name: String,
+    pub path: String,
+    pub is_dir: bool,
+    pub size_bytes: u64,
+}
+
+/// Result of running a safe stdin/stdout formatter.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum FormatResult {
+    Skipped,
+    Formatted { text: String },
+}
+
+/// Single line blame entry returned by `git.blame`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitBlameLine {
+    pub line: u32,
+    pub sha: String,
+    pub author: String,
+    pub summary: String,
+    pub timestamp: i64,
+}
+
+/// Git branch or tag returned by `git.list_refs`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitRefEntry {
+    pub name: String,
+    /// `"branch"` | `"remote"` | `"tag"`
+    pub kind: String,
+    pub sha: String,
+}

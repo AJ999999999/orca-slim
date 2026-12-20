@@ -1,0 +1,50 @@
+# Orca 50-App Portfolio Registry Schema & Index
+# Note: Starter entries below are TEMPLATE EXAMPLES. Replace with real repo/OpenShift/GitLab/Jira coordinates.
+schema_version: 1
+portfolio_target_apps: 50
+
+defaults:
+  lock_exclusive: true
+  read_only_sre: true
+  require_critic_before_gate: true
+  max_attempts: 3
+
+apps:
+  - id: sample-web-portal
+    name: Sample Web Portal (Template Example)
+    kind: web
+    owner_bot: app
+    tier: tier-1
+    status: example
+    card: apps/sample-web-portal.md
+    gitlab_project: org/sample-web-portal
+    openshift_namespace: sample-portal-dev
+    jira_project: PORTAL
+    review_pack_kind: ui
+    campaign: replatform-2026
+
+  - id: sample-billing-api
+    name: Sample Billing API (Template Example)
+    kind: service
+    owner_bot: app
+    tier: tier-1
+    status: example
+    card: apps/sample-billing-api.md
+    gitlab_project: org/sample-billing-api
+    openshift_namespace: sample-billing-dev
+    jira_project: BILL
+    review_pack_kind: api
+    campaign: replatform-2026
+
+  - id: sample-orders-etl
+    name: Sample Orders ETL (Template Example)
+    kind: etl
+    owner_bot: etl
+    tier: tier-2
+    status: example
+    card: apps/sample-orders-etl.md
+    gitlab_project: org/sample-orders-etl
+    openshift_namespace: sample-etl-dev
+    jira_project: DATA
+    review_pack_kind: etl
+    campaign: replatform-2026

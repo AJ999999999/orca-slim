@@ -1,3 +1,18 @@
+import type {
+  AppCard,
+  BotId,
+  BotMetrics,
+  BotSummary,
+  CampaignSummary,
+  DecisionGate,
+  DecisionGateSummary,
+  EvalReportResult,
+  PinnedComment,
+  ReviewDecision,
+  WorkItem,
+  WorkItemState,
+} from './types/workbench'
+
 export interface DaemonHealth {
   status: string
   version: string
@@ -23,6 +38,12 @@ export interface McpServerConfig {
   extra_scrub_keys: string[]
 }
 
+export interface EditorFormatterConfig {
+  command: string
+  include: string[]
+  format_on_save: boolean
+}
+
 export interface ProjectConfig {
   env_vars: Record<string, string>
   secret_connectors: Record<string, string>
@@ -30,6 +51,7 @@ export interface ProjectConfig {
   instructions_path?: string | null
   disabled_skills: string[]
   mcp_servers: McpServerConfig[]
+  formatter?: EditorFormatterConfig | null
 }
 
 export interface ProjectRecord {
@@ -159,7 +181,7 @@ export interface VaultPage {
 export interface InsightRecord {
   id: string
   project_id: string
-  kind: 'decision' | 'failure_signature' | 'convention' | 'artifact'
+  kind: 'decision' | 'failure_signature' | 'convention' | 'artifact' | 'judgment_asset'
   summary: string
   entities: string[]
   token_cost: number
@@ -199,6 +221,55 @@ export interface GitDiffResult {
   truncated: boolean
   base_ref?: string | null
   merge_base_sha?: string | null
+}
+
+export interface FsReadResult {
+  path: string
+  content: string
+  sha256: string
+  mtime_ms: number
+  size_bytes: number
+  truncated: boolean
+}
+
+export interface FsWriteResult {
+  path: string
+  sha256: string
+  mtime_ms: number
+  size_bytes: number
+  content?: string
+}
+
+export interface FsStatResult {
+  path: string
+  exists: boolean
+  is_file: boolean
+  sha256?: string | null
+  mtime_ms?: number | null
+  size_bytes?: number | null
+}
+
+export interface FsEntry {
+  name: string
+  path: string
+  is_dir: boolean
+  size_bytes: number
+}
+
+export type FormatResult = { kind: 'skipped' } | { kind: 'formatted'; text: string }
+
+export interface GitBlameLine {
+  line: number
+  sha: string
+  author: string
+  summary: string
+  timestamp: number
+}
+
+export interface GitRefEntry {
+  name: string
+  kind: 'branch' | 'remote' | 'tag'
+  sha: string
 }
 
 export interface HookTrustStatus {
@@ -302,13 +373,16 @@ export type NotificationTopic =
   | 'acp.event'
   | 'acp.prompt_request'
   | 'git.changed'
+  | 'fs.changed'
   | 'mailbox.event'
+  | 'work_item.changed'
 
 export interface SubscriptionFilters {
   pty_ids?: string[]
   session_ids?: string[]
   worktree_ids?: string[]
   run_ids?: string[]
+  work_item_ids?: string[]
 }
 
 export interface SubscriptionFilter {
@@ -362,6 +436,12 @@ export interface GitChangedNotification {
   timestamp: number
 }
 
+export interface FsChangedNotification {
+  worktree_id: string
+  paths: string[]
+  timestamp: number
+}
+
 export interface MailboxEventNotification {
   run_id: string
   seq: number
@@ -370,6 +450,14 @@ export interface MailboxEventNotification {
   kind: string
   body: unknown
   created_at: number
+}
+
+export interface WorkItemChangedNotification {
+  work_item_id: string
+  gate_id?: string | null
+  app_id?: string | null
+  owner_bot?: string | null
+  state: WorkItemState
 }
 
 export interface MenuCommandNotification {
@@ -383,7 +471,9 @@ export type DaemonNotification =
   | { method: 'acp.event'; params: AcpEventNotification }
   | { method: 'acp.prompt_request'; params: AcpPromptRequestNotification }
   | { method: 'git.changed'; params: GitChangedNotification }
+  | { method: 'fs.changed'; params: FsChangedNotification }
   | { method: 'mailbox.event'; params: MailboxEventNotification }
+  | { method: 'work_item.changed'; params: WorkItemChangedNotification }
 
 export interface DialogFilter {
   name: string
@@ -417,6 +507,142 @@ export async function daemonRpc<T = unknown>(
   }
   return window.orca.rpc<T>(method, params)
 }
+
+export interface VerdictSubmitParams {
+  gate_id: string
+  decision: ReviewDecision
+  selected_option_id?: string
+  note?: string
+  pinned_comments: PinnedComment[]
+  save_as_golden?: boolean
+}
+
+export interface VerdictSubmitResult {
+  gate: DecisionGate
+  work_item: WorkItem
+  distilled: boolean
+}
+
+export interface ReviewPackResult {
+  gate: DecisionGate
+  work_item: WorkItem
+  html: string
+  sha256: string
+}
+
+export const workItemList = (
+  params: { app_id?: string; state?: WorkItemState; owner_bot?: BotId; limit?: number } = {},
+) => daemonRpc<WorkItem[]>('work_item.list', params)
+
+export const workItemGet = (work_item_id: string) =>
+  daemonRpc<WorkItem>('work_item.get', { work_item_id })
+
+export const workItemTransition = (
+  work_item_id: string,
+  next_state: WorkItemState,
+  opts: {
+    lease_owner?: string
+    renew_lease_ttl_ms?: number
+    last_error?: string
+    waiver_note?: string
+  } = {},
+) => daemonRpc<WorkItem>('work_item.transition', { work_item_id, next_state, ...opts })
+
+export const reviewList = (
+  params: { app_id?: string; pending_only?: boolean; limit?: number } = {},
+) => daemonRpc<DecisionGateSummary[]>('review.list', params)
+
+export const reviewGetPack = (gate_id: string) =>
+  daemonRpc<ReviewPackResult>('review.get_pack', { gate_id })
+
+export const verdictSubmit = (params: VerdictSubmitParams) =>
+  daemonRpc<VerdictSubmitResult>('verdict.submit', { ...params })
+
+export const botList = () => daemonRpc<BotSummary[]>('bot.list', {})
+
+export const botMetrics = (bot_id?: BotId) =>
+  daemonRpc<BotMetrics[]>('bot.metrics', bot_id ? { bot_id } : {})
+
+export const appList = () => daemonRpc<AppCard[]>('app.list', {})
+
+export const campaignList = () => daemonRpc<CampaignSummary[]>('campaign.list', {})
+
+export const evalRun = () => daemonRpc<EvalReportResult>('eval.run', {})
+
+export const evalReport = () => daemonRpc<EvalReportResult>('eval.report', {})
+
+export const waveList = (campaign_id?: string) =>
+  daemonRpc<import('./types/workbench').WaveRecord[]>(
+    'wave.list',
+    campaign_id ? { campaign_id } : {},
+  )
+
+export const waveTransition = (id: string, next_state: string, soak_passed?: boolean) =>
+  daemonRpc<import('./types/workbench').WaveRecord>('wave.transition', {
+    id,
+    next_state,
+    ...(soak_passed !== undefined ? { soak_passed } : {}),
+  })
+
+export const botCheckModelUpgrades = (catalog: Array<{ id: string; name?: string }>) =>
+  daemonRpc<import('./types/workbench').ModelUpgradeProposal[]>('bot.check_model_upgrades', {
+    catalog,
+  })
+
+export const botApplyModelUpgrade = (params: {
+  bot_id: BotId
+  role?: string
+  target_model: string
+  eval_passed: boolean
+}) =>
+  daemonRpc<{ updated: boolean; bot_id: BotId; role: string; pinned_model: string }>(
+    'bot.apply_model_upgrade',
+    params,
+  )
+
+export interface BotFilesResult {
+  bot_id: BotId
+  soul_md: string
+  soul_sha256: string | null
+  soul_lines: number
+  memory_md: string
+  memory_sha256: string | null
+  memory_lines: number
+  max_lines: number
+}
+
+export interface BotScheduleEntry {
+  id: string
+  bot_id: BotId
+  label: string
+  interval_mins: number
+  action: string
+  enabled: boolean
+  last_run_at: number | null
+}
+
+export const botGetFiles = (bot_id: BotId) =>
+  daemonRpc<BotFilesResult>('bot.get_files', { bot_id })
+
+export const botSaveFile = (bot_id: BotId, file: 'SOUL.md' | 'MEMORY.md', content: string) =>
+  daemonRpc<{ bot_id: BotId; file: string; sha256: string; lines: number; max_lines: number }>(
+    'bot.save_file',
+    { bot_id, file, content },
+  )
+
+export const botScheduleList = () => daemonRpc<BotScheduleEntry[]>('bot.schedule_list', {})
+
+export const botScheduleUpsert = (params: {
+  id?: string
+  bot_id: BotId
+  label: string
+  interval_mins: number
+  action?: string
+  enabled?: boolean
+}) => daemonRpc<BotScheduleEntry>('bot.schedule_upsert', params)
+
+export const botScheduleRun = (id: string) =>
+  daemonRpc<{ schedule: BotScheduleEntry; work_item: WorkItem }>('bot.schedule_run', { id })
 
 export async function pickDirectory(opts?: {
   title?: string

@@ -1,0 +1,36 @@
+id: app
+name: App Engineer
+role: Web frontend and microservice implementation, API contracts, and SQL migrations
+watched_domains: [frontend, backend, api, sql-migrations]
+app_kinds: [web, service]
+max_concurrent_dispatches: 2
+read_only_default: true
+auto_promote_min_clean_streak: 20
+# Daily free drafter + reviewer; paid minimax-m4 reserved for escalation/fallback
+model_policy:
+  provider: copilot
+  family: deepseek
+  pinned_model: magpie/workbuddy-ai/deepseek-v4.1-flash
+  effort: high
+  upgrade_policy: auto_after_eval
+  fallback_models:
+    - magpie/copilot/auto
+    - magpie/workbuddy-ai/minimax-m4
+  on_missing_pin: fallback_and_alert
+review_pipeline:
+  enabled: true
+  max_rounds: 3
+  exit_when: { wrong_count: 0, blocking_doubtful_count: 0 }
+  on_exhausted: escalate_decision_gate
+  dispatch_only_after_review: true
+  steps:
+    - role: drafter
+      use_bot_model: true
+    - role: reviewer
+      provider: copilot
+      family: hy4flash
+      pinned_model: magpie/workbuddy-ai/hy4flash-free
+      effort: high
+      upgrade_policy: propose_after_eval
+      shared_chat_history: false
+      soul_path: roles/critic/SOUL.md

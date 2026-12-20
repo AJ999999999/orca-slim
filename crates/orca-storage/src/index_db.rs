@@ -1,6 +1,6 @@
 use crate::StorageResult;
 use orca_protocol::InsightKind;
-use rusqlite::{params, Connection, TransactionBehavior};
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 use std::path::Path;
@@ -50,7 +50,7 @@ CREATE TABLE IF NOT EXISTS insights_decisions (
   worktree_id TEXT,
   session_id TEXT,
   run_id TEXT,
-  kind TEXT NOT NULL CHECK(kind IN ('decision', 'failure_signature', 'convention', 'artifact')),
+  kind TEXT NOT NULL CHECK(kind IN ('decision', 'failure_signature', 'convention', 'artifact', 'judgment_asset')),
   summary TEXT NOT NULL,
   entities_json TEXT NOT NULL DEFAULT '[]',
   token_cost INTEGER NOT NULL DEFAULT 0,
@@ -68,6 +68,18 @@ CREATE VIRTUAL TABLE IF NOT EXISTS insights_fts USING fts5(
 
 CREATE TRIGGER IF NOT EXISTS insights_ai AFTER INSERT ON insights_decisions BEGIN
   INSERT INTO insights_fts(rowid, summary, entities_json) VALUES (new.rowid, new.summary, new.entities_json);
+END;
+
+CREATE TRIGGER IF NOT EXISTS insights_ad AFTER DELETE ON insights_decisions BEGIN
+  INSERT INTO insights_fts(insights_fts, rowid, summary, entities_json)
+    VALUES('delete', old.rowid, old.summary, old.entities_json);
+END;
+
+CREATE TRIGGER IF NOT EXISTS insights_au AFTER UPDATE ON insights_decisions BEGIN
+  INSERT INTO insights_fts(insights_fts, rowid, summary, entities_json)
+    VALUES('delete', old.rowid, old.summary, old.entities_json);
+  INSERT INTO insights_fts(rowid, summary, entities_json)
+    VALUES (new.rowid, new.summary, new.entities_json);
 END;
 
 CREATE TABLE IF NOT EXISTS ephemeral_cache (
@@ -128,8 +140,8 @@ impl IndexDb {
                 let _ = std::fs::create_dir_all(parent);
             }
         }
-        let conn = Connection::open(path)?;
-        Self::init(&conn)?;
+        let mut conn = Connection::open(path)?;
+        Self::init(&mut conn)?;
         Ok(Self {
             conn: Mutex::new(conn),
             cursors: Mutex::new((VecDeque::new(), HashMap::new())),
@@ -137,15 +149,15 @@ impl IndexDb {
     }
 
     pub fn open_in_memory() -> StorageResult<Self> {
-        let conn = Connection::open_in_memory()?;
-        Self::init(&conn)?;
+        let mut conn = Connection::open_in_memory()?;
+        Self::init(&mut conn)?;
         Ok(Self {
             conn: Mutex::new(conn),
             cursors: Mutex::new((VecDeque::new(), HashMap::new())),
         })
     }
 
-    fn init(conn: &Connection) -> StorageResult<()> {
+    fn init(conn: &mut Connection) -> StorageResult<()> {
         conn.execute_batch(
             "PRAGMA journal_mode = WAL;
              PRAGMA synchronous = NORMAL;
@@ -153,6 +165,73 @@ impl IndexDb {
              PRAGMA busy_timeout = 5000;",
         )?;
         conn.execute_batch(INDEX_SCHEMA)?;
+        Self::migrate(conn)?;
+        Ok(())
+    }
+
+    fn migrate(conn: &mut Connection) -> StorageResult<()> {
+        let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        if version < 1 {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            tx.execute_batch(
+                "DROP TRIGGER IF EXISTS insights_ai;
+                 DROP TRIGGER IF EXISTS insights_ad;
+                 DROP TRIGGER IF EXISTS insights_au;
+                 DROP TABLE IF EXISTS insights_fts;
+
+                 CREATE TABLE insights_decisions_new (
+                   id TEXT PRIMARY KEY,
+                   project_id TEXT NOT NULL,
+                   worktree_id TEXT,
+                   session_id TEXT,
+                   run_id TEXT,
+                   kind TEXT NOT NULL CHECK(kind IN ('decision', 'failure_signature', 'convention', 'artifact', 'judgment_asset')),
+                   summary TEXT NOT NULL,
+                   entities_json TEXT NOT NULL DEFAULT '[]',
+                   token_cost INTEGER NOT NULL DEFAULT 0,
+                   created_at INTEGER NOT NULL
+                 );
+
+                 INSERT INTO insights_decisions_new
+                   (id, project_id, worktree_id, session_id, run_id, kind, summary, entities_json, token_cost, created_at)
+                 SELECT id, project_id, worktree_id, session_id, run_id, kind, summary, entities_json, token_cost, created_at
+                 FROM insights_decisions;
+
+                 DROP TABLE insights_decisions;
+                 ALTER TABLE insights_decisions_new RENAME TO insights_decisions;
+                 CREATE INDEX IF NOT EXISTS idx_insights_project ON insights_decisions(project_id, created_at DESC);
+
+                 CREATE VIRTUAL TABLE insights_fts USING fts5(
+                   summary,
+                   entities_json,
+                   content='insights_decisions',
+                   content_rowid='rowid',
+                   tokenize='unicode61'
+                 );
+
+                 INSERT INTO insights_fts(rowid, summary, entities_json)
+                 SELECT rowid, summary, entities_json FROM insights_decisions;
+
+                 CREATE TRIGGER insights_ai AFTER INSERT ON insights_decisions BEGIN
+                   INSERT INTO insights_fts(rowid, summary, entities_json) VALUES (new.rowid, new.summary, new.entities_json);
+                 END;
+
+                 CREATE TRIGGER insights_ad AFTER DELETE ON insights_decisions BEGIN
+                   INSERT INTO insights_fts(insights_fts, rowid, summary, entities_json)
+                     VALUES('delete', old.rowid, old.summary, old.entities_json);
+                 END;
+
+                 CREATE TRIGGER insights_au AFTER UPDATE ON insights_decisions BEGIN
+                   INSERT INTO insights_fts(insights_fts, rowid, summary, entities_json)
+                     VALUES('delete', old.rowid, old.summary, old.entities_json);
+                   INSERT INTO insights_fts(rowid, summary, entities_json)
+                     VALUES (new.rowid, new.summary, new.entities_json);
+                 END;
+
+                 PRAGMA user_version = 1;",
+            )?;
+            tx.commit()?;
+        }
         Ok(())
     }
 
@@ -413,12 +492,8 @@ impl IndexDb {
             if max_tokens > 0 && used_tokens + token_cost > max_tokens && !out.is_empty() {
                 break;
             }
-            let kind = match kind_s.as_str() {
-                "decision" => InsightKind::Decision,
-                "failure_signature" => InsightKind::FailureSignature,
-                "convention" => InsightKind::Convention,
-                _ => InsightKind::Artifact,
-            };
+            let kind = InsightKind::from_db(&kind_s)
+                .ok_or_else(|| crate::StorageError::InvalidEnum(format!("insights_decisions.kind={kind_s}")))?;
             let entities: Vec<String> = serde_json::from_str(&entities_json).unwrap_or_default();
             used_tokens += token_cost;
             out.push(InsightRecord {
@@ -457,6 +532,44 @@ impl IndexDb {
                 insight.token_cost,
                 insight.created_at
             ],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn get_cache(&self, key: &str, now_ms: i64) -> StorageResult<Option<serde_json::Value>> {
+        let conn = self.conn.lock().expect("index db lock poisoned");
+        let row: Option<(String, i64)> = conn
+            .query_row(
+                "SELECT payload_json, expires_at FROM ephemeral_cache WHERE cache_key = ?1",
+                params![key],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        match row {
+            Some((payload_json, expires_at)) if expires_at > now_ms => {
+                Ok(Some(serde_json::from_str(&payload_json)?))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    pub fn set_cache(
+        &self,
+        key: &str,
+        payload: &serde_json::Value,
+        expires_at: i64,
+    ) -> StorageResult<()> {
+        let mut conn = self.conn.lock().expect("index db lock poisoned");
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let json = serde_json::to_string(payload)?;
+        tx.execute(
+            "INSERT INTO ephemeral_cache (cache_key, payload_json, expires_at)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(cache_key) DO UPDATE SET
+               payload_json = excluded.payload_json,
+               expires_at = excluded.expires_at",
+            params![key, json, expires_at],
         )?;
         tx.commit()?;
         Ok(())
@@ -520,5 +633,76 @@ mod tests {
             .unwrap();
         assert_eq!(page3.hits.len(), 1);
         assert!(page3.next_cursor.is_none());
+    }
+
+    #[test]
+    fn v0_to_v1_migration_preserves_rows_and_supports_judgment_asset_and_fts_delete() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("index.db");
+
+        // Create a v0 database with the old CHECK constraint and no delete trigger.
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE insights_decisions (
+                   id TEXT PRIMARY KEY,
+                   project_id TEXT NOT NULL,
+                   worktree_id TEXT,
+                   session_id TEXT,
+                   run_id TEXT,
+                   kind TEXT NOT NULL CHECK(kind IN ('decision', 'failure_signature', 'convention', 'artifact')),
+                   summary TEXT NOT NULL,
+                   entities_json TEXT NOT NULL DEFAULT '[]',
+                   token_cost INTEGER NOT NULL DEFAULT 0,
+                   created_at INTEGER NOT NULL
+                 );
+                 CREATE VIRTUAL TABLE insights_fts USING fts5(
+                   summary, entities_json, content='insights_decisions', content_rowid='rowid', tokenize='unicode61'
+                 );
+                 CREATE TRIGGER insights_ai AFTER INSERT ON insights_decisions BEGIN
+                   INSERT INTO insights_fts(rowid, summary, entities_json) VALUES (new.rowid, new.summary, new.entities_json);
+                 END;
+                 INSERT INTO insights_decisions (id, project_id, kind, summary, entities_json, token_cost, created_at)
+                 VALUES ('ins-1', 'proj-1', 'decision', 'Legacy v0 decision about rollback', '[\"rollback\"]', 12, 100);",
+            )
+            .unwrap();
+        }
+
+        let db = IndexDb::open(&db_path).unwrap();
+
+        // Existing v0 row must still be queryable via FTS.
+        let legacy = db.query_insights(Some("rollback"), Some("proj-1"), 1000, 10).unwrap();
+        assert_eq!(legacy.len(), 1);
+        assert_eq!(legacy[0].id, "ins-1");
+        assert_eq!(legacy[0].kind, InsightKind::Decision);
+
+        // Inserting and querying judgment_asset must succeed after migration.
+        db.insert_insight(&InsightRecord {
+            id: "ins-2".into(),
+            project_id: "proj-1".into(),
+            worktree_id: None,
+            session_id: None,
+            run_id: None,
+            kind: InsightKind::JudgmentAsset,
+            summary: "Prefer blue-green cutover for payments".into(),
+            entities: vec!["payments".into()],
+            token_cost: 20,
+            created_at: 200,
+        })
+        .unwrap();
+
+        let assets = db.query_insights(Some("payments"), Some("proj-1"), 1000, 10).unwrap();
+        assert_eq!(assets.len(), 1);
+        assert_eq!(assets[0].id, "ins-2");
+        assert_eq!(assets[0].kind, InsightKind::JudgmentAsset);
+
+        // Delete trigger must keep FTS in sync when a row is deleted.
+        {
+            let conn = db.conn.lock().unwrap();
+            conn.execute("DELETE FROM insights_decisions WHERE id = 'ins-2'", [])
+                .unwrap();
+        }
+        let after_del = db.query_insights(Some("payments"), Some("proj-1"), 1000, 10).unwrap();
+        assert!(after_del.is_empty());
     }
 }

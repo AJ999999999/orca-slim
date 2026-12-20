@@ -6,11 +6,15 @@ import {
   Gauge,
   Layers,
   Plus,
+  RefreshCw,
   Shield,
   X,
 } from 'lucide-react'
-import type { AcpConfigChoice, AcpModelOption, AgentKind, PermissionMode } from '../rpc'
+import type { AgentKind, PermissionMode } from '../rpc'
 import { useAcpModalStore } from '../stores/acpModalStore'
+import { extractMentions, GROUP_CHAT_ID, isBotId, useBotChatStore } from '../stores/botChatStore'
+import { useEditorStore } from '../stores/editorStore'
+import { useLayoutStore } from '../stores/layoutStore'
 import { useSessionStore } from '../stores/sessionStore'
 import { ContextMeterBar } from './acp/ContextMeterBar'
 import { MessageList } from './acp/MessageList'
@@ -22,36 +26,6 @@ const PERMISSION_MODES: { value: PermissionMode; label: string }[] = [
   { value: 'accept-edits', label: 'Accept Edits' },
   { value: 'auto', label: 'Auto' },
   { value: 'full-access', label: 'Full Access' },
-]
-
-const DEFAULT_MODELS: Record<AgentKind, AcpModelOption[]> = {
-  copilot: [
-    { id: 'claude-sonnet-4.6', name: 'Claude Sonnet 4.6', context_window: 200_000 },
-    { id: 'claude-opus-4.6', name: 'Claude Opus 4.6', context_window: 200_000 },
-    { id: 'gpt-5.2-codex', name: 'GPT-5.2 Codex', context_window: 200_000 },
-    { id: 'gpt-5.1', name: 'GPT-5.1', context_window: 200_000 },
-    { id: 'gemini-2.5-pro', name: 'Gemini 2.5 Pro', context_window: 1_000_000 },
-    { id: 'o3', name: 'o3', context_window: 200_000 },
-  ],
-  antigravity: [
-    { id: 'gemini-4-neon-medium', name: 'Gemini 4 Neon (Medium)', context_window: 1_000_000 },
-    { id: 'gemini-4-neon-high', name: 'Gemini 4 Neon (High)', context_window: 1_000_000 },
-    { id: 'gemini-4-neon-low', name: 'Gemini 4 Neon (Low)', context_window: 1_000_000 },
-    { id: 'claude-sonnet-4.6', name: 'Claude Sonnet 4.6', context_window: 200_000 },
-    { id: 'claude-opus-4.6', name: 'Claude Opus 4.6', context_window: 200_000 },
-  ],
-}
-
-const DEFAULT_EFFORTS: AcpConfigChoice[] = [
-  { value: 'low', label: 'Low' },
-  { value: 'medium', label: 'Medium' },
-  { value: 'high', label: 'High' },
-  { value: 'max', label: 'Max' },
-]
-
-const DEFAULT_CONTEXT_WINDOWS: { value: number; label: string }[] = [
-  { value: 200_000, label: '200k' },
-  { value: 1_000_000, label: '1M' },
 ]
 
 function formatWindow(tokens: number): string {
@@ -69,6 +43,9 @@ export function AgentChatPanel({ projectId, worktreeId }: Props) {
     activeSessionId,
     capabilitiesBySession,
     effortBySession,
+    catalogByAgent,
+    discoveringAgent,
+    discoveryErrorByAgent,
     turns,
     checkpoints,
     usage,
@@ -79,6 +56,7 @@ export function AgentChatPanel({ projectId, worktreeId }: Props) {
     error,
     loadForWorktree,
     selectSession,
+    discoverModels,
     startSession,
     closeSession,
     sendPrompt,
@@ -91,15 +69,115 @@ export function AgentChatPanel({ projectId, worktreeId }: Props) {
 
   const pendingCount = useAcpModalStore((s) => s.promptQueue.length)
   const openHandoffModal = useAcpModalStore((s) => s.openHandoffModal)
+  const openBotChat = useLayoutStore((s) => s.openBotChat)
+  const setRightPaneTab = useLayoutStore((s) => s.setRightPaneTab)
+  const queues = useBotChatStore((s) => s.queues)
+  const enqueueMessage = useBotChatStore((s) => s.enqueueMessage)
+  const updateQueuedMessage = useBotChatStore((s) => s.updateQueuedMessage)
+  const moveQueuedMessage = useBotChatStore((s) => s.moveQueuedMessage)
+  const removeQueuedMessage = useBotChatStore((s) => s.removeQueuedMessage)
+  const popNextQueuedMessage = useBotChatStore((s) => s.popNextQueuedMessage)
+  const dispatchToBot = useBotChatStore((s) => s.dispatchToBot)
+  const appendBotMessage = useBotChatStore((s) => s.appendMessage)
+  const queueKey = activeSessionId ? `session:${activeSessionId}` : 'session:none'
+  const sessionQueue = queues[queueKey] ?? []
+  const [quoteSnippet, setQuoteSnippet] = useState<{ nonce: number; text: string } | null>(null)
+  const autoTitle = useMemo(() => {
+    const firstUser = turns.find((t) => t.role === 'user' && t.text.trim())
+    if (!firstUser) return null
+    const clean = firstUser.text.replace(/\s+/g, ' ').trim()
+    return clean.length > 28 ? `${clean.slice(0, 28)}…` : clean
+  }, [turns])
 
-  // Pre-launch configuration
+  const handleOpenFileLine = (path: string, line: number) => {
+    if (!worktreeId) return
+    void useEditorStore.getState().openFile(worktreeId, path, line)
+    setRightPaneTab('editor')
+  }
+
+  const handleQuote = (snippet: string) => {
+    const quoted = snippet
+      .split(/\r?\n/)
+      .map((l) => `> ${l}`)
+      .join('\n')
+    setQuoteSnippet({ nonce: Date.now(), text: `${quoted}\n\n` })
+  }
+
+  const handleSlashCommand = (cmdId: string): boolean => {
+    if (cmdId === 'compact' && activeSessionId) {
+      void compactSession({ force: true })
+      return true
+    }
+    if (cmdId === 'rewind') {
+      const latest = checkpoints[checkpoints.length - 1]
+      if (latest) void restoreCheckpoint(latest.id)
+      return true
+    }
+    if (cmdId === 'fork' && turns.length > 0) {
+      const forkId = `fork:session:${Date.now().toString(36)}`
+      for (const t of turns) {
+        appendBotMessage(forkId, {
+          role: t.role,
+          authorBot: t.role === 'user' ? 'user' : 'cos',
+          text: t.text,
+          createdAt: t.createdAt,
+        })
+      }
+      openBotChat(forkId)
+      return true
+    }
+    if (cmdId === 'review') {
+      setRightPaneTab('diff')
+      return true
+    }
+    if (cmdId === 'inbox') {
+      setRightPaneTab('inbox')
+      return true
+    }
+    if (cmdId === 'bots') {
+      setRightPaneTab('scorecard')
+      return true
+    }
+    if (cmdId === 'warroom') {
+      openBotChat(GROUP_CHAT_ID)
+      return true
+    }
+    return false
+  }
+
+  // Auto-flush next queued message once streaming finishes
+  useEffect(() => {
+    if (!promptInFlight && activeSessionId && sessionQueue.length > 0) {
+      const next = popNextQueuedMessage(queueKey)
+      if (next) void sendPrompt(next.text)
+    }
+  }, [promptInFlight, activeSessionId, sessionQueue.length, popNextQueuedMessage, queueKey, sendPrompt])
+
+  const sendWithBotMentions = (text: string) => {
+    const mentioned = extractMentions(text).filter(isBotId)
+    if (mentioned.length > 0 && !activeSessionId) {
+      const target = mentioned[0]
+      appendBotMessage(`bot:${target}`, { role: 'user', authorBot: 'user', text })
+      void dispatchToBot(`bot:${target}`, target, text)
+      openBotChat(`bot:${target}`)
+      return
+    }
+    void sendPrompt(text)
+  }
+
+  // Pre-launch selection driven 100% by live ACP model discovery (zero hardcoded fake models)
   const [agent, setAgent] = useState<AgentKind>('copilot')
-  const [launchModel, setLaunchModel] = useState<string>(DEFAULT_MODELS.copilot[0].id)
-  const [launchEffort, setLaunchEffort] = useState<string>('medium')
-  const [launchWindow, setLaunchWindow] = useState<number>(200_000)
+  const [launchModel, setLaunchModel] = useState<string>('')
+  const [launchEffort, setLaunchEffort] = useState<string>('')
+  const [launchWindow, setLaunchWindow] = useState<number | null>(null)
 
   const activeSession = sessions.find((s) => s.id === activeSessionId) ?? null
-  const activeCaps = activeSessionId ? capabilitiesBySession[activeSessionId] : undefined
+  const activeCaps =
+    (activeSessionId ? capabilitiesBySession[activeSessionId] : undefined) ??
+    (activeSession ? catalogByAgent[activeSession.agent_kind] : undefined)
+  const launchCatalog = catalogByAgent[agent]
+  const launchDiscoveryError = discoveryErrorByAgent[agent]
+  const isDiscoveringLaunch = discoveringAgent === agent
 
   useEffect(() => {
     void loadForWorktree(worktreeId)
@@ -109,47 +187,71 @@ export function AgentChatPanel({ projectId, worktreeId }: Props) {
     return () => useSessionStore.getState().detachSubscription()
   }, [])
 
-  const handleAgentChange = (next: AgentKind) => {
-    setAgent(next)
-    const first = DEFAULT_MODELS[next][0]
-    setLaunchModel(first.id)
-    if (first.context_window) setLaunchWindow(first.context_window)
-  }
+  // Auto-discover live models for the selected agent
+  useEffect(() => {
+    void discoverModels(agent)
+  }, [agent, discoverModels])
 
-  // Merge live ACP-reported models with curated defaults so known & live models both show up.
-  const activeModelOptions = useMemo(() => {
-    const kind: AgentKind = activeSession?.agent_kind ?? agent
-    const live = activeCaps?.models ?? []
-    const base = live.length > 0 ? live : DEFAULT_MODELS[kind]
-    const current = activeSession?.model
-    if (current && !base.some((m) => m.id === current)) {
-      return [{ id: current, name: current }, ...base]
+  // Sync pre-launch defaults whenever live catalog arrives for the selected agent
+  useEffect(() => {
+    if (!launchCatalog) {
+      setLaunchModel('')
+      setLaunchEffort('')
+      setLaunchWindow(null)
+      return
     }
-    return base
-  }, [activeSession?.agent_kind, activeSession?.model, activeCaps?.models, agent])
+    const models = launchCatalog.models ?? []
+    const defaultModel =
+      launchCatalog.current_model ??
+      (models.length > 0 ? models[0].id : '')
+    setLaunchModel((prev) =>
+      prev && models.some((m) => m.id === prev) ? prev : defaultModel,
+    )
+    const efforts = launchCatalog.effort_options ?? []
+    setLaunchEffort((prev) =>
+      prev && efforts.some((e) => e.value === prev)
+        ? prev
+        : (launchCatalog.current_effort ?? efforts[0]?.value ?? ''),
+    )
+    const windows = launchCatalog.context_window_options ?? []
+    setLaunchWindow((prev) =>
+      prev && windows.includes(prev)
+        ? prev
+        : (launchCatalog.current_context_window ?? windows[0] ?? null),
+    )
+  }, [agent, launchCatalog])
 
-  const activeEffortOptions = useMemo(() => {
-    const live = activeCaps?.effort_options ?? []
-    return live.length > 0 ? live : DEFAULT_EFFORTS
-  }, [activeCaps?.effort_options])
+  const activeModelOptions = useMemo(() => {
+    const live = activeCaps?.models ?? []
+    const current = activeSession?.model
+    if (current && !live.some((m) => m.id === current)) {
+      return [{ id: current, name: current }, ...live]
+    }
+    return live
+  }, [activeCaps?.models, activeSession?.model])
 
-  const activeWindowOptions = useMemo(() => {
-    const live = activeCaps?.context_window_options ?? []
-    const vals = live.length > 0 ? live : DEFAULT_CONTEXT_WINDOWS.map((w) => w.value)
-    const current = usage?.context_window ?? activeSession?.last_usage?.context_window
-    const merged = current && !vals.includes(current) ? [current, ...vals] : vals
-    return merged.map((v) => ({ value: v, label: formatWindow(v) }))
-  }, [activeCaps?.context_window_options, usage?.context_window, activeSession?.last_usage?.context_window])
-
+  const activeEffortOptions = activeCaps?.effort_options ?? []
   const activeEffort =
     (activeSessionId && effortBySession[activeSessionId]) ||
     activeCaps?.current_effort ||
-    'medium'
+    ''
+
+  const activeWindowOptions = useMemo(() => {
+    const live = activeCaps?.context_window_options ?? []
+    const current = usage?.context_window ?? activeSession?.last_usage?.context_window
+    const merged = current && !live.includes(current) ? [current, ...live] : live
+    return merged.map((v) => ({ value: v, label: formatWindow(v) }))
+  }, [
+    activeCaps?.context_window_options,
+    usage?.context_window,
+    activeSession?.last_usage?.context_window,
+  ])
+
   const activeContextWindow =
     usage?.context_window ??
     activeSession?.last_usage?.context_window ??
     activeCaps?.current_context_window ??
-    200_000
+    null
 
   return (
     <div className="acp-panel">
@@ -167,12 +269,28 @@ export function AgentChatPanel({ projectId, worktreeId }: Props) {
         </div>
       )}
 
+      {launchDiscoveryError && (
+        <div className="acp-error-banner" style={{ opacity: 0.9 }}>
+          <span>
+            Model discovery ({agent}): {launchDiscoveryError}
+          </span>
+          <button
+            type="button"
+            className="acp-btn acp-btn-ghost acp-btn-xs"
+            onClick={() => void discoverModels(agent, true)}
+            title="Retry model discovery"
+          >
+            <RefreshCw size={12} />
+          </button>
+        </div>
+      )}
+
       <div className="acp-header" style={{ flexWrap: 'wrap', gap: 8 }}>
         <div className="acp-header-group" style={{ flexWrap: 'wrap' }}>
           <select
             className="acp-select"
             value={agent}
-            onChange={(e) => handleAgentChange(e.target.value as AgentKind)}
+            onChange={(e) => setAgent(e.target.value as AgentKind)}
             aria-label="Agent runtime"
           >
             <option value="copilot">GitHub Copilot (ACP)</option>
@@ -182,49 +300,71 @@ export function AgentChatPanel({ projectId, worktreeId }: Props) {
           <select
             className="acp-select"
             value={launchModel}
+            disabled={isDiscoveringLaunch}
             onChange={(e) => {
               const id = e.target.value
               setLaunchModel(id)
-              const found = DEFAULT_MODELS[agent].find((m) => m.id === id)
+              const found = launchCatalog?.models?.find((m) => m.id === id)
               if (found?.context_window) setLaunchWindow(found.context_window)
             }}
-            title="Model for new session"
+            title="Live models detected from your account"
             aria-label="Launch model"
           >
-            {DEFAULT_MODELS[agent].map((m) => (
-              <option key={m.id} value={m.id}>
-                {m.name}
-              </option>
-            ))}
+            {isDiscoveringLaunch ? (
+              <option value="">Discovering models...</option>
+            ) : (launchCatalog?.models?.length ?? 0) === 0 ? (
+              <option value="">Account default</option>
+            ) : (
+              launchCatalog!.models.map((m) => (
+                <option key={m.id} value={m.id}>
+                  {m.name}
+                </option>
+              ))
+            )}
           </select>
 
-          <select
-            className="acp-select"
-            value={launchEffort}
-            onChange={(e) => setLaunchEffort(e.target.value)}
-            title="Reasoning effort for new session"
-            aria-label="Launch reasoning effort"
+          <button
+            type="button"
+            className="acp-btn acp-btn-ghost acp-btn-xs"
+            disabled={isDiscoveringLaunch}
+            onClick={() => void discoverModels(agent, true)}
+            title={`Refresh available ${agent} models from live CLI`}
+            aria-label="Refresh available models"
           >
-            {DEFAULT_EFFORTS.map((ef) => (
-              <option key={ef.value} value={ef.value}>
-                Effort: {ef.label}
-              </option>
-            ))}
-          </select>
+            <RefreshCw size={12} className={isDiscoveringLaunch ? 'spin' : ''} />
+          </button>
 
-          <select
-            className="acp-select"
-            value={launchWindow}
-            onChange={(e) => setLaunchWindow(Number(e.target.value))}
-            title="Context window for new session"
-            aria-label="Launch context window"
-          >
-            {DEFAULT_CONTEXT_WINDOWS.map((cw) => (
-              <option key={cw.value} value={cw.value}>
-                Ctx: {cw.label}
-              </option>
-            ))}
-          </select>
+          {(launchCatalog?.effort_options?.length ?? 0) > 0 && (
+            <select
+              className="acp-select"
+              value={launchEffort}
+              onChange={(e) => setLaunchEffort(e.target.value)}
+              title="Reasoning effort for new session"
+              aria-label="Launch reasoning effort"
+            >
+              {launchCatalog!.effort_options.map((ef) => (
+                <option key={ef.value} value={ef.value}>
+                  Effort: {ef.label}
+                </option>
+              ))}
+            </select>
+          )}
+
+          {(launchCatalog?.context_window_options?.length ?? 0) > 0 && (
+            <select
+              className="acp-select"
+              value={launchWindow ?? ''}
+              onChange={(e) => setLaunchWindow(Number(e.target.value) || null)}
+              title="Context window for new session"
+              aria-label="Launch context window"
+            >
+              {launchCatalog!.context_window_options.map((cw) => (
+                <option key={cw} value={cw}>
+                  Ctx: {formatWindow(cw)}
+                </option>
+              ))}
+            </select>
+          )}
 
           <button
             type="button"
@@ -233,9 +373,9 @@ export function AgentChatPanel({ projectId, worktreeId }: Props) {
             onClick={() => {
               if (projectId && worktreeId) {
                 void startSession(projectId, worktreeId, agent, 'auto', {
-                  model: launchModel,
-                  effort: launchEffort,
-                  contextWindow: launchWindow,
+                  model: launchModel || undefined,
+                  effort: launchEffort || undefined,
+                  contextWindow: launchWindow ?? undefined,
                 })
               }
             }}
@@ -280,11 +420,13 @@ export function AgentChatPanel({ projectId, worktreeId }: Props) {
                 onClick={() => void selectSession(s.id)}
               >
                 <span className={`acp-agent-dot ${s.agent_kind}`} />
-                <span>{s.agent_kind}</span>
-                <span className="mono" style={{ color: 'var(--accent)', fontSize: 11 }}>
+                <span>{isActive && autoTitle ? autoTitle : s.agent_kind}</span>
+                <span className="mono" style={{ color: 'var(--muted-foreground)', fontSize: 11 }}>
                   {s.model || 'default'}
                 </span>
-                <span style={{ color: 'var(--text-subtle)', fontSize: 11 }}>e{s.context_epoch}</span>
+                <span style={{ color: 'var(--muted-foreground)', opacity: 0.65, fontSize: 10 }}>
+                  e{s.context_epoch}
+                </span>
                 <button
                   type="button"
                   className="acp-btn acp-btn-ghost acp-btn-xs"
@@ -305,69 +447,70 @@ export function AgentChatPanel({ projectId, worktreeId }: Props) {
       )}
 
       {activeSession && (
-        <div
-          className="acp-header"
-          style={{
-            padding: '6px 12px',
-            borderBottom: '1px solid var(--border)',
-            background: 'var(--surface)',
-            gap: 10,
-            flexWrap: 'wrap',
-          }}
-        >
-          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
-            <Cpu size={12} style={{ color: 'var(--muted)' }} />
-            <select
-              className="acp-select"
-              value={activeSession.model ?? activeModelOptions[0]?.id ?? ''}
-              onChange={(e) => void setOption('model', e.target.value)}
-              title="Active session model"
-              aria-label="Active session model"
-            >
-              {activeModelOptions.map((m) => (
-                <option key={m.id} value={m.id}>
-                  {m.name}
-                </option>
-              ))}
-            </select>
+        <div className="acp-session-meta-bar">
+          <span className="acp-meta-control">
+            <Cpu size={12} />
+            {activeModelOptions.length > 0 ? (
+              <select
+                className="acp-select"
+                value={activeSession.model ?? activeModelOptions[0]?.id ?? ''}
+                onChange={(e) => void setOption('model', e.target.value)}
+                title="Active session model"
+                aria-label="Active session model"
+              >
+                {activeModelOptions.map((m) => (
+                  <option key={m.id} value={m.id}>
+                    {m.name}
+                  </option>
+                ))}
+              </select>
+            ) : (
+              <span className="mono" style={{ fontSize: 12, color: 'var(--muted)' }}>
+                {activeSession.model || 'Account default'}
+              </span>
+            )}
           </span>
 
-          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
-            <Gauge size={12} style={{ color: 'var(--muted)' }} />
-            <select
-              className="acp-select"
-              value={activeEffort}
-              onChange={(e) => void setOption('effort', e.target.value)}
-              title="Reasoning effort"
-              aria-label="Active reasoning effort"
-            >
-              {activeEffortOptions.map((ef) => (
-                <option key={ef.value} value={ef.value}>
-                  Effort: {ef.label}
-                </option>
-              ))}
-            </select>
-          </span>
+          {activeEffortOptions.length > 0 && (
+            <span className="acp-meta-control">
+              <Gauge size={12} />
+              <select
+                className="acp-select"
+                value={activeEffort}
+                onChange={(e) => void setOption('effort', e.target.value)}
+                title="Reasoning effort"
+                aria-label="Active reasoning effort"
+              >
+                {activeEffortOptions.map((ef) => (
+                  <option key={ef.value} value={ef.value}>
+                    Effort: {ef.label}
+                  </option>
+                ))}
+              </select>
+            </span>
+          )}
 
-          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
-            <Layers size={12} style={{ color: 'var(--muted)' }} />
-            <select
-              className="acp-select"
-              value={activeContextWindow}
-              onChange={(e) => void setOption('context_window', Number(e.target.value))}
-              title="Context window size"
-              aria-label="Active context window"
-            >
-              {activeWindowOptions.map((cw) => (
-                <option key={cw.value} value={cw.value}>
-                  Context: {cw.label}
-                </option>
-              ))}
-            </select>
-          </span>
+          {activeWindowOptions.length > 0 && (
+            <span className="acp-meta-control">
+              <Layers size={12} />
+              <select
+                className="acp-select"
+                value={activeContextWindow ?? ''}
+                onChange={(e) => void setOption('context_window', Number(e.target.value))}
+                title="Context window size"
+                aria-label="Active context window"
+              >
+                {activeWindowOptions.map((cw) => (
+                  <option key={cw.value} value={cw.value}>
+                    Context: {cw.label}
+                  </option>
+                ))}
+              </select>
+            </span>
+          )}
 
-          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
-            <Shield size={12} style={{ color: 'var(--muted)' }} />
+          <span className="acp-meta-control">
+            <Shield size={12} />
             <select
               className="acp-select"
               value={activeSession.permission_mode}
@@ -386,12 +529,12 @@ export function AgentChatPanel({ projectId, worktreeId }: Props) {
           <button
             type="button"
             className="acp-btn acp-btn-ghost acp-btn-xs"
-            style={{ marginLeft: 'auto', color: 'var(--red)' }}
+            style={{ marginLeft: 'auto' }}
             onClick={() => void closeSession(activeSession.id, true)}
-            title="Close and remove active session"
+            title="Close session"
           >
             <X size={12} />
-            <span>Close Session</span>
+            <span>Close</span>
           </button>
         </div>
       )}
@@ -418,13 +561,48 @@ export function AgentChatPanel({ projectId, worktreeId }: Props) {
         turns={turns}
         hasActiveSession={Boolean(activeSessionId)}
         agentKind={activeSession?.agent_kind}
+        onEditResend={(_turn, newText) => void sendWithBotMentions(newText)}
+        onRewindTo={(turn) => {
+          const exact =
+            checkpoints.find((c) => turn.turnId && c.turn_id === turn.turnId) ??
+            checkpoints.find((c) => c.created_at <= turn.createdAt) ??
+            checkpoints[checkpoints.length - 1]
+          if (exact) void restoreCheckpoint(exact.id)
+        }}
+        onForkFrom={(turn) => {
+          const idx = turns.findIndex((t) => t.id === turn.id)
+          const forkId = `fork:session:${Date.now().toString(36)}`
+          for (const t of idx >= 0 ? turns.slice(0, idx + 1) : turns) {
+            appendBotMessage(forkId, {
+              role: t.role,
+              authorBot: t.role === 'user' ? 'user' : 'cos',
+              text: t.text,
+              createdAt: t.createdAt,
+            })
+          }
+          openBotChat(forkId)
+        }}
+        onQuote={handleQuote}
+        onOpenFileLine={handleOpenFileLine}
       />
 
       <PromptComposer
         disabled={!activeSessionId || busy}
         promptInFlight={promptInFlight}
-        onSend={(text) => void sendPrompt(text)}
+        draftKey={queueKey}
+        queuedMessages={sessionQueue}
+        appendSnippet={quoteSnippet}
+        onSend={(text) => void sendWithBotMentions(text)}
+        onQueue={(text) => enqueueMessage(queueKey, text)}
         onCancel={() => void cancelSession()}
+        onSlashCommand={handleSlashCommand}
+        onEditQueued={(id, t) => updateQueuedMessage(queueKey, id, t)}
+        onMoveQueued={(id, dir) => moveQueuedMessage(queueKey, id, dir)}
+        onRemoveQueued={(id) => removeQueuedMessage(queueKey, id)}
+        onSendQueuedNow={(q) => {
+          removeQueuedMessage(queueKey, q.id)
+          void sendWithBotMentions(q.text)
+        }}
       />
     </div>
   )

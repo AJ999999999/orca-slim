@@ -117,6 +117,9 @@ pub struct AcpLaunchOptions {
     pub project_env: BTreeMap<String, String>,
     /// Resolved ACP `mcpServers` entries passed into `session/new` and `session/resume`.
     pub mcp_servers: Vec<Value>,
+    /// When true, fail startup if the requested model is absent from the reported catalog
+    /// or if `session/set_config_option("model")` returns an error.
+    pub require_pinned_model: bool,
     /// Optional binary/args override for deterministic tests.
     pub command_override: Option<(String, Vec<String>)>,
 }
@@ -166,9 +169,8 @@ impl AcpTransportSession {
             case_insensitive_keys: cfg!(windows),
         });
 
-        let mut cmd = Command::new(&bin);
-        cmd.args(&args)
-            .current_dir(&opts.cwd)
+        let mut cmd = build_acp_command(&bin, &args, &sealed_env);
+        cmd.current_dir(&opts.cwd)
             .env_clear()
             .envs(&sealed_env)
             .stdin(Stdio::piped())
@@ -305,13 +307,36 @@ impl AcpTransportSession {
                 .await;
         }
         if let Some(ref model) = opts.model.as_deref().filter(|s| !s.trim().is_empty()) {
-            let _ = session
+            let requested = model.trim();
+            if opts.require_pinned_model
+                && !capabilities.models.is_empty()
+                && !capabilities.models.iter().any(|m| m.id == requested)
+            {
+                let _ = session.child.lock().await.kill().await;
+                return Err(AcpError::Protocol(format!(
+                    "pinned model '{requested}' is not available in provider catalog"
+                )));
+            }
+            match session
                 .request(
                     "session/set_config_option",
-                    json!({ "sessionId": native_id, "configId": "model", "value": model }),
+                    json!({ "sessionId": native_id, "configId": "model", "value": requested }),
                 )
-                .await;
-            capabilities.current_model = Some((*model).to_string());
+                .await
+            {
+                Ok(_) => {
+                    capabilities.current_model = Some(requested.to_string());
+                }
+                Err(err) if opts.require_pinned_model => {
+                    let _ = session.child.lock().await.kill().await;
+                    return Err(AcpError::Protocol(format!(
+                        "failed to set pinned model '{requested}': {err}"
+                    )));
+                }
+                Err(_) => {
+                    // Leave capabilities.current_model unchanged so drift is visible to callers.
+                }
+            }
         }
         if let Some(ref effort) = opts.effort.as_deref().filter(|s| !s.trim().is_empty()) {
             let cfg_id = capabilities
@@ -475,12 +500,122 @@ impl AcpTransportSession {
     }
 }
 
-fn parse_session_capabilities(created: &Value) -> AcpSessionCapabilities {
-    let mut caps = AcpSessionCapabilities::default();
+/// Probes a live `copilot --acp` or `agy acp` process in a disposable temp folder to
+/// discover the exact models, reasoning efforts, and context windows available on the
+/// user's account, then cleanly deletes/closes the probe session and temp folder.
+pub async fn discover_agent_capabilities(
+    agent: AgentKind,
+    command_override: Option<(String, Vec<String>)>,
+) -> AcpResult<AcpSessionCapabilities> {
+    let probe_id = uuid::Uuid::new_v4().to_string();
+    let probe_dir = std::env::temp_dir().join(format!("orca-slim-probe-{probe_id}"));
+    let _ = std::fs::create_dir_all(&probe_dir);
 
-    // 1. Parse `models: { currentModelId, availableModels: [...] }`
+    let (ev_tx, _ev_rx) = mpsc::unbounded_channel();
+    let start_res = tokio::time::timeout(
+        std::time::Duration::from_secs(20),
+        AcpTransportSession::start(
+            AcpLaunchOptions {
+                session_id: format!("probe-{probe_id}"),
+                agent,
+                cwd: probe_dir.clone(),
+                additional_dirs: vec![],
+                skill_dirs: vec![],
+                permission_mode: PermissionMode::Ask,
+                model: None,
+                effort: None,
+                context_window: None,
+                instructions_text: None,
+                resume_native_id: None,
+                project_env: BTreeMap::new(),
+                mcp_servers: vec![],
+                require_pinned_model: false,
+                command_override,
+            },
+            ev_tx,
+        ),
+    )
+    .await;
+
+    let res = match start_res {
+        Ok(Ok(sess)) => {
+            let caps = sess.capabilities.clone();
+            let native_id = sess.native_session_id.clone();
+            let _ = sess
+                .request("session/delete", json!({ "sessionId": native_id }))
+                .await;
+            let _ = sess.close().await;
+
+            // Copilot cannot delete sessions over ACP; clean up its disposable session-state dir if present.
+            if agent == AgentKind::Copilot && !native_id.is_empty() && !native_id.contains(['/', '\\']) {
+                if let Ok(home) = std::env::var("COPILOT_HOME").or_else(|_| {
+                    std::env::var("USERPROFILE")
+                        .or_else(|_| std::env::var("HOME"))
+                        .map(|h| format!("{h}/.copilot"))
+                }) {
+                    let state_dir = PathBuf::from(home).join("session-state").join(&native_id);
+                    let _ = std::fs::remove_dir_all(state_dir);
+                }
+            }
+            Ok(caps)
+        }
+        Ok(Err(e)) => Err(e),
+        Err(_) => Err(AcpError::Protocol(format!(
+            "timed out discovering models for {}",
+            agent.as_str()
+        ))),
+    };
+
+    let _ = std::fs::remove_dir_all(&probe_dir);
+    res
+}
+
+fn flatten_config_option_choices(options_val: Option<&Value>) -> Vec<AcpConfigChoice> {
+    let mut out = Vec::new();
+    let Some(arr) = options_val.and_then(Value::as_array) else {
+        return out;
+    };
+    for item in arr {
+        // Grouped ACP config options: `{ group: "...", options: [ { value, name } ] }`
+        if let Some(sub) = item.get("options").and_then(Value::as_array) {
+            for c in sub {
+                if let Some(choice) = parse_single_choice(c) {
+                    out.push(choice);
+                }
+            }
+        } else if let Some(choice) = parse_single_choice(item) {
+            out.push(choice);
+        }
+    }
+    out
+}
+
+fn parse_single_choice(c: &Value) -> Option<AcpConfigChoice> {
+    let val = c
+        .get("value")
+        .or_else(|| c.get("id"))
+        .and_then(Value::as_str)
+        .or_else(|| c.as_str())?;
+    let label = c
+        .get("name")
+        .or_else(|| c.get("label"))
+        .and_then(Value::as_str)
+        .unwrap_or(val);
+    Some(AcpConfigChoice {
+        value: val.to_string(),
+        label: label.to_string(),
+    })
+}
+
+pub fn parse_session_capabilities(created: &Value) -> AcpSessionCapabilities {
+    let mut caps = AcpSessionCapabilities::default();
+    let mut context_windows_by_id: HashMap<String, u64> = HashMap::new();
+
+    // 1. Parse `models: { currentModelId, availableModels: [...] }` as baseline/fallback
+    let mut fallback_current_model: Option<String> = None;
+    let mut fallback_models: Vec<AcpModelOption> = Vec::new();
     if let Some(models_obj) = created.get("models") {
-        caps.current_model = models_obj
+        fallback_current_model = models_obj
             .get("currentModelId")
             .or_else(|| models_obj.get("currentModel"))
             .and_then(Value::as_str)
@@ -507,17 +642,25 @@ fn parse_session_capabilities(created: &Value) -> AcpSessionCapabilities {
                         .get("contextWindow")
                         .or_else(|| item.get("context_window"))
                         .and_then(Value::as_u64);
-                    caps.models.push(AcpModelOption {
-                        id: id.to_string(),
-                        name,
-                        context_window,
-                    });
+                    if let Some(cw) = context_window {
+                        context_windows_by_id.insert(id.to_string(), cw);
+                    }
+                    if !fallback_models.iter().any(|m| m.id == id) {
+                        fallback_models.push(AcpModelOption {
+                            id: id.to_string(),
+                            name,
+                            context_window,
+                        });
+                    }
                 }
             }
         }
     }
 
-    // 2. Parse `configOptions: [{ id, category, currentValue, options }]`
+    // 2. Parse `configOptions: [{ id, category, currentValue, options }]` (flat or grouped).
+    // Prefer `configOptions[category="model"]` over `models.availableModels` when present,
+    // because providers like `agy acp` keep clean base models in `configOptions` while
+    // `models.availableModels` explodes every model x thought_level combination.
     if let Some(cfg_arr) = created.get("configOptions").and_then(Value::as_array) {
         for opt in cfg_arr {
             let id = opt.get("id").and_then(Value::as_str).unwrap_or_default();
@@ -527,48 +670,25 @@ fn parse_session_capabilities(created: &Value) -> AcpSessionCapabilities {
                 .unwrap_or_default();
             let id_lower = id.to_ascii_lowercase();
             let cat_lower = category.to_ascii_lowercase();
-
-            let choices: Vec<AcpConfigChoice> = opt
-                .get("options")
-                .and_then(Value::as_array)
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(|c| {
-                            let val = c
-                                .get("value")
-                                .or_else(|| c.get("id"))
-                                .and_then(Value::as_str)
-                                .or_else(|| c.as_str())?;
-                            let label = c
-                                .get("name")
-                                .or_else(|| c.get("label"))
-                                .and_then(Value::as_str)
-                                .unwrap_or(val);
-                            Some(AcpConfigChoice {
-                                value: val.to_string(),
-                                label: label.to_string(),
-                            })
-                        })
-                        .collect()
-                })
-                .unwrap_or_default();
+            let choices = flatten_config_option_choices(opt.get("options"));
 
             if id_lower == "model" || cat_lower == "model" {
-                if caps.current_model.is_none() {
-                    caps.current_model = opt
-                        .get("currentValue")
-                        .and_then(Value::as_str)
-                        .map(ToOwned::to_owned);
+                if let Some(cur) = opt.get("currentValue").and_then(Value::as_str) {
+                    caps.current_model = Some(cur.to_string());
                 }
-                if caps.models.is_empty() {
-                    caps.models = choices
-                        .into_iter()
-                        .map(|c| AcpModelOption {
-                            id: c.value,
-                            name: c.label,
-                            context_window: None,
-                        })
-                        .collect();
+                if !choices.is_empty() {
+                    let mut deduped = Vec::new();
+                    for c in choices {
+                        if !deduped.iter().any(|m: &AcpModelOption| m.id == c.value) {
+                            let cw = context_windows_by_id.get(&c.value).copied();
+                            deduped.push(AcpModelOption {
+                                id: c.value,
+                                name: c.label,
+                                context_window: cw,
+                            });
+                        }
+                    }
+                    caps.models = deduped;
                 }
             } else if id_lower.contains("effort")
                 || id_lower.contains("thought")
@@ -580,7 +700,13 @@ fn parse_session_capabilities(created: &Value) -> AcpSessionCapabilities {
                     .get("currentValue")
                     .and_then(Value::as_str)
                     .map(ToOwned::to_owned);
-                caps.effort_options = choices;
+                let mut deduped = Vec::new();
+                for c in choices {
+                    if !deduped.iter().any(|e: &AcpConfigChoice| e.value == c.value) {
+                        deduped.push(c);
+                    }
+                }
+                caps.effort_options = deduped;
             } else if id_lower.contains("context") || id_lower.contains("window") {
                 caps.context_window_config_id = Some(id.to_string());
                 caps.current_context_window = opt
@@ -594,6 +720,13 @@ fn parse_session_capabilities(created: &Value) -> AcpSessionCapabilities {
         }
     }
 
+    if caps.models.is_empty() {
+        caps.models = fallback_models;
+    }
+    if caps.current_model.is_none() {
+        caps.current_model = fallback_current_model;
+    }
+
     if caps.current_context_window.is_none() {
         if let Some(ref cur) = caps.current_model {
             caps.current_context_window = caps
@@ -605,6 +738,57 @@ fn parse_session_capabilities(created: &Value) -> AcpSessionCapabilities {
     }
 
     caps
+}
+
+fn build_acp_command(bin: &str, args: &[String], env: &BTreeMap<String, String>) -> Command {
+    #[cfg(windows)]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let resolved = resolve_windows_executable(bin, env);
+        let lower = resolved.to_ascii_lowercase();
+        let mut cmd = if lower.ends_with(".cmd") || lower.ends_with(".bat") {
+            let mut c = Command::new("cmd.exe");
+            c.arg("/d").arg("/s").arg("/c").arg(&resolved).args(args);
+            c
+        } else {
+            let mut c = Command::new(&resolved);
+            c.args(args);
+            c
+        };
+        cmd.creation_flags(CREATE_NO_WINDOW);
+        cmd
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = env;
+        let mut cmd = Command::new(bin);
+        cmd.args(args);
+        cmd
+    }
+}
+
+#[cfg(windows)]
+fn resolve_windows_executable(bin: &str, env: &BTreeMap<String, String>) -> String {
+    let p = std::path::Path::new(bin);
+    if p.components().count() > 1 || p.extension().is_some() {
+        return bin.to_string();
+    }
+    let path_val = env
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("PATH"))
+        .map(|(_, v)| v.clone())
+        .or_else(|| std::env::var("PATH").ok())
+        .unwrap_or_default();
+
+    for dir in std::env::split_paths(&path_val) {
+        for ext in [".exe", ".cmd", ".bat"] {
+            let candidate = dir.join(format!("{bin}{ext}"));
+            if candidate.is_file() {
+                return candidate.to_string_lossy().into_owned();
+            }
+        }
+    }
+    bin.to_string()
 }
 
 fn parse_session_update(
@@ -786,6 +970,7 @@ rl.on('line', (line) => {
                     "args": ["--stdio"],
                     "env": []
                 })],
+                require_pinned_model: false,
                 command_override: Some((
                     "node".into(),
                     vec![script.to_string_lossy().into_owned()],
@@ -844,5 +1029,87 @@ rl.on('line', (line) => {
         assert!(saw_usage, "expected UsageUpdate");
 
         session.close().await.unwrap();
+    }
+
+    #[test]
+    fn parse_session_capabilities_prefers_config_options_and_deduplicates_models() {
+        // Antigravity shape: `models.availableModels` explodes model x effort,
+        // while `configOptions[category="model"]` + `thought_level` are clean.
+        let agy_payload = json!({
+            "models": {
+                "currentModelId": "gemini-4-neon-high",
+                "availableModels": [
+                    { "modelId": "claude-opus-5-5-low", "name": "Claude Opus 5.5 (Low)" },
+                    { "modelId": "claude-opus-5-5-high", "name": "Claude Opus 5.5 (High)" }
+                ]
+            },
+            "configOptions": [
+                {
+                    "id": "model",
+                    "category": "model",
+                    "currentValue": "gemini-4-neon",
+                    "options": [
+                        { "value": "gemini-4-neon", "name": "Gemini 4 Neon" },
+                        { "value": "claude-opus-5-5", "name": "Claude Opus 5.5" },
+                        { "value": "claude-sonnet-5-5", "name": "Claude Sonnet 5.5" }
+                    ]
+                },
+                {
+                    "id": "thought_level",
+                    "category": "thought_level",
+                    "currentValue": "high",
+                    "options": [
+                        { "value": "low", "name": "Low" },
+                        { "value": "high", "name": "High" },
+                        { "value": "xhigh", "name": "Extra" }
+                    ]
+                }
+            ]
+        });
+        let agy_caps = parse_session_capabilities(&agy_payload);
+        assert_eq!(agy_caps.current_model.as_deref(), Some("gemini-4-neon"));
+        assert_eq!(agy_caps.models.len(), 3);
+        assert_eq!(agy_caps.models[1].id, "claude-opus-5-5");
+        assert_eq!(agy_caps.effort_config_id.as_deref(), Some("thought_level"));
+        assert_eq!(agy_caps.current_effort.as_deref(), Some("high"));
+        assert_eq!(agy_caps.effort_options.len(), 3);
+
+        // Copilot shape: duplicate `auto` entries + grouped options support
+        let copilot_payload = json!({
+            "configOptions": [
+                {
+                    "id": "model",
+                    "category": "model",
+                    "currentValue": "magpie/workbuddy-ai/hy4flash",
+                    "options": [
+                        {
+                            "group": "Default",
+                            "options": [
+                                { "value": "auto", "name": "Auto" },
+                                { "value": "auto", "name": "Auto" },
+                                { "value": "magpie/workbuddy-ai/hy4flash", "name": "Hy4 flash · WorkBuddy AI" }
+                            ]
+                        }
+                    ]
+                },
+                {
+                    "id": "reasoning_effort",
+                    "category": "thought_level",
+                    "currentValue": "high",
+                    "options": [{ "value": "high", "name": "high" }]
+                }
+            ]
+        });
+        let copilot_caps = parse_session_capabilities(&copilot_payload);
+        assert_eq!(
+            copilot_caps.current_model.as_deref(),
+            Some("magpie/workbuddy-ai/hy4flash")
+        );
+        assert_eq!(copilot_caps.models.len(), 2);
+        assert_eq!(copilot_caps.models[0].id, "auto");
+        assert_eq!(
+            copilot_caps.effort_config_id.as_deref(),
+            Some("reasoning_effort")
+        );
     }
 }

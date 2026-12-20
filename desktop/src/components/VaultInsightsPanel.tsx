@@ -13,6 +13,7 @@ const INSIGHT_KINDS: Array<InsightRecord['kind'] | 'all'> = [
   'failure_signature',
   'convention',
   'artifact',
+  'judgment_asset',
 ]
 
 export function VaultInsightsPanel({ activeProjectId }: Props) {

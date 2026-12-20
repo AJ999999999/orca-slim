@@ -1,9 +1,11 @@
-use crate::git_ops::run_git;
+﻿use crate::git_ops::run_git;
 use crate::{WorkspaceError, WorkspaceResult};
+use orca_protocol::{GitBlameLine, GitRefEntry};
 use serde::{Deserialize, Serialize};
 use std::fs;
+use std::io::Write;
 use std::path::{Component, Path};
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 pub const MAX_DIFF_BYTES: usize = 2 * 1024 * 1024; // 2 MiB
 
@@ -213,12 +215,18 @@ pub fn parse_porcelain_v2_z(worktree_id: &str, raw: &[u8]) -> GitStatusReport {
     report
 }
 
-/// Runs `git status --porcelain=v2 --branch -z` in `worktree_path`.
+/// Runs `git --no-optional-locks status --porcelain=v2 --branch -z` in `worktree_path`.
 pub fn git_status(worktree_id: &str, worktree_path: &Path) -> WorkspaceResult<GitStatusReport> {
-    let output = Command::new("git")
-        .current_dir(worktree_path)
-        .args(["status", "--porcelain=v2", "--branch", "-z"])
-        .output()?;
+    let mut cmd = Command::new("git");
+    cmd.current_dir(worktree_path)
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .args(["--no-optional-locks", "status", "--porcelain=v2", "--branch", "-z"]);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    let output = cmd.output()?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
         return Err(WorkspaceError::Git(format!("git status failed: {stderr}")));
@@ -288,10 +296,17 @@ fn run_git_diff_raw(
     base_ref: Option<String>,
     merge_base_sha: Option<String>,
 ) -> WorkspaceResult<GitDiffResult> {
-    let output = Command::new("git")
-        .current_dir(worktree_path)
-        .args(args)
-        .output()?;
+    let mut cmd = Command::new("git");
+    cmd.current_dir(worktree_path)
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .arg("--no-optional-locks")
+        .args(args);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    let output = cmd.output()?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
         return Err(WorkspaceError::Git(format!("git diff failed: {stderr}")));
@@ -436,6 +451,189 @@ pub fn git_unstage(
     }
 
     git_status(worktree_id, worktree_path)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HunkApplyMode {
+    Stage,
+    Unstage,
+    Revert,
+}
+
+/// Applies a unified diff hunk patch (`stage`, `unstage`, or `revert`) via `git apply`.
+pub fn git_apply_hunk(
+    worktree_id: &str,
+    worktree_path: &Path,
+    patch: &str,
+    mode: HunkApplyMode,
+) -> WorkspaceResult<GitStatusReport> {
+    if patch.trim().is_empty() {
+        return Err(WorkspaceError::Git("empty hunk patch".into()));
+    }
+    let normalized = if patch.ends_with('\n') {
+        patch.to_string()
+    } else {
+        format!("{patch}\n")
+    };
+
+    let mut args = vec!["apply", "--unidiff-zero", "--whitespace=nowarn"];
+    match mode {
+        HunkApplyMode::Stage => args.push("--cached"),
+        HunkApplyMode::Unstage => {
+            args.push("--cached");
+            args.push("-R");
+        }
+        HunkApplyMode::Revert => args.push("-R"),
+    }
+
+    let mut cmd = Command::new("git");
+    cmd.current_dir(worktree_path)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+
+    let mut child = cmd.spawn()?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(normalized.as_bytes())?;
+    }
+    let output = child.wait_with_output()?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        return Err(WorkspaceError::Git(format!("git apply hunk failed: {stderr}")));
+    }
+
+    git_status(worktree_id, worktree_path)
+}
+
+/// Lists local branches, remote branches, and tags for base-ref picking.
+pub fn git_list_refs(worktree_path: &Path) -> WorkspaceResult<Vec<GitRefEntry>> {
+    let raw = run_git(
+        worktree_path,
+        &[
+            "for-each-ref",
+            "--format=%(refname)\t%(refname:short)\t%(objectname:short)",
+            "refs/heads",
+            "refs/remotes",
+            "refs/tags",
+        ],
+    )?;
+    let mut out = Vec::new();
+    for line in raw.lines() {
+        let mut parts = line.splitn(3, '\t');
+        let (Some(full), Some(short), Some(sha)) = (parts.next(), parts.next(), parts.next()) else {
+            continue;
+        };
+        if short.ends_with("/HEAD") {
+            continue;
+        }
+        let kind = if full.starts_with("refs/heads/") {
+            "branch"
+        } else if full.starts_with("refs/tags/") {
+            "tag"
+        } else {
+            "remote"
+        };
+        out.push(GitRefEntry {
+            name: short.to_string(),
+            kind: kind.to_string(),
+            sha: sha.to_string(),
+        });
+    }
+    Ok(out)
+}
+
+/// Returns compact per-line blame metadata for a contained file.
+pub fn git_blame(worktree_path: &Path, rel_path: &str) -> WorkspaceResult<Vec<GitBlameLine>> {
+    let clean = validate_contained_rel_path(worktree_path, rel_path)?;
+    let mut cmd = Command::new("git");
+    cmd.current_dir(worktree_path)
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .args(["--no-optional-locks", "blame", "--line-porcelain", "--", &clean]);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    let output = cmd.output()?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        return Err(WorkspaceError::Git(format!("git blame failed: {stderr}")));
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    let mut lines = Vec::new();
+    let mut cur_sha = String::new();
+    let mut cur_line: u32 = 0;
+    let mut cur_author = String::new();
+    let mut cur_summary = String::new();
+    let mut cur_ts: i64 = 0;
+
+    for raw in text.lines() {
+        if raw.starts_with('\t') {
+            if !cur_sha.is_empty() && cur_line > 0 {
+                lines.push(GitBlameLine {
+                    line: cur_line,
+                    sha: cur_sha.chars().take(7).collect(),
+                    author: std::mem::take(&mut cur_author),
+                    summary: std::mem::take(&mut cur_summary),
+                    timestamp: cur_ts,
+                });
+            }
+            cur_ts = 0;
+            cur_line = 0;
+        } else if let Some(v) = raw.strip_prefix("author ") {
+            cur_author = v.to_string();
+        } else if let Some(v) = raw.strip_prefix("author-time ") {
+            cur_ts = v.parse().unwrap_or(0);
+        } else if let Some(v) = raw.strip_prefix("summary ") {
+            cur_summary = v.to_string();
+        } else if cur_line == 0 {
+            let mut toks = raw.split_whitespace();
+            if let (Some(sha), Some(_orig), Some(final_ln)) = (toks.next(), toks.next(), toks.next())
+            {
+                if sha.len() >= 40 && sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    cur_sha = sha.to_string();
+                    cur_line = final_ln.parse().unwrap_or(0);
+                }
+            }
+        }
+    }
+    Ok(lines)
+}
+
+/// Loads file contents at a given git ref (`HEAD`, `:0`, or merge-base SHA) for editable
+/// side-by-side diffs. Returns `Ok(None)` when the file did not exist at that ref.
+pub fn git_show_file_at_ref(
+    worktree_path: &Path,
+    git_ref: &str,
+    rel_path: &str,
+) -> WorkspaceResult<Option<String>> {
+    let clean = validate_contained_rel_path(worktree_path, rel_path)?;
+    let spec = format!("{git_ref}:{clean}");
+    let mut cmd = Command::new("git");
+    cmd.current_dir(worktree_path)
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .args(["--no-optional-locks", "show", &spec]);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    let output = cmd.output()?;
+    if !output.status.success() {
+        return Ok(None);
+    }
+    let slice = if output.stdout.len() > MAX_DIFF_BYTES {
+        &output.stdout[..MAX_DIFF_BYTES]
+    } else {
+        &output.stdout[..]
+    };
+    Ok(Some(String::from_utf8_lossy(slice).into_owned()))
 }
 
 #[cfg(test)]

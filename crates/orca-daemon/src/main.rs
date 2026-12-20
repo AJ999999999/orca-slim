@@ -1,10 +1,13 @@
 mod compaction_loop;
 mod dispatch;
+mod dispatch_fs;
 mod dispatch_git;
 mod dispatch_mcp;
+mod dispatch_work;
 mod events;
 mod server;
 mod watchers;
+mod work_engine;
 
 use anyhow::Result;
 use clap::Parser;
@@ -16,6 +19,7 @@ use orca_mcp::SharedMcpHost;
 use orca_protocol::{default_rpc_endpoint, DaemonNotification};
 use orca_pty::PtyHost;
 use orca_storage::{CoreDb, IndexDb};
+use orca_workspace::fs_ops::SelfWriteRegistry;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -78,6 +82,7 @@ async fn main() -> Result<()> {
         pending_prompts: Mutex::new(HashMap::new()),
         brain_observers: Mutex::new(HashMap::new()),
         watchers: WorktreeWatcherRegistry::new(),
+        self_writes: Arc::new(SelfWriteRegistry::new()),
         hmac_secret,
         shutdown: Arc::new(Notify::new()),
     });
@@ -103,12 +108,28 @@ async fn main() -> Result<()> {
     // Restore persisted idle-compaction deadlines and start the 5s ticker.
     compaction_loop::restore_persisted_deadlines(&state).await;
     compaction_loop::spawn_compaction_loop(Arc::clone(&state));
+    work_engine::spawn_work_engine_loop(Arc::clone(&state));
 
-    // Start debounced git watchers for all active registered worktrees.
+    // Start debounced git & external-edit watchers for all active registered worktrees.
     state
         .watchers
         .watch_all_registered(&state.core_db, state.event_bus.clone())
         .await;
+    if let Ok(wts) = state.core_db.list_worktrees(None) {
+        for wt in wts {
+            if wt.archived_at.is_none() {
+                state
+                    .watchers
+                    .watch_worktree_fs(
+                        wt.id,
+                        PathBuf::from(wt.path),
+                        state.event_bus.clone(),
+                        Arc::clone(&state.self_writes),
+                    )
+                    .await;
+            }
+        }
+    }
 
     server::run_rpc_server(state).await
 }

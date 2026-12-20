@@ -1,0 +1,74 @@
+{
+  "case_id": "service-01-cursor-pagination-approve",
+  "app_kind": "service",
+  "description": "Non-breaking cursor pagination + concurrent index migration with 7.6x p95 improvement.",
+  "work_item": {
+    "id": "wi-golden-svc-01",
+    "app_id": "sample-billing-api",
+    "app_kind": "service",
+    "owner_bot": "app",
+    "dedupe_key": "billing:cursor-pagination-idx",
+    "title": "Add cursor pagination and composite index on billing.invoices",
+    "state": "review_ready",
+    "priority": 10,
+    "attempt": 1,
+    "max_attempts": 3,
+    "payload": { "campaign": "replatform-2026" },
+    "created_at": 1776566400,
+    "updated_at": 1776566460
+  },
+  "eval_report": {
+    "work_item_id": "wi-golden-svc-01",
+    "passed": true,
+    "checks": [
+      { "name": "oasdiff", "passed": true, "detail": "0 breaking changes", "duration_ms": 410 },
+      { "name": "migration_rollback_dry_run", "passed": true, "detail": "Forward + rollback clean", "duration_ms": 2250 },
+      { "name": "k6_p95_smoke", "passed": true, "detail": "184ms -> 24ms", "duration_ms": 30200 }
+    ],
+    "summary": "OpenAPI non-breaking, migration+rollback clean, p95 improved 184ms -> 24ms.",
+    "created_at": 1776566440
+  },
+  "critic_report": {
+    "work_item_id": "wi-golden-svc-01",
+    "writer_session_id": "sess-app-w03",
+    "critic_session_id": "sess-critic-c03",
+    "claims": [
+      { "claim": "OpenAPI diff is non-breaking", "verdict": "pass", "evidence": "eval_report.checks[0]" },
+      { "claim": "Rollback SQL verified on seeded Postgres", "verdict": "pass", "evidence": "eval_report.checks[1]" },
+      { "claim": "EXPLAIN switched from Seq Scan to Index Scan Backward", "verdict": "pass", "evidence": "api-review.html sql.explainAfter" }
+    ],
+    "wrong_count": 0,
+    "doubtful_count": 0,
+    "summary": "All 3 claims verified.",
+    "created_at": 1776566450
+  },
+  "decision_gate": {
+    "id": "gate-golden-svc-01",
+    "work_item_id": "wi-golden-svc-01",
+    "app_id": "sample-billing-api",
+    "owner_bot": "app",
+    "title": "Approve cursor pagination + concurrent index",
+    "summary": {
+      "headline": "Cursor pagination & concurrent index ready",
+      "recommendation": "Approve index migration and cursor pagination",
+      "rationale": "Concurrent index avoids table lock; p95 latency dropped from 184ms to 24ms.",
+      "risks": []
+    },
+    "options": [
+      { "id": "approve_migration", "label": "Approve migration & cursor API", "description": "Apply concurrent index and ship v2 cursor pagination.", "recommended": true }
+    ],
+    "evidence": [
+      { "id": "ev-pack", "kind": "review_pack", "title": "api-review.html", "path": "review.html", "digest": null }
+    ],
+    "created_at": 1776566455,
+    "updated_at": 1776566455
+  },
+  "expected_verdict": {
+    "decision": "approve",
+    "selected_option_id": "approve_migration",
+    "note": null,
+    "pinned_comments": [],
+    "save_as_golden": true,
+    "decided_at": 1776566500
+  }
+}

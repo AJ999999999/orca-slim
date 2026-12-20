@@ -201,6 +201,7 @@ mod tests {
             pending_prompts: Mutex::new(HashMap::new()),
             brain_observers: Mutex::new(HashMap::new()),
             watchers: WorktreeWatcherRegistry::new(),
+            self_writes: Arc::new(orca_workspace::fs_ops::SelfWriteRegistry::new()),
             hmac_secret: b"secret".to_vec(),
             shutdown: Arc::new(Notify::new()),
         });

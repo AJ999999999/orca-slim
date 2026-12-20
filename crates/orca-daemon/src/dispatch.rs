@@ -4,8 +4,9 @@ use crate::events::EventBus;
 use crate::watchers::WorktreeWatcherRegistry;
 use chrono::Utc;
 use orca_acp::{
-    AcpEvent, AcpLaunchOptions, AcpTransportSession, AgyBrainObserver, CompactionAction,
-    IdleCompactionController, RewindCheckpointService,
+    discover_agent_capabilities, parse_session_capabilities, AcpEvent, AcpLaunchOptions,
+    AcpTransportSession, AgyBrainObserver, CompactionAction, IdleCompactionController,
+    RewindCheckpointService,
 };
 use orca_context::{
     build_immutable_kernel, compile_prompt_ir, distill_episode, load_skill_index,
@@ -19,7 +20,7 @@ use orca_protocol::{
 };
 use orca_pty::{PtyHost, SpawnPtyOptions};
 use orca_storage::{CoreDb, IndexDb, InsightRecord};
-use orca_workspace::fs_ops::open_contained_regular_file;
+use orca_workspace::fs_ops::{open_contained_regular_file, SelfWriteRegistry};
 use orca_workspace::git_ops::{add_worktree, archive_linked_worktree, remove_worktree};
 use orca_workspace::materializer::{build_materialize_spec, materialize_worktree_content};
 use serde_json::{json, Value};
@@ -41,6 +42,7 @@ pub struct DaemonState {
     pub pending_prompts: Mutex<HashMap<(String, String), AcpPromptRequestNotification>>,
     pub brain_observers: Mutex<HashMap<String, AgyBrainObserver>>,
     pub watchers: WorktreeWatcherRegistry,
+    pub self_writes: Arc<SelfWriteRegistry>,
     pub hmac_secret: Vec<u8>,
     pub shutdown: Arc<Notify>,
 }
@@ -159,6 +161,14 @@ async fn dispatch_inner(
     if let Some(mcp_res) = try_handle_mcp(state, method, params.clone()).await {
         return mcp_res;
     }
+    if let Some(fs_res) = crate::dispatch_fs::try_handle_fs(state, method, params.clone()).await {
+        return fs_res;
+    }
+    if let Some(work_res) =
+        crate::dispatch_work::try_handle_work(state, method, params.clone()).await
+    {
+        return work_res;
+    }
 
     match method {
         "daemon.health" => {
@@ -225,9 +235,18 @@ async fn dispatch_inner(
             if is_git {
                 state
                     .watchers
-                    .watch_worktree(root_wt.id.clone(), root_pb, state.event_bus.clone())
+                    .watch_worktree(root_wt.id.clone(), root_pb.clone(), state.event_bus.clone())
                     .await;
             }
+            state
+                .watchers
+                .watch_worktree_fs(
+                    root_wt.id.clone(),
+                    root_pb,
+                    state.event_bus.clone(),
+                    Arc::clone(&state.self_writes),
+                )
+                .await;
 
             Ok(serde_json::to_value(project).map_err(internal)?)
         }
@@ -292,7 +311,16 @@ async fn dispatch_inner(
             }
             state
                 .watchers
-                .watch_worktree(wt.id.clone(), checkout_path, state.event_bus.clone())
+                .watch_worktree(wt.id.clone(), checkout_path.clone(), state.event_bus.clone())
+                .await;
+            state
+                .watchers
+                .watch_worktree_fs(
+                    wt.id.clone(),
+                    checkout_path,
+                    state.event_bus.clone(),
+                    Arc::clone(&state.self_writes),
+                )
                 .await;
             Ok(serde_json::to_value(wt).map_err(internal)?)
         }
@@ -710,6 +738,7 @@ async fn dispatch_inner(
                     resume_native_id,
                     project_env: resolved_cfg.env_vars,
                     mcp_servers,
+                    require_pinned_model: false,
                     command_override: None,
                 },
                 ev_tx.clone(),
@@ -985,7 +1014,15 @@ async fn dispatch_inner(
                 }
             }
 
-            Ok(json!({ "ok": true, "result": acp_result }))
+            let updated_caps = if acp_result.get("configOptions").is_some()
+                || acp_result.get("models").is_some()
+            {
+                Some(parse_session_capabilities(&acp_result))
+            } else {
+                None
+            };
+
+            Ok(json!({ "ok": true, "result": acp_result, "capabilities": updated_caps }))
         }
         "session.compact" => {
             let session_id = req_str(&params, "session_id")?;
@@ -1079,6 +1116,32 @@ async fn dispatch_inner(
             let cps = RewindCheckpointService::list(&state.core_db, &session_id)
                 .map_err(internal)?;
             Ok(serde_json::to_value(cps).map_err(internal)?)
+        }
+        "agent.discover_models" => {
+            let agent_str = req_str(&params, "agent")?;
+            let agent = AgentKind::from_db(&agent_str).ok_or_else(|| {
+                (
+                    -32602,
+                    format!("unsupported agent (expected copilot|antigravity): {agent_str}"),
+                )
+            })?;
+            let force = params.get("force").and_then(Value::as_bool).unwrap_or(false);
+            let cache_key = format!("agent_models:{}", agent.as_str());
+            let now = Utc::now().timestamp_millis();
+
+            if !force {
+                if let Ok(Some(cached)) = state.index_db.get_cache(&cache_key, now) {
+                    return Ok(cached);
+                }
+            }
+
+            let caps = discover_agent_capabilities(agent, None)
+                .await
+                .map_err(internal)?;
+            let val = serde_json::to_value(&caps).map_err(internal)?;
+            // Cache for 5 minutes (bypassable via force: true).
+            let _ = state.index_db.set_cache(&cache_key, &val, now + 5 * 60 * 1000);
+            Ok(val)
         }
         "session.capabilities" => {
             let session_id = req_str(&params, "session_id")?;

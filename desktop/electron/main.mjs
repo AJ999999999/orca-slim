@@ -1,10 +1,10 @@
-import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, shell } from 'electron'
+import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, session, shell } from 'electron'
 import { spawn } from 'node:child_process'
 import fs from 'node:fs'
 import net from 'node:net'
 import os from 'node:os'
 import path from 'node:path'
-import { fileURLToPath } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 import { DaemonConnection } from './daemon-connection.mjs'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
@@ -19,13 +19,55 @@ const endpoint =
 
 let daemonProc = null
 
+const devServerUrl = process.env.VITE_DEV_SERVER_URL || ''
+const prodIndexUrl = pathToFileURL(path.join(__dirname, '../dist/index.html')).href
+
+// srcdoc review-pack iframes inherit this policy, so script-src must allow inline; the iframe sandbox + per-pack CSP contain them.
+function buildAppCsp() {
+  const dev = Boolean(devServerUrl)
+  const connect = dev ? "'self' ws://localhost:* ws://127.0.0.1:* http://localhost:* http://127.0.0.1:*" : "'self'"
+  return [
+    "default-src 'self'",
+    "script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval'",
+    "style-src 'self' 'unsafe-inline'",
+    "img-src 'self' data: blob:",
+    "font-src 'self' data:",
+    `connect-src ${connect}`,
+    "worker-src 'self' blob:",
+    "frame-src 'self' about:",
+    "object-src 'none'",
+    "base-uri 'self'",
+    "form-action 'none'",
+  ].join('; ')
+}
+
+function isAppUrl(url) {
+  if (devServerUrl) {
+    try { return new URL(url).origin === new URL(devServerUrl).origin } catch { return false }
+  }
+  return url.split('#')[0].split('?')[0] === prodIndexUrl
+}
+
+function isTrustedSender(event) {
+  const win = BrowserWindow.fromWebContents(event.sender)
+  return Boolean(win) && event.senderFrame === win.webContents.mainFrame
+}
+
+function assertTrustedSender(event) {
+  if (!isTrustedSender(event)) throw new Error('Untrusted IPC sender frame')
+}
+
 function findDaemonBinary() {
   const exe = isWin ? 'orca-daemon.exe' : 'orca-daemon'
-  return (
-    [path.resolve(__dirname, '../../target/release', exe), path.resolve(__dirname, '../../target/debug', exe)].find(
-      (p) => fs.existsSync(p),
-    ) || exe
+  const candidates = []
+  if (app.isPackaged && process.resourcesPath) {
+    candidates.push(path.join(process.resourcesPath, 'bin', exe))
+  }
+  candidates.push(
+    path.resolve(__dirname, '../../target/release', exe),
+    path.resolve(__dirname, '../../target/debug', exe),
   )
+  return candidates.find((p) => fs.existsSync(p)) || exe
 }
 
 function broadcastEvent(method, params) {
@@ -38,7 +80,14 @@ function spawnDaemonProcess() {
   if (daemonProc && daemonProc.exitCode === null && !daemonProc.killed) return
   const args = ['--endpoint', endpoint]
   if (process.env.ORCA_SLIM_DATA_DIR) args.push('--data-dir', process.env.ORCA_SLIM_DATA_DIR)
-  daemonProc = spawn(findDaemonBinary(), args, { stdio: 'ignore', windowsHide: true })
+  const env = { ...process.env }
+  if (app.isPackaged && process.resourcesPath) {
+    const configRoot = path.join(process.resourcesPath, 'config')
+    if (!env.ORCA_CONFIG_ROOT && fs.existsSync(configRoot)) env.ORCA_CONFIG_ROOT = configRoot
+    const evalsRoot = path.join(configRoot, 'evals')
+    if (!env.ORCA_EVALS_ROOT && fs.existsSync(evalsRoot)) env.ORCA_EVALS_ROOT = evalsRoot
+  }
+  daemonProc = spawn(findDaemonBinary(), args, { stdio: 'ignore', windowsHide: true, env })
   daemonProc.once('exit', () => { daemonProc = null })
 }
 
@@ -103,7 +152,7 @@ function createWindow() {
     width: 1320,
     height: 860,
     show: !backgroundLaunch,
-    backgroundColor: '#0e1116',
+    backgroundColor: '#2a2a2a',
     title: 'Orca Slim',
     webPreferences: {
       preload: path.join(__dirname, 'preload.mjs'),
@@ -116,6 +165,12 @@ function createWindow() {
     if (/^https?:\/\//i.test(url)) void shell.openExternal(url)
     return { action: 'deny' }
   })
+  win.webContents.on('will-navigate', (event, url) => {
+    if (isAppUrl(url)) return
+    event.preventDefault()
+    if (/^https?:\/\//i.test(url)) void shell.openExternal(url)
+  })
+  win.webContents.on('will-attach-webview', (event) => event.preventDefault())
   win.webContents.on('did-finish-load', () => {
     win.webContents.send('orca:event', { method: 'bridge.status', params: { state: daemon.state } })
   })
@@ -123,9 +178,13 @@ function createWindow() {
   else win.loadFile(path.join(__dirname, '../dist/index.html'))
 }
 
-ipcMain.handle('orca:rpc', (_event, method, params) => daemon.call(method, params))
+ipcMain.handle('orca:rpc', (event, method, params) => {
+  assertTrustedSender(event)
+  return daemon.call(method, params)
+})
 
 ipcMain.handle('orca:pickDirectory', async (event, opts = {}) => {
+  assertTrustedSender(event)
   const win = BrowserWindow.fromWebContents(event.sender) ?? undefined
   const res = await dialog.showOpenDialog(win, {
     title: opts.title || 'Select Folder',
@@ -136,6 +195,7 @@ ipcMain.handle('orca:pickDirectory', async (event, opts = {}) => {
 })
 
 ipcMain.handle('orca:pickFile', async (event, opts = {}) => {
+  assertTrustedSender(event)
   const win = BrowserWindow.fromWebContents(event.sender) ?? undefined
   const res = await dialog.showOpenDialog(win, {
     title: opts.title || 'Select File',
@@ -146,8 +206,9 @@ ipcMain.handle('orca:pickFile', async (event, opts = {}) => {
   return res.canceled ? null : (res.filePaths[0] ?? null)
 })
 
-ipcMain.handle('orca:revealInExplorer', async (_event, targetPath) => {
-  if (!targetPath || typeof targetPath !== 'string') return false
+ipcMain.handle('orca:revealInExplorer', async (event, targetPath) => {
+  assertTrustedSender(event)
+  if (!targetPath || typeof targetPath !== 'string' || !path.isAbsolute(targetPath)) return false
   if (fs.existsSync(targetPath) && fs.statSync(targetPath).isFile()) {
     shell.showItemInFolder(targetPath)
     return true
@@ -155,7 +216,8 @@ ipcMain.handle('orca:revealInExplorer', async (_event, targetPath) => {
   return (await shell.openPath(targetPath)) === ''
 })
 
-ipcMain.handle('orca:openExternal', async (_event, url) => {
+ipcMain.handle('orca:openExternal', async (event, url) => {
+  assertTrustedSender(event)
   if (typeof url === 'string' && /^https?:\/\//i.test(url)) {
     await shell.openExternal(url)
     return true
@@ -163,12 +225,23 @@ ipcMain.handle('orca:openExternal', async (_event, url) => {
   return false
 })
 
-ipcMain.handle('orca:copyText', (_event, text) => {
+ipcMain.handle('orca:copyText', (event, text) => {
+  assertTrustedSender(event)
   if (typeof text === 'string') clipboard.writeText(text)
   return true
 })
 
 app.whenReady().then(async () => {
+  const appCsp = buildAppCsp()
+  session.defaultSession.webRequest.onHeadersReceived((details, callback) => {
+    if (!isAppUrl(details.url)) return callback({})
+    const responseHeaders = { ...details.responseHeaders }
+    for (const k of Object.keys(responseHeaders)) {
+      if (k.toLowerCase() === 'content-security-policy') delete responseHeaders[k]
+    }
+    responseHeaders['Content-Security-Policy'] = [appCsp]
+    callback({ responseHeaders })
+  })
   buildAppMenu()
   await ensureDaemonRunning()
   try { await daemon.connect() } catch { daemon.scheduleReconnect() }

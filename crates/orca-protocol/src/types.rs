@@ -154,6 +154,7 @@ pub enum InsightKind {
     FailureSignature,
     Convention,
     Artifact,
+    JudgmentAsset,
 }
 
 impl InsightKind {
@@ -163,6 +164,18 @@ impl InsightKind {
             Self::FailureSignature => "failure_signature",
             Self::Convention => "convention",
             Self::Artifact => "artifact",
+            Self::JudgmentAsset => "judgment_asset",
+        }
+    }
+
+    pub fn from_db(s: &str) -> Option<Self> {
+        match s {
+            "decision" => Some(Self::Decision),
+            "failure_signature" => Some(Self::FailureSignature),
+            "convention" => Some(Self::Convention),
+            "artifact" => Some(Self::Artifact),
+            "judgment_asset" => Some(Self::JudgmentAsset),
+            _ => None,
         }
     }
 }
@@ -206,6 +219,16 @@ pub struct McpServerConfig {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EditorFormatterConfig {
+    #[serde(default)]
+    pub command: String,
+    #[serde(default)]
+    pub include: Vec<String>,
+    #[serde(default)]
+    pub format_on_save: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProjectConfig {
     #[serde(default)]
     pub env_vars: BTreeMap<String, String>,
@@ -219,6 +242,8 @@ pub struct ProjectConfig {
     pub disabled_skills: Vec<String>,
     #[serde(default)]
     pub mcp_servers: Vec<McpServerConfig>,
+    #[serde(default)]
+    pub formatter: Option<EditorFormatterConfig>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

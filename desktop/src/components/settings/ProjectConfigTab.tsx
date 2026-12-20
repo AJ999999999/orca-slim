@@ -40,6 +40,9 @@ export function ProjectConfigTab({ project }: Props) {
   const [symlinksText, setSymlinksText] = useState('')
   const [instructionsPath, setInstructionsPath] = useState('')
   const [disabledSkillsText, setDisabledSkillsText] = useState('')
+  const [formatterCmd, setFormatterCmd] = useState('')
+  const [formatterInclude, setFormatterInclude] = useState('**/*.{ts,tsx,js,jsx,json,css,md,yaml,yml,rs}')
+  const [formatOnSave, setFormatOnSave] = useState(false)
   const [savedNotice, setSavedNotice] = useState(false)
 
   useEffect(() => {
@@ -49,6 +52,13 @@ export function ProjectConfigTab({ project }: Props) {
     setSymlinksText((cfg?.symlink_paths ?? []).join('\n'))
     setInstructionsPath(cfg?.instructions_path ?? '')
     setDisabledSkillsText((cfg?.disabled_skills ?? []).join('\n'))
+    setFormatterCmd(cfg?.formatter?.command ?? '')
+    setFormatterInclude(
+      cfg?.formatter?.include?.length
+        ? cfg.formatter.include.join('\n')
+        : '**/*.{ts,tsx,js,jsx,json,css,md,yaml,yml,rs}',
+    )
+    setFormatOnSave(Boolean(cfg?.formatter?.format_on_save))
     setSavedNotice(false)
   }, [project])
 
@@ -70,6 +80,16 @@ export function ProjectConfigTab({ project }: Props) {
         .map((s) => s.trim())
         .filter(Boolean),
       mcp_servers: project.config?.mcp_servers ?? [],
+      formatter: formatterCmd.trim()
+        ? {
+            command: formatterCmd.trim(),
+            include: formatterInclude
+              .split(/\r?\n/)
+              .map((s) => s.trim())
+              .filter(Boolean),
+            format_on_save: formatOnSave,
+          }
+        : null,
     }
     const updated = await saveProjectConfig(project.id, nextConfig)
     if (updated) {
@@ -232,6 +252,31 @@ export function ProjectConfigTab({ project }: Props) {
           value={disabledSkillsText}
           onChange={(e) => setDisabledSkillsText(e.target.value)}
         />
+      </div>
+
+      <div className="settings-field">
+        <label className="field-label">Editor Formatter (stdin/stdout only, no --write / -w)</label>
+        <input
+          className="mono"
+          placeholder="e.g. prettier --stdin-filepath ${relativeFile}"
+          value={formatterCmd}
+          onChange={(e) => setFormatterCmd(e.target.value)}
+        />
+        <textarea
+          className="mono"
+          rows={2}
+          placeholder="**/*.{ts,tsx,js,jsx,json,css,md,yaml,yml,rs}"
+          value={formatterInclude}
+          onChange={(e) => setFormatterInclude(e.target.value)}
+        />
+        <label className="checkbox-label">
+          <input
+            type="checkbox"
+            checked={formatOnSave}
+            onChange={(e) => setFormatOnSave(e.target.checked)}
+          />
+          Format on save
+        </label>
       </div>
 
       <div className="settings-footer-row">

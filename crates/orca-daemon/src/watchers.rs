@@ -1,12 +1,17 @@
 use crate::events::EventBus;
 use chrono::Utc;
-use orca_protocol::{DaemonNotification, GitChangedNotification, WorktreeKind};
+use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
+use orca_protocol::{
+    DaemonNotification, FsChangedNotification, GitChangedNotification, WorktreeKind,
+};
 use orca_storage::CoreDb;
+use orca_workspace::fs_ops::SelfWriteRegistry;
 use orca_workspace::git_diff::{git_status, GitStatusReport};
 use orca_workspace::watcher::{GitChangeEvent, GitCommonWatcher, DEFAULT_WATCHER_DEBOUNCE_MS};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc;
+use std::sync::{mpsc, Arc};
+use std::time::Duration;
 use tokio::sync::Mutex;
 use tracing::{debug, info};
 
@@ -73,6 +78,7 @@ pub fn publish_git_changed_for_worktree(
 /// filesystem/git events into `DaemonNotification::GitChanged` broadcasts on `EventBus`.
 pub struct WorktreeWatcherRegistry {
     watchers: Mutex<HashMap<String, GitCommonWatcher>>,
+    fs_watchers: Mutex<HashMap<String, RecommendedWatcher>>,
 }
 
 impl Default for WorktreeWatcherRegistry {
@@ -85,7 +91,104 @@ impl WorktreeWatcherRegistry {
     pub fn new() -> Self {
         Self {
             watchers: Mutex::new(HashMap::new()),
+            fs_watchers: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Watches the working tree for external file edits, suppressing daemon self-writes
+    /// via `SelfWriteRegistry` and ignoring noisy build directories / temp files.
+    pub async fn watch_worktree_fs(
+        &self,
+        worktree_id: String,
+        worktree_path: PathBuf,
+        event_bus: EventBus,
+        self_writes: Arc<SelfWriteRegistry>,
+    ) -> bool {
+        let mut guard = self.fs_watchers.lock().await;
+        if guard.contains_key(&worktree_id) {
+            return false;
+        }
+        let Ok(canonical_root) = std::fs::canonicalize(&worktree_path) else {
+            return false;
+        };
+        let (raw_tx, raw_rx) = mpsc::channel::<Vec<String>>();
+        let root_for_cb = canonical_root.clone();
+        let watcher_res = notify::recommended_watcher(move |res: Result<Event, notify::Error>| {
+            let Ok(ev) = res else { return };
+            match ev.kind {
+                EventKind::Create(_) | EventKind::Modify(_) | EventKind::Remove(_) => {}
+                _ => return,
+            }
+            let mut rels = Vec::new();
+            for p in ev.paths {
+                let Some(rel) = p
+                    .strip_prefix(&root_for_cb)
+                    .ok()
+                    .map(|r| r.to_string_lossy().replace('\\', "/"))
+                else {
+                    continue;
+                };
+                if rel.is_empty()
+                    || rel.starts_with(".git/")
+                    || rel == ".git"
+                    || rel.starts_with("node_modules/")
+                    || rel.starts_with("target/")
+                    || rel.starts_with("dist/")
+                    || rel.contains("/.orca-tmp-")
+                    || rel.starts_with(".orca-tmp-")
+                {
+                    continue;
+                }
+                rels.push(rel);
+            }
+            if !rels.is_empty() {
+                let _ = raw_tx.send(rels);
+            }
+        });
+        let Ok(mut watcher) = watcher_res else {
+            return false;
+        };
+        if watcher
+            .watch(&canonical_root, RecursiveMode::Recursive)
+            .is_err()
+        {
+            return false;
+        }
+        let wt_id = worktree_id.clone();
+        std::thread::spawn(move || {
+            let debounce = Duration::from_millis(180);
+            let mut batch: HashSet<String> = HashSet::new();
+            loop {
+                match raw_rx.recv() {
+                    Ok(paths) => {
+                        batch.extend(paths);
+                        loop {
+                            match raw_rx.recv_timeout(debounce) {
+                                Ok(more) => batch.extend(more),
+                                Err(mpsc::RecvTimeoutError::Timeout) => break,
+                                Err(mpsc::RecvTimeoutError::Disconnected) => return,
+                            }
+                        }
+                        let external: Vec<String> = batch
+                            .drain()
+                            .filter(|rel| !self_writes.is_recent_self_write(&wt_id, rel))
+                            .collect();
+                        if !external.is_empty() {
+                            event_bus.publish(DaemonNotification::FsChanged(
+                                FsChangedNotification {
+                                    worktree_id: wt_id.clone(),
+                                    paths: external,
+                                    timestamp: Utc::now().timestamp_millis(),
+                                },
+                            ));
+                        }
+                    }
+                    Err(_) => return,
+                }
+            }
+        });
+        guard.insert(worktree_id, watcher);
+        true
     }
 
     pub async fn watch_worktree(
@@ -139,10 +242,12 @@ impl WorktreeWatcherRegistry {
     }
 
     pub async fn unwatch_worktree(&self, worktree_id: &str) -> bool {
+        self.fs_watchers.lock().await.remove(worktree_id);
         self.watchers.lock().await.remove(worktree_id).is_some()
     }
 
     pub async fn stop_all(&self) {
+        self.fs_watchers.lock().await.clear();
         self.watchers.lock().await.clear();
     }
 

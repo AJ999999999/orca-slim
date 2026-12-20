@@ -1,3 +1,4 @@
+pub mod formatter;
 pub mod fs_ops;
 pub mod git_diff;
 pub mod git_ops;
@@ -16,6 +17,10 @@ pub enum WorkspaceError {
     Git(String),
     #[error("path containment violation: {0}")]
     Containment(String),
+    #[error("file conflict: {0}")]
+    Conflict(String),
+    #[error("formatter error: {0}")]
+    Formatter(String),
     #[error("copy byte budget exceeded ({used} > {limit} bytes)")]
     CopyBudgetExceeded { used: u64, limit: u64 },
     #[error("yaml parse error: {0}")]

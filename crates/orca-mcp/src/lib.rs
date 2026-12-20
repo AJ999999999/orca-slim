@@ -1,8 +1,12 @@
 pub mod host;
+pub mod orca_work;
 pub mod registry;
 
 pub use host::{seal_mcp_child_env, SharedMcpHost, SharedMcpInstanceInfo};
 pub use orca_protocol::{McpServerConfig, McpTransport};
+pub use orca_work::{
+    orca_work_tool_specs, translate_orca_work_tool, OrcaWorkRpcCall, OrcaWorkToolSpec,
+};
 pub use registry::{compute_config_digest, McpRegistry, ResolvedMcpServer};
 
 use thiserror::Error;

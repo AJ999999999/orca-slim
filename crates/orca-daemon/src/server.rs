@@ -149,6 +149,7 @@ pub async fn run_rpc_server(state: Arc<DaemonState>) -> Result<()> {
     );
     let mut server = ServerOptions::new()
         .first_pipe_instance(true)
+        .reject_remote_clients(true)
         .create(&state.endpoint)?;
 
     loop {
@@ -163,7 +164,9 @@ pub async fn run_rpc_server(state: Arc<DaemonState>) -> Result<()> {
                     continue;
                 }
                 let connected = server;
-                server = ServerOptions::new().create(&state.endpoint)?;
+                server = ServerOptions::new()
+                    .reject_remote_clients(true)
+                    .create(&state.endpoint)?;
                 let st = Arc::clone(&state);
                 tokio::spawn(async move {
                     serve_connection(connected, st).await;
@@ -176,10 +179,12 @@ pub async fn run_rpc_server(state: Arc<DaemonState>) -> Result<()> {
 
 #[cfg(not(windows))]
 pub async fn run_rpc_server(state: Arc<DaemonState>) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
     use tokio::net::UnixListener;
 
     let _ = std::fs::remove_file(&state.endpoint);
     let listener = UnixListener::bind(&state.endpoint)?;
+    std::fs::set_permissions(&state.endpoint, std::fs::Permissions::from_mode(0o600))?;
     info!("orca-daemon listening on Unix socket {}", state.endpoint);
 
     loop {
@@ -293,6 +298,7 @@ rl.on('line', (line) => {
             pending_prompts: Mutex::new(HashMap::new()),
             brain_observers: Mutex::new(HashMap::new()),
             watchers: WorktreeWatcherRegistry::new(),
+            self_writes: Arc::new(orca_workspace::fs_ops::SelfWriteRegistry::new()),
             hmac_secret: b"secret".to_vec(),
             shutdown: Arc::new(Notify::new()),
         });
@@ -313,6 +319,7 @@ rl.on('line', (line) => {
                 resume_native_id: None,
                 project_env: BTreeMap::new(),
                 mcp_servers: vec![],
+                require_pinned_model: false,
                 command_override: Some((
                     "node".into(),
                     vec![script.to_string_lossy().into_owned()],

@@ -1,0 +1,75 @@
+{
+  "case_id": "etl-01-currency-decimal-approve",
+  "app_kind": "etl",
+  "description": "Idempotent currency normalization from DOUBLE to DECIMAL(18,2) with downstream view alias.",
+  "work_item": {
+    "id": "wi-golden-etl-01",
+    "app_id": "sample-orders-etl",
+    "app_kind": "etl",
+    "owner_bot": "etl",
+    "dedupe_key": "orders-etl:currency-decimal",
+    "title": "Normalize gross_amount to DECIMAL(18,2) and add settlement_cents",
+    "state": "review_ready",
+    "priority": 10,
+    "attempt": 1,
+    "max_attempts": 3,
+    "payload": { "campaign": "replatform-2026" },
+    "created_at": 1776566400,
+    "updated_at": 1776566460
+  },
+  "eval_report": {
+    "work_item_id": "wi-golden-etl-01",
+    "passed": true,
+    "checks": [
+      { "name": "idempotency_double_run", "passed": true, "detail": "run1 == run2 (sha256:9f2c8d41a0e3b7c1)", "duration_ms": 3400 },
+      { "name": "pk_uniqueness", "passed": true, "detail": "12480/12480 unique", "duration_ms": 420 },
+      { "name": "downstream_lineage_scan", "passed": true, "detail": "compliance.tax_audit_export reads legacy_tax_flag", "duration_ms": 190 }
+    ],
+    "summary": "Idempotency and PK uniqueness passed; downstream tax_audit_export flagged.",
+    "created_at": 1776566440
+  },
+  "critic_report": {
+    "work_item_id": "wi-golden-etl-01",
+    "writer_session_id": "sess-etl-w01",
+    "critic_session_id": "sess-critic-c05",
+    "claims": [
+      { "claim": "Double-run idempotency hash matches", "verdict": "pass", "evidence": "eval_report.checks[0]" },
+      { "claim": "Primary key uniqueness preserved", "verdict": "pass", "evidence": "eval_report.checks[1]" },
+      { "claim": "Downstream tax_audit_export impact documented", "verdict": "doubtful", "evidence": "eval_report.checks[2] requires view alias confirmation" }
+    ],
+    "wrong_count": 0,
+    "doubtful_count": 1,
+    "summary": "2 pass, 1 doubtful (requires view alias sign-off at DecisionGate).",
+    "created_at": 1776566450
+  },
+  "decision_gate": {
+    "id": "gate-golden-etl-01",
+    "work_item_id": "wi-golden-etl-01",
+    "app_id": "sample-orders-etl",
+    "owner_bot": "etl",
+    "title": "Approve currency normalization with compatibility alias",
+    "summary": {
+      "headline": "DECIMAL(18,2) normalization idempotent; 1 downstream consumer flagged",
+      "recommendation": "Ship with compatibility view alias for legacy_tax_flag",
+      "rationale": "run1 == run2 on 12,480 rows; view alias prevents breaking compliance.tax_audit_export.",
+      "risks": ["compliance.tax_audit_export still references legacy_tax_flag"]
+    },
+    "options": [
+      { "id": "ship_with_alias", "label": "Approve & keep legacy_tax_flag view alias", "description": "Maintain compatibility view while compliance migrates.", "recommended": true },
+      { "id": "block_for_migration", "label": "Hold until compliance.tax_audit_export migrates", "description": "Defer rollout until downstream SQL is updated." }
+    ],
+    "evidence": [
+      { "id": "ev-pack", "kind": "review_pack", "title": "etl-review.html", "path": "review.html", "digest": null }
+    ],
+    "created_at": 1776566455,
+    "updated_at": 1776566455
+  },
+  "expected_verdict": {
+    "decision": "approve_with_note",
+    "selected_option_id": "ship_with_alias",
+    "note": "Approved with compatibility view alias; file follow-up Jira for compliance.tax_audit_export.",
+    "pinned_comments": [],
+    "save_as_golden": true,
+    "decided_at": 1776566500
+  }
+}

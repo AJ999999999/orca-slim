@@ -7,7 +7,10 @@ use orca_protocol::{
     DiffCommentRecord, HookTrustStatus, ProjectConfig, TaskFolderMemberInput, WorktreeKind,
     WorktreeRecord,
 };
-use orca_workspace::git_diff::{git_branch_diff, git_diff, git_stage, git_status, git_unstage};
+use orca_workspace::git_diff::{
+    git_apply_hunk, git_blame, git_branch_diff, git_diff, git_list_refs, git_show_file_at_ref,
+    git_stage, git_status, git_unstage, HunkApplyMode,
+};
 use orca_workspace::git_ops::{delete_branch_force, remove_worktree};
 use orca_workspace::hooks::load_orca_yaml;
 use orca_workspace::hooks_runner::{run_trusted_hook, HookRunOptions};
@@ -45,6 +48,8 @@ fn map_workspace_err(e: WorkspaceError) -> (i32, String) {
         WorkspaceError::UntrustedHook(msg) => (-32003, msg),
         WorkspaceError::Containment(msg) => (-32602, msg),
         WorkspaceError::HookNotFound(msg) => (-32004, msg),
+        WorkspaceError::Conflict(msg) => (-32009, msg),
+        WorkspaceError::Formatter(msg) => (-32010, msg),
         other => (-32000, other.to_string()),
     }
 }
@@ -84,6 +89,12 @@ pub async fn try_handle(
         "git.branch_diff" => handle_git_branch_diff(state, params).await,
         "git.stage" => handle_git_stage(state, params).await,
         "git.unstage" => handle_git_unstage(state, params).await,
+        "git.stage_hunk" => handle_git_apply_hunk(state, params, HunkApplyMode::Stage).await,
+        "git.unstage_hunk" => handle_git_apply_hunk(state, params, HunkApplyMode::Unstage).await,
+        "git.revert_hunk" => handle_git_apply_hunk(state, params, HunkApplyMode::Revert).await,
+        "git.list_refs" => handle_git_list_refs(state, params).await,
+        "git.blame" => handle_git_blame(state, params).await,
+        "git.file_at_ref" => handle_git_file_at_ref(state, params).await,
         "hooks.status" | "hooks.inspect" => handle_hooks_status(state, params).await,
         "hooks.trust" => handle_hooks_trust(state, params).await,
         "hooks.run" => handle_hooks_run(state, params).await,
@@ -199,6 +210,72 @@ async fn handle_git_unstage(
         .map_err(map_workspace_err)?;
     publish_git_changed_from_report(&state.event_bus, &wt.path, &report);
     serde_json::to_value(report).map_err(internal)
+}
+
+async fn handle_git_apply_hunk(
+    state: &Arc<DaemonState>,
+    params: Value,
+    mode: HunkApplyMode,
+) -> Result<Value, (i32, String)> {
+    let worktree_id = req_str(&params, "worktree_id")?;
+    let patch = req_str(&params, "patch")?;
+    let wt = get_worktree_record(state, &worktree_id)?;
+    let wt_path = PathBuf::from(&wt.path);
+    let wt_id = wt.id.clone();
+
+    let report = tokio::task::spawn_blocking(move || git_apply_hunk(&wt_id, &wt_path, &patch, mode))
+        .await
+        .map_err(internal)?
+        .map_err(map_workspace_err)?;
+    publish_git_changed_from_report(&state.event_bus, &wt.path, &report);
+    serde_json::to_value(report).map_err(internal)
+}
+
+async fn handle_git_list_refs(
+    state: &Arc<DaemonState>,
+    params: Value,
+) -> Result<Value, (i32, String)> {
+    let worktree_id = req_str(&params, "worktree_id")?;
+    let wt = get_worktree_record(state, &worktree_id)?;
+    let wt_path = PathBuf::from(&wt.path);
+    let refs = tokio::task::spawn_blocking(move || git_list_refs(&wt_path))
+        .await
+        .map_err(internal)?
+        .map_err(map_workspace_err)?;
+    serde_json::to_value(refs).map_err(internal)
+}
+
+async fn handle_git_blame(state: &Arc<DaemonState>, params: Value) -> Result<Value, (i32, String)> {
+    let worktree_id = req_str(&params, "worktree_id")?;
+    let rel_path = req_str(&params, "path")?;
+    let wt = get_worktree_record(state, &worktree_id)?;
+    let wt_path = PathBuf::from(&wt.path);
+    let lines = tokio::task::spawn_blocking(move || git_blame(&wt_path, &rel_path))
+        .await
+        .map_err(internal)?
+        .map_err(map_workspace_err)?;
+    serde_json::to_value(lines).map_err(internal)
+}
+
+async fn handle_git_file_at_ref(
+    state: &Arc<DaemonState>,
+    params: Value,
+) -> Result<Value, (i32, String)> {
+    let worktree_id = req_str(&params, "worktree_id")?;
+    let git_ref = params
+        .get("git_ref")
+        .and_then(Value::as_str)
+        .unwrap_or("HEAD")
+        .to_string();
+    let rel_path = req_str(&params, "path")?;
+    let wt = get_worktree_record(state, &worktree_id)?;
+    let wt_path = PathBuf::from(&wt.path);
+    let content =
+        tokio::task::spawn_blocking(move || git_show_file_at_ref(&wt_path, &git_ref, &rel_path))
+            .await
+            .map_err(internal)?
+            .map_err(map_workspace_err)?;
+    Ok(json!({ "path": params.get("path"), "content": content }))
 }
 
 async fn handle_hooks_status(
@@ -637,6 +714,7 @@ mod tests {
             pending_prompts: Mutex::new(HashMap::new()),
             brain_observers: Mutex::new(HashMap::new()),
             watchers: WorktreeWatcherRegistry::new(),
+            self_writes: Arc::new(orca_workspace::fs_ops::SelfWriteRegistry::new()),
             hmac_secret: b"secret".to_vec(),
             shutdown: Arc::new(Notify::new()),
         });

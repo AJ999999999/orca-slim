@@ -4,7 +4,24 @@ import { FitAddon } from '@xterm/addon-fit'
 import { WebLinksAddon } from '@xterm/addon-web-links'
 import '@xterm/xterm/css/xterm.css'
 import { Plus, TerminalSquare, Trash2, X } from 'lucide-react'
+import { useLayoutStore } from '../stores/layoutStore'
 import { useTerminalStore } from '../stores/terminalStore'
+
+function terminalThemeFor(mode: 'dark' | 'light') {
+  return mode === 'light'
+    ? {
+        background: '#fafafa',
+        foreground: '#18181b',
+        cursor: '#18181b',
+        selectionBackground: 'rgba(24, 24, 27, 0.16)',
+      }
+    : {
+        background: '#0a0a0a',
+        foreground: '#f0f0f0',
+        cursor: '#e5e5e5',
+        selectionBackground: 'rgba(255, 255, 255, 0.18)',
+      }
+}
 
 interface Props {
   worktreeId: string | null
@@ -33,9 +50,16 @@ export function VisibleTerminalPanel({ worktreeId, worktreePath, onClose }: Prop
     subscribePtyOutput,
   } = useTerminalStore()
 
+  const theme = useLayoutStore((s) => s.theme)
   const hostRef = useRef<HTMLDivElement | null>(null)
   const termRef = useRef<Terminal | null>(null)
   const fitRef = useRef<FitAddon | null>(null)
+
+  useEffect(() => {
+    if (termRef.current) {
+      termRef.current.options.theme = terminalThemeFor(theme)
+    }
+  }, [theme])
 
   useEffect(() => {
     void refresh()
@@ -52,12 +76,7 @@ export function VisibleTerminalPanel({ worktreeId, worktreePath, onClose }: Prop
       fontSize: 12.5,
       lineHeight: 1.25,
       fontFamily: "var(--font-mono), 'Cascadia Code', 'Fira Code', Consolas, monospace",
-      theme: {
-        background: '#0b0e14',
-        foreground: '#e6edf3',
-        cursor: '#3b82f6',
-        selectionBackground: 'rgba(59, 130, 246, 0.3)',
-      },
+      theme: terminalThemeFor(useLayoutStore.getState().theme),
       cursorBlink: true,
       scrollback: 5000,
     })

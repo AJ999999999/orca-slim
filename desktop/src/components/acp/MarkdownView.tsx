@@ -4,6 +4,7 @@ import { marked } from 'marked'
 import { Check, Copy } from 'lucide-react'
 import type { Highlighter } from 'shiki'
 import { copyToClipboard } from '../../rpc'
+import { useLayoutStore } from '../../stores/layoutStore'
 
 type Segment =
   | { kind: 'markdown'; text: string }
@@ -55,7 +56,7 @@ async function getShikiHighlighter(): Promise<Highlighter> {
         import('shiki/engine/javascript'),
       ])
       return createHighlighter({
-        themes: ['github-dark'],
+        themes: ['github-dark-default', 'github-light-default'],
         langs: [...PRELOADED_LANGS],
         engine: createJavaScriptRegexEngine(),
       })
@@ -85,6 +86,7 @@ function splitMarkdownSegments(content: string): Segment[] {
 }
 
 function CodeBlock({ lang, code }: { lang: string; code: string }) {
+  const theme = useLayoutStore((s) => s.theme)
   const [highlightedHtml, setHighlightedHtml] = useState<string | null>(null)
   const [copied, setCopied] = useState(false)
 
@@ -111,7 +113,10 @@ function CodeBlock({ lang, code }: { lang: string; code: string }) {
           setHighlightedHtml(null)
           return
         }
-        const html = hl.codeToHtml(code, { lang: effectiveLang, theme: 'github-dark' })
+        const html = hl.codeToHtml(code, {
+          lang: effectiveLang,
+          theme: theme === 'light' ? 'github-light-default' : 'github-dark-default',
+        })
         if (!cancelled) {
           setHighlightedHtml(DOMPurify.sanitize(html))
         }
@@ -122,7 +127,7 @@ function CodeBlock({ lang, code }: { lang: string; code: string }) {
     return () => {
       cancelled = true
     }
-  }, [lang, code])
+  }, [lang, code, theme])
 
   const handleCopy = async () => {
     try {

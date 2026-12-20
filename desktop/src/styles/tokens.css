@@ -1,71 +1,325 @@
+/* Orca Slim design tokens — derived from Orca's canonical main.css (monochrome & quiet). */
+
+@font-face {
+  font-family: 'Geist';
+  src: url('../assets/fonts/Geist-Variable.woff2') format('woff2');
+  font-weight: 100 900;
+  font-style: normal;
+  font-display: swap;
+}
+
 :root {
-  /* Core surfaces */
-  --bg: #0e1116;
-  --bg-elevated: #12161d;
-  --surface: #151a22;
-  --surface-2: #1c232e;
-  --surface-3: #232c3a;
-  --surface-hover: #212936;
-  --border: #263040;
-  --border-subtle: #1d2532;
-  --border-strong: #37445a;
+  /* Layout & geometry */
+  --app-header-height: 36px;
+  --topbar-height: 36px;
+  --shell-card-inset: 6px;
+  --shell-card-radius: 8px;
+  --pill-height: 26px;
+  --pane-card-header-height: 28px;
+  --chat-content-max-width: 46rem;
+  --radius: 0.625rem;
+  --radius-sm: calc(var(--radius) * 0.6);
+  --radius-md: calc(var(--radius) * 0.8);
+  --radius-lg: var(--radius);
+  --radius-xl: calc(var(--radius) * 1.4);
+  --radius-pill: 999px;
 
-  /* Text */
-  --text: #e6edf3;
-  --text-secondary: #b6c2cf;
-  --muted: #8b949e;
-  --text-subtle: #6e7681;
-
-  /* Accent & semantic */
-  --accent: #3b82f6;
-  --accent-hover: #2563eb;
-  --accent-soft: rgba(59, 130, 246, 0.16);
-  --green: #3fb950;
-  --green-soft: rgba(63, 185, 80, 0.15);
-  --red: #f85149;
-  --red-soft: rgba(248, 81, 73, 0.15);
-  --amber: #d29922;
-  --amber-soft: rgba(210, 153, 34, 0.16);
-  --purple: #a371f7;
-  --purple-soft: rgba(163, 113, 247, 0.16);
-  --cyan: #39c5cf;
-  --cyan-soft: rgba(57, 197, 207, 0.16);
-
-  /* Diff tokens */
-  --diff-add-bg: rgba(46, 160, 67, 0.16);
-  --diff-add-gutter: rgba(46, 160, 67, 0.28);
-  --diff-del-bg: rgba(248, 81, 73, 0.16);
-  --diff-del-gutter: rgba(248, 81, 73, 0.28);
-  --diff-hunk-bg: rgba(56, 139, 253, 0.12);
-
-  /* Typography */
-  --font-sans: -apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, sans-serif;
-  --font-mono: 'Cascadia Code', 'Fira Code', Consolas, 'SFMono-Regular', monospace;
-  --text-xs: 11px;
-  --text-sm: 12px;
-  --text-base: 13px;
-  --text-md: 14px;
-  --text-lg: 16px;
-
-  /* Spacing & radii */
+  /* Spacing */
   --space-1: 4px;
   --space-2: 8px;
   --space-3: 12px;
   --space-4: 16px;
   --space-5: 20px;
-  --radius-sm: 4px;
-  --radius-md: 6px;
-  --radius-lg: 8px;
-  --radius-xl: 12px;
-  --radius-pill: 999px;
 
-  /* Layout & elevation */
-  --topbar-height: 40px;
-  --shadow-sm: 0 2px 8px rgba(0, 0, 0, 0.28);
-  --shadow-md: 0 8px 24px rgba(0, 0, 0, 0.42);
-  --shadow-lg: 0 16px 48px rgba(0, 0, 0, 0.56);
+  /* Typography */
+  --font-sans: 'Geist', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+  --font-mono:
+    'SF Mono', SFMono-Regular, 'Cascadia Mono', 'Cascadia Code', Menlo, Consolas, 'Liberation Mono',
+    ui-monospace, monospace;
+  --text-3xs: 10px;
+  --text-2xs: 11px;
+  --text-xs: 12px;
+  --text-sm: 13px;
+  --text-base: 13px;
+  --text-md: 14px;
+  --text-lg: 15px;
+
+  /* Z-index layers */
   --z-panel: 10;
   --z-popover: 40;
   --z-modal: 60;
   --z-palette: 80;
+}
+
+/* Light theme (matches Orca :root) */
+:root,
+.light {
+  color-scheme: light;
+
+  --background: #ffffff;
+  --editor-surface: #ffffff;
+  --foreground: #0a0a0a;
+  --card: #ffffff;
+  --card-foreground: #0a0a0a;
+  --popover: #ffffff;
+  --popover-foreground: #0a0a0a;
+  --primary: #171717;
+  --primary-foreground: #fafafa;
+  --secondary: #f5f5f5;
+  --secondary-foreground: #171717;
+  --muted: #f5f5f5;
+  --muted-foreground: #696969;
+  --accent: #f5f5f5;
+  --accent-foreground: #171717;
+  --border: #e5e5e5;
+  --input: #e5e5e5;
+  --ring: #a1a1a1;
+
+  --worktree-sidebar: #f5f5f5;
+  --worktree-sidebar-foreground: #0a0a0a;
+  --worktree-sidebar-accent: #eaeaea;
+  --worktree-sidebar-accent-foreground: #171717;
+  --worktree-sidebar-border: #e5e5e5;
+  --worktree-sidebar-section-divider: #d4d4d8;
+  --sidebar: #fafafa;
+  --sidebar-border: #e5e5e5;
+  --shell-frame: var(--worktree-sidebar);
+
+  --floating-surface: rgba(255, 255, 255, 0.88);
+  --dialog-surface: color-mix(in srgb, var(--background) 96%, transparent);
+  --floating-border: rgb(0 0 0 / 0.14);
+  --menu-border: rgb(0 0 0 / 0.08);
+  --menu-separator: rgb(0 0 0 / 0.07);
+  --shadow-floating: 0 10px 24px rgb(0 0 0 / 0.12);
+  --shadow-sm: 0 1px 2px rgb(0 0 0 / 0.06);
+  --shadow-md: 0 8px 24px rgb(0 0 0 / 0.12);
+  --shadow-lg: 0 16px 40px rgb(0 0 0 / 0.18);
+
+  --tab-contrast-mix: 12%;
+  --tab-active-base: var(--background);
+  --tab-active: color-mix(in srgb, var(--foreground) var(--tab-contrast-mix), var(--tab-active-base));
+  --pill-hover-mix: 5%;
+  --pill-hover-bg: color-mix(in srgb, var(--foreground) var(--pill-hover-mix), transparent);
+  --toolbar-field: color-mix(in srgb, black 5%, var(--shell-frame));
+  --split-divider: #d4d4d8;
+  --split-divider-hover: #71717a;
+
+  /* Native chat tokens */
+  --chat-canvas: var(--background);
+  --chat-foreground: color-mix(in srgb, var(--foreground) 88%, var(--chat-canvas));
+  --chat-foreground-strong: color-mix(in srgb, var(--foreground) 98%, var(--chat-canvas));
+  --chat-foreground-faint: var(--muted-foreground);
+  --chat-user-surface: color-mix(in srgb, var(--foreground) 4%, var(--chat-canvas));
+  --chat-user-border: color-mix(in srgb, var(--foreground) 8%, var(--chat-canvas));
+  --chat-code-surface: color-mix(in srgb, var(--foreground) 2.5%, var(--chat-canvas));
+  --chat-inline-code-surface: color-mix(in srgb, var(--foreground) 4.5%, var(--chat-canvas));
+  --chat-inline-code-border: color-mix(in srgb, var(--foreground) 9%, var(--chat-canvas));
+  --chat-composer-surface: var(--background);
+  --chat-composer-border: color-mix(in srgb, var(--foreground) 12%, var(--chat-canvas));
+  --chat-focus-ring: color-mix(in srgb, var(--foreground) 40%, transparent);
+
+  /* Semantic & status (reserved strictly for state) */
+  --destructive: #e40014;
+  --destructive-foreground: #ffffff;
+  --status-success: #147638;
+  --status-success-bg: color-mix(in srgb, var(--status-success) 10%, transparent);
+  --status-success-border: color-mix(in srgb, var(--status-success) 25%, transparent);
+  --status-warning: #ca8a04;
+  --status-warning-text: color-mix(in srgb, var(--status-warning) 70%, var(--foreground));
+  --status-warning-bg: color-mix(in srgb, var(--status-warning) 10%, transparent);
+  --status-warning-border: color-mix(in srgb, var(--status-warning) 26%, transparent);
+  --agent-working: #eab308;
+  --agent-question: #ea580c;
+  --unread: #3b82f6;
+  --callout-note: #0969da;
+  --callout-important: #8250df;
+
+  /* Git decoration & diffs (only for git status / diff hunks) */
+  --git-decoration-added: #587c0c;
+  --git-decoration-modified: #895503;
+  --git-decoration-deleted: #ad0707;
+  --git-decoration-renamed: #007acc;
+  --git-decoration-untracked: #007100;
+  --diff-added: var(--git-decoration-added);
+  --diff-removed: var(--git-decoration-deleted);
+  --diff-add-bg: color-mix(in srgb, var(--diff-added) 13%, transparent);
+  --diff-add-gutter: color-mix(in srgb, var(--diff-added) 26%, transparent);
+  --diff-del-bg: color-mix(in srgb, var(--diff-removed) 11%, transparent);
+  --diff-del-gutter: color-mix(in srgb, var(--diff-removed) 22%, transparent);
+  --diff-hunk-bg: color-mix(in srgb, var(--foreground) 4%, transparent);
+
+  /* Terminal polarity */
+  --terminal-bg: #fafafa;
+  --terminal-fg: #18181b;
+  --terminal-cursor: #18181b;
+  --terminal-selection: rgb(24 24 27 / 0.16);
+  --terminal-header-fg: rgb(24 24 27 / 0.6);
+
+  /* Jump palette selection recipe (Orca light-safe) */
+  --jump-palette-selection-bg: color-mix(in srgb, var(--foreground) 8%, var(--popover));
+  --jump-palette-selection-ring: color-mix(in srgb, var(--foreground) 12%, transparent);
+
+  /* Quiet legacy aliases so every sub-component automatically inherits Orca polarity */
+  --bg: var(--background);
+  --bg-elevated: var(--card);
+  --surface: var(--card);
+  --surface-2: var(--secondary);
+  --surface-3: color-mix(in srgb, var(--foreground) 9%, var(--background));
+  --surface-hover: var(--accent);
+  --border-subtle: color-mix(in srgb, var(--foreground) 6%, transparent);
+  --border-strong: color-mix(in srgb, var(--foreground) 18%, transparent);
+  --text: var(--foreground);
+  --text-secondary: color-mix(in srgb, var(--foreground) 72%, var(--background));
+  --muted: var(--muted-foreground);
+  --text-subtle: color-mix(in srgb, var(--muted-foreground) 82%, var(--background));
+  --accent-color: var(--primary);
+  --accent-soft: color-mix(in srgb, var(--foreground) 8%, transparent);
+  --green: var(--status-success);
+  --green-soft: var(--status-success-bg);
+  --red: var(--destructive);
+  --red-soft: color-mix(in srgb, var(--destructive) 10%, transparent);
+  --amber: var(--status-warning-text);
+  --amber-soft: var(--status-warning-bg);
+  --purple: var(--callout-important);
+  --purple-soft: color-mix(in srgb, var(--callout-important) 10%, transparent);
+  --cyan: var(--callout-note);
+  --cyan-soft: color-mix(in srgb, var(--callout-note) 10%, transparent);
+  --scrollbar-thumb: rgb(0 0 0 / 0.16);
+  --scrollbar-thumb-hover: rgb(0 0 0 / 0.28);
+}
+
+/* Dark theme (matches Orca .dark) */
+.dark {
+  color-scheme: dark;
+
+  --background: #0a0a0a;
+  --editor-surface: #1e1e1e;
+  --foreground: #f0f0f0;
+  --card: #171717;
+  --card-foreground: #f0f0f0;
+  --popover: #171717;
+  --popover-foreground: #f0f0f0;
+  --primary: #e5e5e5;
+  --primary-foreground: #171717;
+  --secondary: #262626;
+  --secondary-foreground: #f0f0f0;
+  --muted: #262626;
+  --muted-foreground: #acacac;
+  --accent: #404040;
+  --accent-foreground: #f0f0f0;
+  --border: rgb(255 255 255 / 0.08);
+  --input: rgb(255 255 255 / 0.15);
+  --ring: #737373;
+
+  --worktree-sidebar: #2a2a2a;
+  --worktree-sidebar-foreground: #f0f0f0;
+  --worktree-sidebar-accent: #353535;
+  --worktree-sidebar-accent-foreground: #f0f0f0;
+  --worktree-sidebar-border: rgb(255 255 255 / 0.08);
+  --worktree-sidebar-section-divider: rgb(255 255 255 / 0.14);
+  --sidebar: #171717;
+  --sidebar-border: rgb(255 255 255 / 0.08);
+  --shell-frame: var(--worktree-sidebar);
+
+  --floating-surface: rgba(18, 18, 18, 0.88);
+  --dialog-surface: rgba(23, 23, 23, 0.96);
+  --floating-border: rgb(255 255 255 / 0.14);
+  --menu-border: rgb(255 255 255 / 0.09);
+  --menu-separator: rgb(255 255 255 / 0.1);
+  --shadow-floating: 0 10px 24px rgb(0 0 0 / 0.42);
+  --shadow-sm: 0 1px 2px rgb(0 0 0 / 0.3);
+  --shadow-md: 0 8px 24px rgb(0 0 0 / 0.46);
+  --shadow-lg: 0 16px 48px rgb(0 0 0 / 0.6);
+
+  --tab-contrast-mix: 18%;
+  --tab-active-base: var(--background);
+  --tab-active: color-mix(in srgb, var(--foreground) var(--tab-contrast-mix), var(--tab-active-base));
+  --pill-hover-mix: 6%;
+  --pill-hover-bg: color-mix(in srgb, var(--foreground) var(--pill-hover-mix), transparent);
+  --toolbar-field: color-mix(in srgb, white 6%, var(--shell-frame));
+  --split-divider: rgb(255 255 255 / 0.1);
+  --split-divider-hover: #a1a1aa;
+
+  /* Native chat tokens */
+  --chat-canvas: color-mix(in srgb, #171717 20%, #0a0a0a);
+  --chat-foreground: color-mix(in srgb, var(--foreground) 88%, var(--chat-canvas));
+  --chat-foreground-strong: color-mix(in srgb, var(--foreground) 98%, var(--chat-canvas));
+  --chat-foreground-faint: color-mix(in srgb, var(--foreground) 58%, var(--chat-canvas));
+  --chat-user-surface: color-mix(in srgb, var(--foreground) 7%, var(--chat-canvas));
+  --chat-user-border: color-mix(in srgb, var(--foreground) 7%, var(--chat-canvas));
+  --chat-code-surface: color-mix(in srgb, var(--foreground) 4%, transparent);
+  --chat-inline-code-surface: color-mix(in srgb, var(--foreground) 7%, transparent);
+  --chat-inline-code-border: color-mix(in srgb, var(--foreground) 9%, transparent);
+  --chat-composer-surface: color-mix(in srgb, var(--foreground) 4.5%, var(--chat-canvas));
+  --chat-composer-border: color-mix(in srgb, var(--foreground) 11%, var(--chat-canvas));
+  --chat-focus-ring: color-mix(in srgb, var(--foreground) 45%, transparent);
+
+  /* Semantic & status */
+  --destructive: #ff6568;
+  --destructive-foreground: #450a0a;
+  --status-success: #86efac;
+  --status-success-bg: color-mix(in srgb, var(--status-success) 10%, transparent);
+  --status-success-border: color-mix(in srgb, var(--status-success) 24%, transparent);
+  --status-warning: #eab308;
+  --status-warning-text: var(--status-warning);
+  --status-warning-bg: color-mix(in srgb, var(--status-warning) 10%, transparent);
+  --status-warning-border: color-mix(in srgb, var(--status-warning) 24%, transparent);
+  --agent-working: #eab308;
+  --agent-question: #f97316;
+  --unread: #60a5fa;
+  --callout-note: #4493f8;
+  --callout-important: #ab7df8;
+
+  /* Git decoration & diffs */
+  --git-decoration-added: #81b88b;
+  --git-decoration-modified: #e2c08d;
+  --git-decoration-deleted: #c74e39;
+  --git-decoration-renamed: #73c991;
+  --git-decoration-untracked: #73c991;
+  --diff-added: var(--git-decoration-added);
+  --diff-removed: var(--git-decoration-deleted);
+  --diff-add-bg: color-mix(in srgb, var(--diff-added) 16%, transparent);
+  --diff-add-gutter: color-mix(in srgb, var(--diff-added) 30%, transparent);
+  --diff-del-bg: color-mix(in srgb, var(--diff-removed) 18%, transparent);
+  --diff-del-gutter: color-mix(in srgb, var(--diff-removed) 32%, transparent);
+  --diff-hunk-bg: color-mix(in srgb, var(--foreground) 5%, transparent);
+
+  /* Terminal polarity */
+  --terminal-bg: #0a0a0a;
+  --terminal-fg: #f0f0f0;
+  --terminal-cursor: #e5e5e5;
+  --terminal-selection: rgb(255 255 255 / 0.18);
+  --terminal-header-fg: rgb(255 255 255 / 0.5);
+
+  /* Jump palette selection recipe */
+  --jump-palette-selection-bg: color-mix(in srgb, var(--foreground) 11%, var(--popover));
+  --jump-palette-selection-ring: color-mix(in srgb, var(--foreground) 14%, transparent);
+
+  /* Legacy aliases */
+  --bg: var(--background);
+  --bg-elevated: #141414;
+  --surface: var(--card);
+  --surface-2: var(--secondary);
+  --surface-3: #303030;
+  --surface-hover: #2d2d2d;
+  --border-subtle: rgb(255 255 255 / 0.06);
+  --border-strong: rgb(255 255 255 / 0.16);
+  --text: var(--foreground);
+  --text-secondary: color-mix(in srgb, var(--foreground) 72%, var(--background));
+  --muted: var(--muted-foreground);
+  --text-subtle: #828282;
+  --accent-color: var(--primary);
+  --accent-soft: color-mix(in srgb, var(--foreground) 10%, transparent);
+  --green: var(--status-success);
+  --green-soft: var(--status-success-bg);
+  --red: var(--destructive);
+  --red-soft: color-mix(in srgb, var(--destructive) 12%, transparent);
+  --amber: var(--status-warning-text);
+  --amber-soft: var(--status-warning-bg);
+  --purple: var(--callout-important);
+  --purple-soft: color-mix(in srgb, var(--callout-important) 12%, transparent);
+  --cyan: var(--callout-note);
+  --cyan-soft: color-mix(in srgb, var(--callout-note) 12%, transparent);
+  --scrollbar-thumb: rgb(255 255 255 / 0.14);
+  --scrollbar-thumb-hover: rgb(255 255 255 / 0.24);
 }

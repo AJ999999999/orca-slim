@@ -26,6 +26,62 @@ function formatDuration(startMs: number, endMs: number): string | null {
   return `${(diff / 1000).toFixed(1)}s`
 }
 
+function extractExitCode(output: unknown): number | null {
+  if (output && typeof output === 'object') {
+    const rec = output as Record<string, unknown>
+    for (const key of ['exitCode', 'exit_code', 'code', 'statusCode']) {
+      if (typeof rec[key] === 'number' && Number.isFinite(rec[key])) {
+        return rec[key] as number
+      }
+    }
+  }
+  if (typeof output === 'string') {
+    const m = /exit(?:ed with)?(?: code)?[:\s]+(-?\d+)/i.exec(output)
+    if (m) return Number(m[1])
+  }
+  return null
+}
+
+function InlineDiffPreview({ diff }: { diff: string }) {
+  const lines = diff.split(/\r?\n/).slice(0, 120)
+  return (
+    <pre className="acp-tool-pre" style={{ padding: '6px 0', overflowX: 'auto' }}>
+      {lines.map((line, i) => {
+        const isAdd = line.startsWith('+') && !line.startsWith('+++')
+        const isDel = line.startsWith('-') && !line.startsWith('---')
+        const isHunk = line.startsWith('@@')
+        return (
+          <div
+            key={i}
+            style={{
+              padding: '0 8px',
+              background: isAdd
+                ? 'var(--diff-add-bg, rgba(34,197,94,0.12))'
+                : isDel
+                  ? 'var(--diff-del-bg, rgba(239,68,68,0.12))'
+                  : 'transparent',
+              color: isAdd
+                ? 'var(--status-success, #4ade80)'
+                : isDel
+                  ? 'var(--destructive, #f87171)'
+                  : isHunk
+                    ? 'var(--muted-foreground)'
+                    : 'inherit',
+            }}
+          >
+            {line || ' '}
+          </div>
+        )
+      })}
+      {diff.split(/\r?\n/).length > 120 && (
+        <div className="muted-xs" style={{ padding: '4px 8px' }}>
+          … truncated (open Diff tab for full file)
+        </div>
+      )}
+    </pre>
+  )
+}
+
 interface Props {
   tool: ToolCallItem
 }
@@ -33,6 +89,7 @@ interface Props {
 export function ToolCallCard({ tool }: Props) {
   const [expanded, setExpanded] = useState(tool.status === 'failed' || Boolean(tool.diff))
   const duration = formatDuration(tool.startedAt, tool.updatedAt)
+  const exitCode = extractExitCode(tool.output)
 
   const badgeClass =
     tool.status === 'completed'
@@ -69,7 +126,19 @@ export function ToolCallCard({ tool }: Props) {
           )}
         </span>
         <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
-          {duration && <span style={{ color: 'var(--muted)', fontSize: 11 }}>{duration}</span>}
+          {exitCode !== null && (
+            <span
+              className={`acp-pill ${exitCode === 0 ? 'green' : 'red'} mono`}
+              title={`Exit code ${exitCode}`}
+            >
+              exit {exitCode}
+            </span>
+          )}
+          {duration && (
+            <span className="mono" style={{ color: 'var(--muted-foreground)', fontSize: 11 }}>
+              {duration}
+            </span>
+          )}
           <span className={`acp-pill ${badgeClass}`}>
             <StatusIcon size={11} className={tool.status === 'running' ? 'acp-spin' : undefined} />
             <span>{tool.status}</span>
@@ -88,7 +157,7 @@ export function ToolCallCard({ tool }: Props) {
           {tool.diff && (
             <div>
               <div className="acp-tool-section-label">Diff</div>
-              <pre className="acp-tool-pre">{tool.diff}</pre>
+              <InlineDiffPreview diff={tool.diff} />
             </div>
           )}
           {tool.output !== undefined && (
@@ -98,7 +167,7 @@ export function ToolCallCard({ tool }: Props) {
             </div>
           )}
           {tool.input === undefined && tool.output === undefined && !tool.diff && (
-            <div style={{ color: 'var(--muted)', fontSize: 11 }}>
+            <div style={{ color: 'var(--muted-foreground)', fontSize: 11 }}>
               Waiting for tool output (call_id: {tool.callId})...
             </div>
           )}

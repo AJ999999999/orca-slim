@@ -1,4 +1,4 @@
-use crate::RpcNotification;
+use crate::{BotId, RpcNotification, WorkItemState};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashSet;
@@ -7,7 +7,9 @@ pub const TOPIC_PTY_OUTPUT: &str = "pty.output";
 pub const TOPIC_ACP_EVENT: &str = "acp.event";
 pub const TOPIC_ACP_PROMPT_REQUEST: &str = "acp.prompt_request";
 pub const TOPIC_GIT_CHANGED: &str = "git.changed";
+pub const TOPIC_FS_CHANGED: &str = "fs.changed";
 pub const TOPIC_MAILBOX_EVENT: &str = "mailbox.event";
+pub const TOPIC_WORK_ITEM_CHANGED: &str = "work_item.changed";
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SubscriptionFilters {
@@ -19,6 +21,8 @@ pub struct SubscriptionFilters {
     pub worktree_ids: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run_ids: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub work_item_ids: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -82,6 +86,13 @@ pub struct GitChangedNotification {
     pub timestamp: i64,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FsChangedNotification {
+    pub worktree_id: String,
+    pub paths: Vec<String>,
+    pub timestamp: i64,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MailboxEventNotification {
     pub run_id: String,
@@ -106,8 +117,19 @@ pub enum DaemonNotification {
     AcpPromptRequest(AcpPromptRequestNotification),
     #[serde(rename = "git.changed")]
     GitChanged(GitChangedNotification),
+    #[serde(rename = "fs.changed")]
+    FsChanged(FsChangedNotification),
     #[serde(rename = "mailbox.event")]
     MailboxEvent(MailboxEventNotification),
+    #[serde(rename = "work_item.changed")]
+    WorkItemChanged {
+        work_item_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        gate_id: Option<String>,
+        app_id: String,
+        owner_bot: BotId,
+        state: WorkItemState,
+    },
 }
 
 impl DaemonNotification {
@@ -117,7 +139,9 @@ impl DaemonNotification {
             Self::AcpEvent(_) => TOPIC_ACP_EVENT,
             Self::AcpPromptRequest(_) => TOPIC_ACP_PROMPT_REQUEST,
             Self::GitChanged(_) => TOPIC_GIT_CHANGED,
+            Self::FsChanged(_) => TOPIC_FS_CHANGED,
             Self::MailboxEvent(_) => TOPIC_MAILBOX_EVENT,
+            Self::WorkItemChanged { .. } => TOPIC_WORK_ITEM_CHANGED,
         }
     }
 
@@ -131,7 +155,21 @@ impl DaemonNotification {
             Self::AcpEvent(p) => serde_json::to_value(p).unwrap_or(Value::Null),
             Self::AcpPromptRequest(p) => serde_json::to_value(p).unwrap_or(Value::Null),
             Self::GitChanged(p) => serde_json::to_value(p).unwrap_or(Value::Null),
+            Self::FsChanged(p) => serde_json::to_value(p).unwrap_or(Value::Null),
             Self::MailboxEvent(p) => serde_json::to_value(p).unwrap_or(Value::Null),
+            Self::WorkItemChanged {
+                work_item_id,
+                gate_id,
+                app_id,
+                owner_bot,
+                state,
+            } => serde_json::json!({
+                "work_item_id": work_item_id,
+                "gate_id": gate_id,
+                "app_id": app_id,
+                "owner_bot": owner_bot,
+                "state": state,
+            }),
         };
         RpcNotification::new(self.topic(), params)
     }
@@ -159,6 +197,9 @@ impl SubscriptionFilter {
         }
         if filters.run_ids.is_some() {
             self.filters.run_ids = filters.run_ids;
+        }
+        if !filters.work_item_ids.is_empty() {
+            self.filters.work_item_ids = filters.work_item_ids;
         }
     }
 
@@ -191,7 +232,14 @@ impl SubscriptionFilter {
             DaemonNotification::GitChanged(p) => {
                 match_opt(&self.filters.worktree_ids, &p.worktree_id)
             }
+            DaemonNotification::FsChanged(p) => {
+                match_opt(&self.filters.worktree_ids, &p.worktree_id)
+            }
             DaemonNotification::MailboxEvent(p) => match_opt(&self.filters.run_ids, &p.run_id),
+            DaemonNotification::WorkItemChanged { work_item_id, .. } => {
+                self.filters.work_item_ids.is_empty()
+                    || self.filters.work_item_ids.iter().any(|x| x == work_item_id)
+            }
         }
     }
 }

@@ -1,0 +1,36 @@
+id: cos
+name: Chief of Staff
+role: Cross-domain coordinator, daily brief synthesizer, and human DecisionGate router
+watched_domains: [orchestration, triage, releases, incidents]
+app_kinds: [web, service, etl]
+max_concurrent_dispatches: 2
+read_only_default: true
+auto_promote_min_clean_streak: 20
+# Low volume, highest leverage -> paid minimax-m4 drafter + daily-free deepseek critic
+model_policy:
+  provider: copilot
+  family: minimax
+  pinned_model: magpie/workbuddy-ai/minimax-m4
+  effort: high
+  upgrade_policy: propose_after_eval
+  fallback_models:
+    - magpie/workbuddy-ai/hy4flash-free
+    - magpie/copilot/auto
+  on_missing_pin: fail_closed
+review_pipeline:
+  enabled: true
+  max_rounds: 3
+  exit_when: { wrong_count: 0, blocking_doubtful_count: 0 }
+  on_exhausted: escalate_decision_gate
+  dispatch_only_after_review: true
+  steps:
+    - role: drafter
+      use_bot_model: true
+    - role: reviewer
+      provider: copilot
+      family: deepseek
+      pinned_model: magpie/workbuddy-ai/deepseek-v4.1-flash
+      effort: high
+      upgrade_policy: propose_after_eval
+      shared_chat_history: false
+      soul_path: roles/critic/SOUL.md

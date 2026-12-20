@@ -1,6 +1,8 @@
 import { useState } from 'react'
 import {
   Archive,
+  ChevronDown,
+  ChevronRight,
   Copy,
   FolderGit2,
   FolderKanban,
@@ -12,6 +14,7 @@ import {
   Trash2,
 } from 'lucide-react'
 import { useWorkspaceStore } from '../../stores/workspaceStore'
+import { BotStatusStrip } from '../bots/BotStatusStrip'
 import {
   copyToClipboard,
   joinPath,
@@ -51,6 +54,8 @@ export function Sidebar() {
   } = useWorkspaceStore()
 
   const [formMode, setFormMode] = useState<FormMode>('none')
+  const [projectsOpen, setProjectsOpen] = useState(true)
+  const [worktreesOpen, setWorktreesOpen] = useState(true)
 
   // Worktree form (auto-computes checkout path from branch name; browse button overrides)
   const [wtBranch, setWtBranch] = useState('')
@@ -173,11 +178,22 @@ export function Sidebar() {
     <aside className="wb-sidebar" data-testid="workbench-sidebar">
       <div className="sidebar-section">
         <div className="section-title">
-          <span>Projects ({projects.length})</span>
+          <button
+            type="button"
+            className="section-toggle"
+            onClick={() => setProjectsOpen((v) => !v)}
+            aria-expanded={projectsOpen}
+          >
+            {projectsOpen ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
+            <span>Projects</span>
+            <span className="sidebar-count">{projects.length}</span>
+          </button>
           <div className="row-tight">
             <button
               className="icon-btn"
+              style={{ width: 20, height: 20 }}
               title="Refresh workspace"
+              aria-label="Refresh workspace"
               onClick={() => void refresh()}
               disabled={loading}
             >
@@ -185,7 +201,9 @@ export function Sidebar() {
             </button>
             <button
               className="icon-btn"
-              title="Open Project Folder (Ctrl+O)"
+              style={{ width: 20, height: 20 }}
+              title="Open Project Folder"
+              aria-label="Open project folder"
               onClick={() => void pickAndRegisterProject()}
             >
               <Plus size={13} />
@@ -193,70 +211,100 @@ export function Sidebar() {
           </div>
         </div>
 
-        <div className="sidebar-list">
-          {projects.map((p) => (
-            <div key={p.id} className={`worktree-row ${p.id === activeProjectId ? 'active' : ''}`}>
-              <button
-                className="worktree-select-btn"
-                onClick={() => void selectProject(p.id)}
-                title={p.root_path}
+        {projectsOpen && (
+          <div className="sidebar-list">
+            {projects.map((p) => (
+              <div
+                key={p.id}
+                className={`worktree-row ${p.id === activeProjectId ? 'active' : ''}`}
+                data-current={p.id === activeProjectId ? 'true' : undefined}
               >
-                <span className="list-item-main">
-                  <FolderGit2 size={14} className="muted-icon" />
-                  <span className="truncate">{p.name}</span>
-                </span>
-              </button>
-              <div className="worktree-actions">
                 <button
-                  className="icon-btn"
-                  title="Reveal in Explorer"
-                  onClick={() => void revealInExplorer(p.root_path)}
+                  className="worktree-select-btn"
+                  onClick={() => void selectProject(p.id)}
+                  title={p.root_path}
                 >
-                  <FolderOpen size={12} />
+                  <span className="list-item-main">
+                    <FolderGit2 size={13} className="muted-icon" />
+                    <span className="truncate">{p.name}</span>
+                  </span>
                 </button>
-                <button
-                  className="icon-btn danger"
-                  title="Remove project"
-                  onClick={() => void deleteProject(p.id)}
-                >
-                  <Trash2 size={12} />
+                <div className="worktree-actions">
+                  <button
+                    className="icon-btn"
+                    title="Reveal in Explorer"
+                    aria-label="Reveal in explorer"
+                    onClick={() => void revealInExplorer(p.root_path)}
+                  >
+                    <FolderOpen size={12} />
+                  </button>
+                  <button
+                    className="icon-btn danger"
+                    title="Remove project"
+                    aria-label="Remove project"
+                    onClick={() => void deleteProject(p.id)}
+                  >
+                    <Trash2 size={12} />
+                  </button>
+                </div>
+              </div>
+            ))}
+            {projects.length === 0 && (
+              <div className="sidebar-empty-card">
+                <span>No projects registered yet.</span>
+                <button className="primary" onClick={() => void pickAndRegisterProject()}>
+                  <FolderOpen size={13} /> Open Project Folder
                 </button>
               </div>
-            </div>
-          ))}
-          {projects.length === 0 && (
-            <div className="inline-form" style={{ marginTop: 6 }}>
-              <div className="empty-hint">No projects yet.</div>
-              <button className="primary" onClick={() => void pickAndRegisterProject()}>
-                <FolderOpen size={13} /> Open Project Folder...
-              </button>
-            </div>
-          )}
-        </div>
+            )}
+          </div>
+        )}
       </div>
 
       <div className="sidebar-section sidebar-section-grow">
         <div className="section-title">
-          <span>Worktrees ({worktrees.length})</span>
+          <button
+            type="button"
+            className="section-toggle"
+            onClick={() => setWorktreesOpen((v) => !v)}
+            aria-expanded={worktreesOpen}
+          >
+            {worktreesOpen ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
+            <span>Worktrees</span>
+            <span className="sidebar-count">{worktrees.length}</span>
+          </button>
           {activeProjectId && (
             <div className="row-tight">
               <button
                 className={`icon-btn ${formMode === 'worktree' ? 'active' : ''}`}
+                style={{ width: 20, height: 20 }}
                 title="New Git Worktree"
-                onClick={() => setFormMode(formMode === 'worktree' ? 'none' : 'worktree')}
+                aria-label="New git worktree"
+                onClick={() => {
+                  setWorktreesOpen(true)
+                  setFormMode(formMode === 'worktree' ? 'none' : 'worktree')
+                }}
               >
-                <GitBranch size={13} />
+                <GitBranch size={12} />
               </button>
               <button
                 className={`icon-btn ${formMode === 'task_folder' ? 'active' : ''}`}
+                style={{ width: 20, height: 20 }}
                 title="New TaskFolder"
-                onClick={() => setFormMode(formMode === 'task_folder' ? 'none' : 'task_folder')}
+                aria-label="New task folder"
+                onClick={() => {
+                  setWorktreesOpen(true)
+                  setFormMode(formMode === 'task_folder' ? 'none' : 'task_folder')
+                }}
               >
-                <FolderPlus size={13} />
+                <FolderPlus size={12} />
               </button>
             </div>
           )}
         </div>
+
+        {worktreesOpen && (
+          <>
 
         {formMode === 'worktree' && activeProjectId && (
           <div className="inline-form">
@@ -389,7 +437,11 @@ export function Sidebar() {
             const isTaskFolder = w.kind === 'task_folder'
             const isRootCheckout = activeProject?.root_path === w.path
             return (
-              <div key={w.id} className={`worktree-row ${isActive ? 'active' : ''}`}>
+              <div
+                key={w.id}
+                className={`worktree-row ${isActive ? 'active' : ''}`}
+                data-current={isActive ? 'true' : undefined}
+              >
                 <button
                   className="worktree-select-btn"
                   onClick={() => selectWorktree(w.id)}
@@ -459,7 +511,11 @@ export function Sidebar() {
             <div className="empty-hint">No worktrees in this project.</div>
           )}
         </div>
+          </>
+        )}
       </div>
+
+      <BotStatusStrip />
     </aside>
   )
 }

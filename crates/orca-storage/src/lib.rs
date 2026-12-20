@@ -2,6 +2,7 @@ pub mod core_db;
 pub mod diff_comments;
 pub mod index_db;
 pub mod mailbox;
+pub mod work_items;
 
 pub use core_db::CoreDb;
 pub use diff_comments::*;
@@ -10,6 +11,7 @@ pub use mailbox::{
     compute_dispatch_nonce_hmac, DispatchBrief, DispatchCreated, MailboxMessageRecord, RunRecord,
     TaskRecord,
 };
+pub use work_items::{EnqueueWorkItemInput, TransitionWorkItemArgs, DEFAULT_MAX_ATTEMPTS};
 
 use thiserror::Error;
 

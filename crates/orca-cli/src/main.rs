@@ -1,8 +1,13 @@
+mod eval_cmds;
 mod git_cmds;
 mod stream;
 
 use anyhow::{anyhow, Result};
 use clap::{Parser, Subcommand};
+use eval_cmds::{
+    bot_action_to_rpc, eval_action_to_rpc, review_action_to_rpc, work_item_action_to_rpc,
+    BotAction, EvalAction, ReviewAction, WorkItemAction,
+};
 use git_cmds::{
     diff_comment_action_to_rpc, git_action_to_rpc, hooks_action_to_rpc, DiffCommentAction,
     GitAction, HooksAction,
@@ -77,6 +82,22 @@ enum Commands {
     DiffComment {
         #[command(subcommand)]
         action: DiffCommentAction,
+    },
+    Eval {
+        #[command(subcommand)]
+        action: EvalAction,
+    },
+    WorkItem {
+        #[command(subcommand)]
+        action: WorkItemAction,
+    },
+    Bot {
+        #[command(subcommand)]
+        action: BotAction,
+    },
+    Review {
+        #[command(subcommand)]
+        action: ReviewAction,
     },
 }
 
@@ -278,6 +299,7 @@ async fn main() -> Result<()> {
             session_ids: session_id.map(|id| vec![id]),
             worktree_ids: worktree_id.map(|id| vec![id]),
             run_ids: run_id.map(|id| vec![id]),
+            work_item_ids: vec![],
         };
         return stream::stream_notifications(&endpoint, topics, filters).await;
     }
@@ -287,6 +309,10 @@ async fn main() -> Result<()> {
         Commands::Git { action } => git_action_to_rpc(action),
         Commands::Hooks { action } => hooks_action_to_rpc(action),
         Commands::DiffComment { action } => diff_comment_action_to_rpc(action),
+        Commands::Eval { action } => eval_action_to_rpc(action),
+        Commands::WorkItem { action } => work_item_action_to_rpc(action),
+        Commands::Bot { action } => bot_action_to_rpc(action),
+        Commands::Review { action } => review_action_to_rpc(action),
         Commands::Health => ("daemon.health", json!({})),
         Commands::Shutdown => ("daemon.shutdown", json!({})),
         Commands::Project { action } => match action {

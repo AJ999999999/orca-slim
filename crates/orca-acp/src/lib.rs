@@ -9,8 +9,8 @@ pub use compaction::{CompactionAction, CompactionConfig, IdleCompactionControlle
 pub use profiles::{profile_for, AcpProviderProfile, InstructionsDelivery, SteeringMode};
 pub use rewind::RewindCheckpointService;
 pub use transport::{
-    AcpConfigChoice, AcpEvent, AcpLaunchOptions, AcpModelOption, AcpSessionCapabilities,
-    AcpTransportSession,
+    discover_agent_capabilities, parse_session_capabilities, AcpConfigChoice, AcpEvent,
+    AcpLaunchOptions, AcpModelOption, AcpSessionCapabilities, AcpTransportSession,
 };
 
 use thiserror::Error;

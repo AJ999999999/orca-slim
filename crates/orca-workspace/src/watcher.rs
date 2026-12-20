@@ -1,6 +1,6 @@
 use crate::git_ops::resolve_git_dirs;
 use crate::WorkspaceResult;
-use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
+use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -25,6 +25,26 @@ fn now_ms() -> i64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0)
+}
+
+/// Ignore read-only access events and transient `.lock` files (`index.lock`, `HEAD.lock`)
+/// so read-only git probes never trigger a watcher feedback loop.
+fn is_relevant_git_event(ev: &Event) -> bool {
+    match ev.kind {
+        EventKind::Create(_) | EventKind::Modify(_) | EventKind::Remove(_) => {}
+        _ => return false,
+    }
+    if ev.paths.is_empty() {
+        return true;
+    }
+    ev.paths.iter().any(|p| {
+        let name = p
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        !name.ends_with(".lock")
+    })
 }
 
 impl GitCommonWatcher {
@@ -57,8 +77,10 @@ impl GitCommonWatcher {
         let (raw_tx, raw_rx) = mpsc::channel::<()>();
 
         let mut watcher = notify::recommended_watcher(move |res: Result<Event, notify::Error>| {
-            if res.is_ok() {
-                let _ = raw_tx.send(());
+            if let Ok(ev) = res {
+                if is_relevant_git_event(&ev) {
+                    let _ = raw_tx.send(());
+                }
             }
         })
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))?;

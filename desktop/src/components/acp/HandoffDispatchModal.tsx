@@ -414,7 +414,7 @@ export function HandoffDispatchModal({ projectId, worktreeId, onClose }: Props) 
       <div className="acp-modal wide" onClick={(e) => e.stopPropagation()}>
         <div className="acp-modal-header">
           <div className="acp-modal-title">
-            <ArrowRightLeft size={16} style={{ color: 'var(--accent)' }} />
+            <ArrowRightLeft size={16} style={{ color: 'var(--muted-foreground)' }} />
             <span>Handoff &amp; Parallel Worktree Dispatch</span>
           </div>
           <button type="button" className="acp-btn acp-btn-ghost acp-btn-xs" onClick={onClose}>

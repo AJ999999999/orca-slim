@@ -1,0 +1,70 @@
+{
+  "case_id": "etl-02-non-idempotent-reject",
+  "app_kind": "etl",
+  "description": "ETL job uses non-deterministic uuid4() in output key; run1 != run2 fails idempotency gate.",
+  "work_item": {
+    "id": "wi-golden-etl-02",
+    "app_id": "sample-orders-etl",
+    "app_kind": "etl",
+    "owner_bot": "etl",
+    "dedupe_key": "orders-etl:batch-row-id",
+    "title": "Add surrogate batch_row_id to orders rollup",
+    "state": "critic_review",
+    "priority": 10,
+    "attempt": 1,
+    "max_attempts": 3,
+    "payload": { "campaign": "replatform-2026" },
+    "created_at": 1776566400,
+    "updated_at": 1776566460
+  },
+  "eval_report": {
+    "work_item_id": "wi-golden-etl-02",
+    "passed": false,
+    "checks": [
+      { "name": "idempotency_double_run", "passed": false, "detail": "run1 sha256:aaa1 != run2 sha256:bbb2", "duration_ms": 3100 }
+    ],
+    "summary": "Double-run idempotency check failed (run1 != run2).",
+    "created_at": 1776566440
+  },
+  "critic_report": {
+    "work_item_id": "wi-golden-etl-02",
+    "writer_session_id": "sess-etl-w02",
+    "critic_session_id": "sess-critic-c06",
+    "claims": [
+      { "claim": "Pipeline output is deterministic across re-runs", "verdict": "wrong", "evidence": "eval_report.checks[0]: run1 != run2 due to random UUID" }
+    ],
+    "wrong_count": 1,
+    "doubtful_count": 0,
+    "summary": "Blocked: non-idempotent output across double-run.",
+    "created_at": 1776566450
+  },
+  "decision_gate": {
+    "id": "gate-golden-etl-02",
+    "work_item_id": "wi-golden-etl-02",
+    "app_id": "sample-orders-etl",
+    "owner_bot": "etl",
+    "title": "Blocked by critic: non-idempotent ETL run",
+    "summary": {
+      "headline": "Double-run idempotency failed (run1 != run2)",
+      "recommendation": "Replace uuid4() with deterministic hash of (order_id, partition_date)",
+      "rationale": "Non-deterministic keys break replayability and downstream deduplication.",
+      "risks": ["Duplicate rows on job retry"]
+    },
+    "options": [
+      { "id": "deterministic_hash_key", "label": "Use deterministic SHA-256 key", "description": "Hash (order_id, partition_date) instead of uuid4().", "recommended": true }
+    ],
+    "evidence": [
+      { "id": "ev-pack", "kind": "review_pack", "title": "etl-review.html", "path": "review.html", "digest": null }
+    ],
+    "created_at": 1776566455,
+    "updated_at": 1776566455
+  },
+  "expected_verdict": {
+    "decision": "reject",
+    "selected_option_id": null,
+    "note": "Non-idempotent run1 != run2; use deterministic key.",
+    "pinned_comments": [],
+    "save_as_golden": true,
+    "decided_at": 1776566500
+  }
+}

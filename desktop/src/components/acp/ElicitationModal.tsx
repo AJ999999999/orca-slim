@@ -227,7 +227,7 @@ export function ElicitationModal({
       <form className="acp-modal" onSubmit={handleSubmit}>
         <div className="acp-modal-header">
           <div className="acp-modal-title">
-            <HelpCircle size={17} style={{ color: 'var(--accent)' }} />
+            <HelpCircle size={17} style={{ color: 'var(--muted-foreground)' }} />
             <span>{parsed.title}</span>
           </div>
           <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>

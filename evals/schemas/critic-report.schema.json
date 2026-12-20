@@ -1,0 +1,38 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://orca.local/schemas/critic-report.schema.json",
+  "title": "CriticReport",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "work_item_id",
+    "writer_session_id",
+    "critic_session_id",
+    "wrong_count",
+    "doubtful_count",
+    "summary",
+    "created_at"
+  ],
+  "properties": {
+    "work_item_id": { "type": "string", "pattern": "^[A-Za-z0-9_-]{1,64}$" },
+    "writer_session_id": { "type": "string", "minLength": 1, "maxLength": 128 },
+    "critic_session_id": { "type": "string", "minLength": 1, "maxLength": 128 },
+    "claims": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["claim", "verdict"],
+        "properties": {
+          "claim": { "type": "string", "minLength": 1, "maxLength": 500 },
+          "verdict": { "type": "string", "enum": ["pass", "doubtful", "wrong"] },
+          "evidence": { "type": ["string", "null"], "maxLength": 500 }
+        }
+      }
+    },
+    "wrong_count": { "type": "integer", "minimum": 0 },
+    "doubtful_count": { "type": "integer", "minimum": 0 },
+    "summary": { "type": "string", "minLength": 1, "maxLength": 2000 },
+    "created_at": { "type": "integer" }
+  }
+}

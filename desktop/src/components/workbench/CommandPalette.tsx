@@ -119,6 +119,7 @@ export function CommandPalette() {
               <button
                 key={cmd.id}
                 className={`palette-item ${idx === selectedIndex ? 'selected' : ''}`}
+                data-selected={idx === selectedIndex ? 'true' : undefined}
                 onMouseEnter={() => setSelectedIndex(idx)}
                 onClick={() => void runSelected(cmd)}
               >

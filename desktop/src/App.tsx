@@ -7,8 +7,11 @@ import { SettingsModal } from './components/settings/SettingsModal'
 import { registerCommands, useCommandRegistry } from './stores/commandRegistry'
 import { eventBus } from './events/eventBus'
 import { revealInExplorer } from './rpc'
+import { useEditorStore } from './stores/editorStore'
 import { useGitStore } from './stores/gitStore'
 import { initLayoutBridgeSync, useLayoutStore } from './stores/layoutStore'
+import { initBotScorecardSync } from './stores/botScorecardStore'
+import { initReviewInboxSync } from './stores/reviewInboxStore'
 import { useTerminalStore } from './stores/terminalStore'
 import { initWorkspaceEventSync, useWorkspaceStore } from './stores/workspaceStore'
 
@@ -28,12 +31,16 @@ export function App() {
     void refresh()
     const stopBridgeSync = initLayoutBridgeSync()
     const stopWorkspaceSync = initWorkspaceEventSync()
+    const stopInboxSync = initReviewInboxSync()
+    const stopBotSync = initBotScorecardSync()
     const stopMenuSync = eventBus.subscribe('menu.command', ({ id }) => {
       void useCommandRegistry.getState().execute(id)
     })
     return () => {
       stopBridgeSync()
       stopWorkspaceSync()
+      stopInboxSync()
+      stopBotSync()
       stopMenuSync()
     }
   }, [refresh])
@@ -78,6 +85,51 @@ export function App() {
         shortcut: 'Ctrl+B',
         keywords: ['projects', 'worktrees', 'panel'],
         run: () => useLayoutStore.getState().toggleSidebar(),
+      },
+      {
+        id: 'workbench.toggleTheme',
+        title: 'Toggle Light / Dark Theme',
+        category: 'Appearance',
+        keywords: ['theme', 'dark', 'light', 'mode', 'color'],
+        run: () => useLayoutStore.getState().toggleTheme(),
+      },
+      {
+        id: 'workbench.toggleEditor',
+        title: 'Toggle File Editor',
+        category: 'Editor',
+        shortcut: 'Ctrl+Shift+E',
+        keywords: ['editor', 'file', 'code', 'codemirror'],
+        run: () => useLayoutStore.getState().toggleRightPane('editor'),
+      },
+      {
+        id: 'editor.saveActiveFile',
+        title: 'Save Active File',
+        category: 'Editor',
+        shortcut: 'Ctrl+S',
+        keywords: ['save', 'write', 'file'],
+        when: () => Boolean(useEditorStore.getState().activePath),
+        run: async () => {
+          const p = useEditorStore.getState().activePath
+          if (p) await useEditorStore.getState().saveFile(p)
+        },
+      },
+      {
+        id: 'editor.formatActiveFile',
+        title: 'Format Active File',
+        category: 'Editor',
+        keywords: ['format', 'prettier', 'rustfmt'],
+        when: () => Boolean(useEditorStore.getState().activePath),
+        run: async () => {
+          const p = useEditorStore.getState().activePath
+          if (p) await useEditorStore.getState().formatFile(p)
+        },
+      },
+      {
+        id: 'editor.toggleBlame',
+        title: 'Toggle Inline Git Blame',
+        category: 'Editor',
+        keywords: ['git', 'blame', 'history'],
+        run: () => useEditorStore.getState().toggleBlame(),
       },
       {
         id: 'workbench.toggleTerminal',
@@ -142,6 +194,29 @@ export function App() {
         run: () => useLayoutStore.getState().toggleRightPane('vault'),
       },
       {
+        id: 'workbench.toggleDecisionInbox',
+        title: 'Toggle Decision Inbox',
+        category: 'Review',
+        shortcut: 'Ctrl+Shift+I',
+        keywords: ['inbox', 'decision', 'gate', 'review', 'pack'],
+        run: () => useLayoutStore.getState().toggleRightPane('inbox'),
+      },
+      {
+        id: 'workbench.toggleInboxExpanded',
+        title: 'Expand / Restore Decision Inbox Center-Stage',
+        category: 'Review',
+        keywords: ['expand', 'wide', 'inbox', 'review'],
+        run: () => useLayoutStore.getState().toggleInboxExpanded(),
+      },
+      {
+        id: 'workbench.toggleBotScorecard',
+        title: 'Toggle Bot Scorecard & Fleet',
+        category: 'Review',
+        shortcut: 'Ctrl+Shift+B',
+        keywords: ['bots', 'scorecard', 'eval', 'apps', 'campaigns'],
+        run: () => useLayoutStore.getState().toggleRightPane('scorecard'),
+      },
+      {
         id: 'workbench.openSettings',
         title: 'Open Workspace Settings',
         category: 'Settings',
@@ -195,6 +270,12 @@ export function App() {
       } else if (key === 'v' && e.shiftKey && !e.altKey) {
         e.preventDefault()
         useLayoutStore.getState().toggleRightPane('vault')
+      } else if (key === 'i' && e.shiftKey && !e.altKey) {
+        e.preventDefault()
+        useLayoutStore.getState().toggleRightPane('inbox')
+      } else if (key === 'b' && e.shiftKey && !e.altKey) {
+        e.preventDefault()
+        useLayoutStore.getState().toggleRightPane('scorecard')
       } else if (key === 'b' && !e.shiftKey && !e.altKey) {
         e.preventDefault()
         useLayoutStore.getState().toggleSidebar()

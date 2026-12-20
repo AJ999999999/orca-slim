@@ -1,7 +1,8 @@
 import { useEffect, useMemo, useState } from 'react'
 import type { Highlighter } from 'shiki'
-import { Check, MessageSquarePlus, RotateCcw, Trash2 } from 'lucide-react'
+import { Check, ChevronDown, ChevronRight, FileCode2, MessageSquarePlus, Minus, Plus, RotateCcw, Trash2, Undo2 } from 'lucide-react'
 import type { DiffCommentRecord } from '../../rpc'
+import { useLayoutStore } from '../../stores/layoutStore'
 import type { ParsedDiffFile, ParsedDiffHunk, ParsedDiffLine } from '../../types/workbench'
 
 const SHIKI_LANGS = [
@@ -27,7 +28,7 @@ function getShikiHighlighter(): Promise<Highlighter> {
   if (!highlighterPromise) {
     highlighterPromise = import('shiki').then(({ createHighlighter, createJavaScriptRegexEngine }) =>
       createHighlighter({
-        themes: ['github-dark-default'],
+        themes: ['github-dark-default', 'github-light-default'],
         langs: [...SHIKI_LANGS],
         engine: createJavaScriptRegexEngine(),
       }),
@@ -181,31 +182,66 @@ interface TokenSpan {
   color?: string
 }
 
+function buildHunkPatch(file: ParsedDiffFile, hunk: ParsedDiffHunk): string {
+  const oldPath = file.oldPath ? `a/${file.oldPath}` : '/dev/null'
+  const newPath = file.newPath ? `b/${file.newPath}` : '/dev/null'
+  const lines = [
+    `diff --git ${oldPath} ${newPath}`,
+    `--- ${oldPath}`,
+    `+++ ${newPath}`,
+    hunk.header,
+  ]
+  for (const l of hunk.lines) {
+    if (l.type === 'add') lines.push(`+${l.content}`)
+    else if (l.type === 'del') lines.push(`-${l.content}`)
+    else if (l.type === 'context') lines.push(` ${l.content}`)
+    else lines.push(l.content)
+  }
+  return `${lines.join('\n')}\n`
+}
+
 interface ComposerTarget {
   filePath: string
   side: 'old' | 'new'
   lineNumber: number
+  endLineNumber?: number
 }
 
 interface Props {
   files: ParsedDiffFile[]
   comments: DiffCommentRecord[]
-  onCreateComment: (filePath: string, side: 'old' | 'new', lineNumber: number, body: string) => Promise<boolean>
+  scope?: 'unstaged' | 'staged' | 'branch'
+  collapsible?: boolean
+  onCreateComment: (
+    filePath: string,
+    side: 'old' | 'new',
+    lineNumber: number,
+    body: string,
+    endLineNumber?: number,
+  ) => Promise<boolean>
   onResolveComment: (id: string, resolved: boolean) => Promise<void>
   onDeleteComment: (id: string) => Promise<void>
+  onApplyHunk?: (patch: string, mode: 'stage' | 'unstage' | 'revert') => void
+  onOpenFile?: (filePath: string, line?: number) => void
 }
 
 export function ShikiUnifiedDiff({
   files,
   comments,
+  scope = 'unstaged',
+  collapsible = false,
   onCreateComment,
   onResolveComment,
   onDeleteComment,
+  onApplyHunk,
+  onOpenFile,
 }: Props) {
   const [highlighter, setHighlighter] = useState<Highlighter | null>(null)
   const [composer, setComposer] = useState<ComposerTarget | null>(null)
   const [draft, setDraft] = useState('')
   const [submitting, setSubmitting] = useState(false)
+  const [collapsed, setCollapsed] = useState<Record<string, boolean>>({})
+  const [rangeAnchor, setRangeAnchor] = useState<{ filePath: string; side: 'old' | 'new'; line: number } | null>(null)
 
   useEffect(() => {
     let active = true
@@ -232,12 +268,13 @@ export function ShikiUnifiedDiff({
     return map
   }, [comments])
 
+  const theme = useLayoutStore((s) => s.theme)
   const highlightLine = (content: string, lang: SupportedShikiLang | null): TokenSpan[] | null => {
     if (!highlighter || !lang || !content) return null
     try {
       const res = highlighter.codeToTokens(content, {
         lang,
-        theme: 'github-dark-default',
+        theme: theme === 'light' ? 'github-light-default' : 'github-dark-default',
       })
       const firstLine = res.tokens[0]
       if (!firstLine) return null
@@ -251,10 +288,17 @@ export function ShikiUnifiedDiff({
     if (!composer || !draft.trim()) return
     setSubmitting(true)
     try {
-      const ok = await onCreateComment(composer.filePath, composer.side, composer.lineNumber, draft.trim())
+      const ok = await onCreateComment(
+        composer.filePath,
+        composer.side,
+        composer.lineNumber,
+        draft.trim(),
+        composer.endLineNumber,
+      )
       if (ok) {
         setDraft('')
         setComposer(null)
+        setRangeAnchor(null)
       }
     } finally {
       setSubmitting(false)
@@ -269,23 +313,85 @@ export function ShikiUnifiedDiff({
     <div className="shiki-diff-root" data-testid="shiki-unified-diff">
       {files.map((file) => {
         const lang = detectShikiLang(file.displayPath)
+        const isCollapsed = Boolean(collapsible && collapsed[file.displayPath])
         return (
           <div key={file.displayPath} className="diff-file-card">
             <div className="diff-file-header">
-              <span className="mono truncate">{file.displayPath}</span>
-              <span className="diff-stats mono">
-                <span className="stat-add">+{file.additions}</span>
-                <span className="stat-del">-{file.deletions}</span>
-              </span>
+              <div className="row-tight" style={{ minWidth: 0 }}>
+                {collapsible && (
+                  <button
+                    className="icon-btn"
+                    style={{ width: 18, height: 18 }}
+                    onClick={() =>
+                      setCollapsed((prev) => ({
+                        ...prev,
+                        [file.displayPath]: !prev[file.displayPath],
+                      }))
+                    }
+                    title={isCollapsed ? 'Expand file' : 'Collapse file'}
+                  >
+                    {isCollapsed ? <ChevronRight size={12} /> : <ChevronDown size={12} />}
+                  </button>
+                )}
+                <span className="mono truncate">{file.displayPath}</span>
+              </div>
+              <div className="row-tight">
+                <span className="diff-stats mono">
+                  <span className="stat-add">+{file.additions}</span>
+                  <span className="stat-del">-{file.deletions}</span>
+                </span>
+                {onOpenFile && (
+                  <button
+                    className="icon-btn"
+                    style={{ width: 20, height: 20 }}
+                    title={`Open ${file.displayPath} in editor`}
+                    onClick={() => onOpenFile(file.displayPath)}
+                  >
+                    <FileCode2 size={12} />
+                  </button>
+                )}
+              </div>
             </div>
 
-            {file.isBinary ? (
+            {isCollapsed ? null : file.isBinary ? (
               <div className="empty-hint">Binary file changed.</div>
             ) : (
               <div className="diff-table">
                 {file.hunks.map((hunk, hi) => (
                   <div key={`${file.displayPath}-h-${hi}`}>
-                    <div className="diff-hunk-header mono">{hunk.header}</div>
+                    <div className="diff-hunk-header mono">
+                      <span className="truncate">{hunk.header}</span>
+                      {onApplyHunk && scope !== 'branch' && (
+                        <span className="diff-hunk-actions">
+                          {scope === 'unstaged' ? (
+                            <>
+                              <button
+                                className="text-btn row-tight"
+                                title="Stage this hunk"
+                                onClick={() => onApplyHunk(buildHunkPatch(file, hunk), 'stage')}
+                              >
+                                <Plus size={10} /> Stage
+                              </button>
+                              <button
+                                className="text-btn row-tight"
+                                title="Revert this hunk in working tree"
+                                onClick={() => onApplyHunk(buildHunkPatch(file, hunk), 'revert')}
+                              >
+                                <Undo2 size={10} /> Revert
+                              </button>
+                            </>
+                          ) : (
+                            <button
+                              className="text-btn row-tight"
+                              title="Unstage this hunk"
+                              onClick={() => onApplyHunk(buildHunkPatch(file, hunk), 'unstage')}
+                            >
+                              <Minus size={10} /> Unstage
+                            </button>
+                          )}
+                        </span>
+                      )}
+                    </div>
                     {hunk.lines.map((line: ParsedDiffLine, li) => {
                       const side: 'old' | 'new' = line.type === 'del' ? 'old' : 'new'
                       const lineNum = side === 'old' ? line.oldLine : line.newLine
@@ -297,24 +403,50 @@ export function ShikiUnifiedDiff({
                         lineNum !== null &&
                         composer.filePath === file.displayPath &&
                         composer.side === side &&
-                        composer.lineNumber === lineNum
+                        (composer.endLineNumber ?? composer.lineNumber) === lineNum
+
+                      const isRangeSelected = Boolean(
+                        rangeAnchor &&
+                          lineNum !== null &&
+                          rangeAnchor.filePath === file.displayPath &&
+                          rangeAnchor.side === side &&
+                          rangeAnchor.line === lineNum,
+                      )
 
                       const tokens = line.type === 'meta' ? null : highlightLine(line.content, lang)
 
                       return (
                         <div key={`${hi}-${li}`}>
-                          <div className={`diff-line diff-line-${line.type}`}>
+                          <div className={`diff-line diff-line-${line.type} ${isRangeSelected ? 'diff-line-range-anchor' : ''}`}>
                             <span className="diff-gutter-action">
                               {lineNum !== null && (
                                 <button
                                   className="gutter-comment-btn"
-                                  title={`Comment on ${side} line ${lineNum}`}
-                                  onClick={() => {
-                                    setComposer({
-                                      filePath: file.displayPath,
-                                      side,
-                                      lineNumber: lineNum,
-                                    })
+                                  title={`Comment on ${side} L${lineNum} (Shift+click to attach range)`}
+                                  onClick={(e) => {
+                                    if (
+                                      e.shiftKey &&
+                                      rangeAnchor &&
+                                      rangeAnchor.filePath === file.displayPath &&
+                                      rangeAnchor.side === side
+                                    ) {
+                                      const start = Math.min(rangeAnchor.line, lineNum)
+                                      const end = Math.max(rangeAnchor.line, lineNum)
+                                      setComposer({
+                                        filePath: file.displayPath,
+                                        side,
+                                        lineNumber: start,
+                                        endLineNumber: end !== start ? end : undefined,
+                                      })
+                                      setRangeAnchor(null)
+                                    } else {
+                                      setRangeAnchor({ filePath: file.displayPath, side, line: lineNum })
+                                      setComposer({
+                                        filePath: file.displayPath,
+                                        side,
+                                        lineNumber: lineNum,
+                                      })
+                                    }
                                     setDraft('')
                                   }}
                                 >
@@ -345,7 +477,11 @@ export function ShikiUnifiedDiff({
                             >
                               <div className="diff-comment-meta">
                                 <span className="mono">
-                                  <strong>{c.author}</strong> · L{c.line_number} ({c.side})
+                                  <strong>{c.author}</strong> ·{' '}
+                                  {c.end_line_number && c.end_line_number !== c.line_number
+                                    ? `L${c.line_number}-L${c.end_line_number}`
+                                    : `L${c.line_number}`}{' '}
+                                  ({c.side})
                                   {c.resolved && ' · resolved'}
                                 </span>
                                 <div className="row-tight">
