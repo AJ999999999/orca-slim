@@ -81,6 +81,10 @@ pub async fn try_handle_work_with_roots(
         "wave.transition" => Some(handle_wave_transition(state, &params)),
         "app.list" => Some(handle_app_list(state, config_root)),
         "campaign.list" => Some(handle_campaign_list(state, config_root)),
+        "work_tool.list" => Some(
+            serde_json::to_value(orca_mcp::orca_work_tool_specs()).map_err(internal),
+        ),
+        "work_tool.call" => Some(handle_work_tool_call(state, &params, config_root, runs_root)),
         _ => None,
     }
 }
@@ -308,6 +312,34 @@ fn handle_work_item_transition(
 
     emit_work_item_changed(state, &updated, None);
     serde_json::to_value(updated).map_err(internal)
+}
+
+fn handle_work_tool_call(
+    state: &Arc<DaemonState>,
+    params: &Value,
+    config_root: &Path,
+    runs_root: &Path,
+) -> Result<Value, (i32, String)> {
+    let tool_name = req_str(params, "tool")?;
+    let args = params.get("args").cloned().unwrap_or_else(|| json!({}));
+    let call = orca_mcp::translate_orca_work_tool(&tool_name, args)
+        .map_err(|e| (-32602, e))?;
+    match call.rpc_method.as_str() {
+        "work_item.get" => handle_work_item_get(state, &call.params),
+        "work_item.enqueue" => handle_work_item_enqueue(state, &call.params, config_root, runs_root),
+        "eval.report" => handle_eval_report(state),
+        "review.get_pack" => handle_review_get_pack(state, &call.params, runs_root),
+        "insights.query" => {
+            let query = call.params.get("query").and_then(Value::as_str);
+            let limit = call.params.get("limit").and_then(Value::as_u64).unwrap_or(10) as usize;
+            let hits = state
+                .index_db
+                .query_insights(query, None, 4096, limit)
+                .map_err(map_storage_err)?;
+            serde_json::to_value(hits).map_err(internal)
+        }
+        other => Err((-32602, format!("unsupported work_tool rpc target: {other}"))),
+    }
 }
 
 fn handle_work_item_get(state: &Arc<DaemonState>, params: &Value) -> Result<Value, (i32, String)> {

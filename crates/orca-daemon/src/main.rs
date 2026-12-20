@@ -9,6 +9,7 @@ mod scheduler_loop;
 mod server;
 mod watchers;
 mod work_engine;
+mod work_executor;
 
 use anyhow::Result;
 use clap::Parser;
@@ -112,6 +113,7 @@ async fn main() -> Result<()> {
     compaction_loop::restore_persisted_deadlines(&state).await;
     compaction_loop::spawn_compaction_loop(Arc::clone(&state));
     work_engine::spawn_work_engine_loop(Arc::clone(&state));
+    work_executor::spawn_work_executor_loop(Arc::clone(&state));
     scheduler_loop::spawn_scheduler_loop(Arc::clone(&state));
 
     // Start debounced git & external-edit watchers for all active registered worktrees.
