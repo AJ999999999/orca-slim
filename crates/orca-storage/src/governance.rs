@@ -457,11 +457,11 @@ impl CoreDb {
             "INSERT INTO knowledge_entries
                (id, scope, scope_id, kind, status, trust_tier, title, body,
                 applies_when, failure_boundary, provenance_json, evidence_status, evidence_ref,
-                conflict_with, manual_override, created_at, updated_at,
+                conflict_with, manual_override, expires_at, created_at, updated_at,
                 source_file, source_hash, trigger_traits_json, authority_level, superseded_by,
                 invalidates_when, last_verified_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?16,
-                     ?17, ?18, ?19, ?20, ?21, ?22, ?23)",
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?17,
+                     ?18, ?19, ?20, ?21, ?22, ?23, ?24)",
             params![
                 input.id,
                 input.scope,
@@ -478,6 +478,7 @@ impl CoreDb {
                 input.evidence_ref,
                 input.conflict_with,
                 if input.manual_override { 1 } else { 0 },
+                input.expires_at,
                 input.now_ms,
                 input.source_file,
                 input.source_hash,

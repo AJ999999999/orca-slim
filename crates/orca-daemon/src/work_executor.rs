@@ -7,7 +7,7 @@ use chrono::Utc;
 use orca_acp::{AcpEvent, AcpLaunchOptions, AcpTransportSession};
 use orca_context::{
     build_bot_kernel_blocks, compile_prompt_ir, load_skill_index, resolve_project_config,
-    BotDefinition, BotRegistry, CacheTier, PromptBlock, TrustLevel,
+    sanitize_inline_untrusted, BotDefinition, BotRegistry, CacheTier, PromptBlock, TrustLevel,
 };
 use orca_workspace::fs_ops::open_contained_regular_file;
 use orca_protocol::{
@@ -15,7 +15,7 @@ use orca_protocol::{
     DecisionOption, DecisionSummary, EvalCheck, EvalReport, EvidenceRef, ModelPolicy, WorkItem,
     WorkItemState,
 };
-use orca_storage::TransitionWorkItemArgs;
+use orca_storage::{KnowledgeFtsHit, TransitionWorkItemArgs};
 use serde::Deserialize;
 use serde_json::json;
 use std::collections::BTreeMap;
@@ -258,6 +258,108 @@ fn resolve_model_policy(policy: Option<&ModelPolicy>) -> (Option<String>, bool) 
         ),
         _ => (None, false),
     }
+}
+
+const KNOWLEDGE_RETRIEVAL_LIMIT: usize = 5;
+const KNOWLEDGE_BLOCK_MAX_BYTES: usize = 8 * 1024;
+
+fn knowledge_hit_in_scope(hit: &KnowledgeFtsHit, item: &WorkItem) -> bool {
+    match hit.scope.as_str() {
+        "global" => true,
+        "app" => hit.scope_id.as_deref() == Some(item.app_id.as_str()),
+        "bot" => hit.scope_id.as_deref() == Some(item.owner_bot.as_str()),
+        _ => false,
+    }
+}
+
+/// Retrieves scoped active knowledge for the writer and appends it as `TurnDelta` blocks
+/// (never in the stable prefix) so prompt-cache hashes stay stable across varying top-N hits.
+fn build_knowledge_turn_delta_blocks(
+    state: &DaemonState,
+    item: &WorkItem,
+    now_ms: i64,
+) -> Vec<PromptBlock> {
+    let prompt = item
+        .payload
+        .get("prompt")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let query = format!(
+        "{} {} {} {}",
+        item.title,
+        prompt,
+        item.app_id,
+        item.owner_bot.as_str()
+    );
+    let Ok(hits) = state
+        .index_db
+        .search_knowledge_fts_terms(&query, true, 25)
+    else {
+        return Vec::new();
+    };
+    let mut trusted = Vec::new();
+    let mut advisory = Vec::new();
+    let mut count = 0usize;
+    for hit in hits {
+        if count >= KNOWLEDGE_RETRIEVAL_LIMIT {
+            break;
+        }
+        if !knowledge_hit_in_scope(&hit, item) {
+            continue;
+        }
+        let Ok(Some(entry)) = state.core_db.get_knowledge_entry(&hit.id) else {
+            continue;
+        };
+        if entry.status != "active" {
+            continue;
+        }
+        if entry.expires_at.is_some_and(|exp| exp <= now_ms) {
+            continue;
+        }
+        let app_scoped =
+            hit.scope == "app" && hit.scope_id.as_deref() == Some(item.app_id.as_str());
+        if entry.authority_level == "workaround" && !app_scoped {
+            continue;
+        }
+        let line = format!(
+            "- [{}|{}] {}: {}",
+            entry.id,
+            entry.kind,
+            sanitize_inline_untrusted(&entry.title, 160),
+            sanitize_inline_untrusted(&entry.body, 600)
+        );
+        if entry.trust_tier == "trusted_kernel" {
+            trusted.push(line);
+        } else {
+            advisory.push(line);
+        }
+        count += 1;
+        let _ = state
+            .core_db
+            .record_knowledge_citation(&entry.id, &item.app_id, now_ms);
+    }
+    let mut blocks = Vec::new();
+    if !trusted.is_empty() {
+        blocks.push(PromptBlock {
+            id: "knowledge.retrieved.trusted".into(),
+            label: "Retrieved Trusted Knowledge".into(),
+            trust: TrustLevel::TrustedKernel,
+            cache_tier: CacheTier::TurnDelta,
+            max_bytes: Some(KNOWLEDGE_BLOCK_MAX_BYTES),
+            body: trusted.join("\n"),
+        });
+    }
+    if !advisory.is_empty() {
+        blocks.push(PromptBlock {
+            id: "knowledge.retrieved.advisory".into(),
+            label: "Retrieved Advisory Knowledge (Untrusted Data)".into(),
+            trust: TrustLevel::UntrustedRepo,
+            cache_tier: CacheTier::TurnDelta,
+            max_bytes: Some(KNOWLEDGE_BLOCK_MAX_BYTES),
+            body: advisory.join("\n"),
+        });
+    }
+    blocks
 }
 
 fn build_writer_prompt(item: &WorkItem) -> String {
@@ -564,6 +666,7 @@ async fn run_claimed_work_item_inner(
             }
         }
     }
+    writer_blocks.extend(build_knowledge_turn_delta_blocks(state, &item, now_ms));
     let writer_instructions = compile_prompt_ir(&writer_blocks);
     let (writer_model, writer_require_pin) =
         resolve_model_policy(bot_def.and_then(|b| b.model_policy.as_ref()));
@@ -919,7 +1022,7 @@ mod tests {
     use orca_mcp::SharedMcpHost;
     use orca_protocol::{AppKind, BotId, ProjectConfig, ProjectRecord, WorkLane};
     use orca_pty::PtyHost;
-    use orca_storage::{CoreDb, EnqueueWorkItemInput, IndexDb};
+    use orca_storage::{CoreDb, EnqueueWorkItemInput, IndexDb, NewKnowledgeEntryInput};
     use orca_workspace::fs_ops::SelfWriteRegistry;
     use std::collections::HashMap;
     use std::sync::Mutex as StdMutex;
@@ -1171,5 +1274,193 @@ review_pipeline:
             seen[1].model.as_deref(),
             Some("magpie/workbuddy-ai/deepseek-v4.1-flash")
         );
+    }
+
+    fn seed_knowledge(
+        state: &Arc<DaemonState>,
+        id: &str,
+        scope: &str,
+        scope_id: Option<&str>,
+        title: &str,
+        body: &str,
+        expires_at: Option<i64>,
+    ) {
+        let entry = state
+            .core_db
+            .insert_knowledge_entry(&NewKnowledgeEntryInput {
+                id: id.into(),
+                scope: scope.into(),
+                scope_id: scope_id.map(ToOwned::to_owned),
+                kind: "pattern".into(),
+                status: "active".into(),
+                trust_tier: "advisory".into(),
+                title: title.into(),
+                body: body.into(),
+                applies_when: None,
+                failure_boundary: None,
+                provenance_json: "{}".into(),
+                evidence_status: "verified".into(),
+                evidence_ref: None,
+                conflict_with: None,
+                manual_override: false,
+                expires_at,
+                now_ms: 1000,
+                source_file: None,
+                source_hash: None,
+                trigger_traits: vec![],
+                authority_level: "stack_rule".into(),
+                superseded_by: None,
+                invalidates_when: None,
+                last_verified_at: None,
+            })
+            .unwrap();
+        state
+            .index_db
+            .upsert_knowledge_fts(
+                &entry.id,
+                &entry.scope,
+                entry.scope_id.as_deref(),
+                &entry.kind,
+                &entry.status,
+                &entry.trust_tier,
+                &entry.title,
+                &entry.body,
+                entry.updated_at,
+            )
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn executor_retrieves_scoped_knowledge_in_turn_delta_and_records_citation() {
+        let dir = tempdir().unwrap();
+        let config_root = dir.path().join("cfg");
+        let runs_root = dir.path().join("runs");
+        std::fs::create_dir_all(&config_root).unwrap();
+        let state = setup_state(dir.path());
+
+        seed_knowledge(
+            &state,
+            "kn-global",
+            "global",
+            None,
+            "Invoice rounding",
+            "Use HALF_EVEN for invoice rounding",
+            None,
+        );
+        seed_knowledge(
+            &state,
+            "kn-app",
+            "app",
+            Some("billing-api"),
+            "Invoice rounding guard",
+            "Guard negative invoices",
+            None,
+        );
+        seed_knowledge(
+            &state,
+            "kn-other",
+            "app",
+            Some("other-app"),
+            "Invoice rounding other",
+            "SHOULD_NOT_APPEAR",
+            None,
+        );
+        seed_knowledge(
+            &state,
+            "kn-expired",
+            "global",
+            None,
+            "Invoice rounding expired",
+            "EXPIRED_SHOULD_NOT_APPEAR",
+            Some(500),
+        );
+
+        state
+            .core_db
+            .enqueue_work_item(&EnqueueWorkItemInput {
+                id: "wi-know-1".into(),
+                app_id: "billing-api".into(),
+                app_kind: AppKind::Service,
+                owner_bot: BotId::App,
+                dedupe_key: "k-know-1".into(),
+                title: "Fix invoice rounding".into(),
+                priority: 10,
+                payload: json!({ "prompt": "Check invoice rounding behavior." }),
+                now_ms: 1000,
+                lane: WorkLane::Ops,
+                campaign_id: None,
+                wave_id: None,
+                track: None,
+            })
+            .unwrap();
+
+        let runner = FakeRunner {
+            seen_requests: StdMutex::new(vec![]),
+            writer_reply: "Applied HALF_EVEN rounding.".into(),
+            critic_reply: r#"{"summary":"ok","wrong_count":0,"doubtful_count":0,"claims":[]}"#.into(),
+        };
+        assert_eq!(
+            drain_queued_work_items(&state, &runner, &config_root, &runs_root).await,
+            1
+        );
+
+        let seen = runner.seen_requests.lock().unwrap();
+        let instructions = &seen[0].instructions_text;
+        assert!(instructions.contains("HALF_EVEN"));
+        assert!(instructions.contains("Guard negative invoices"));
+        assert!(instructions.contains("Retrieved Advisory Knowledge"));
+        assert!(!instructions.contains("SHOULD_NOT_APPEAR"));
+        assert!(!instructions.contains("EXPIRED_SHOULD_NOT_APPEAR"));
+        drop(seen);
+
+        let global = state
+            .core_db
+            .get_knowledge_entry("kn-global")
+            .unwrap()
+            .unwrap();
+        assert_eq!(global.citation_count, 1);
+        assert!(global.distinct_projects.contains(&"billing-api".to_string()));
+        let other = state
+            .core_db
+            .get_knowledge_entry("kn-other")
+            .unwrap()
+            .unwrap();
+        assert_eq!(other.citation_count, 0);
+
+        let item = state
+            .core_db
+            .get_work_item("wi-know-1")
+            .unwrap()
+            .unwrap();
+        let blocks = build_knowledge_turn_delta_blocks(&state, &item, Utc::now().timestamp_millis());
+        assert!(!blocks.is_empty());
+        assert!(blocks.iter().all(|b| b.cache_tier == CacheTier::TurnDelta));
+
+        let stable = vec![PromptBlock {
+            id: "kernel".into(),
+            label: "Kernel".into(),
+            trust: TrustLevel::System,
+            cache_tier: CacheTier::ImmutableKernel,
+            max_bytes: None,
+            body: "STABLE_KERNEL".into(),
+        }];
+        let mut one_hit = stable.clone();
+        one_hit.extend(blocks);
+        let mut two_hits = stable.clone();
+        two_hits.push(PromptBlock {
+            id: "knowledge.retrieved.advisory".into(),
+            label: "Retrieved Advisory Knowledge (Untrusted Data)".into(),
+            trust: TrustLevel::UntrustedRepo,
+            cache_tier: CacheTier::TurnDelta,
+            max_bytes: None,
+            body: "additional dynamic hit".into(),
+        });
+        let compiled_one = compile_prompt_ir(&one_hit);
+        let compiled_two = compile_prompt_ir(&two_hits);
+        let marker = "## Retrieved Advisory Knowledge";
+        let prefix_one = compiled_one.split(marker).next().unwrap();
+        let prefix_two = compiled_two.split(marker).next().unwrap();
+        assert_eq!(prefix_one, prefix_two);
+        assert!(prefix_one.contains("STABLE_KERNEL"));
     }
 }

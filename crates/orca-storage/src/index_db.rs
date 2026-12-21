@@ -789,9 +789,9 @@ impl IndexDb {
         Ok(())
     }
 
-    pub fn search_knowledge_fts(
+    fn search_knowledge_fts_raw(
         &self,
-        query: &str,
+        fts_query: &str,
         active_only: bool,
         limit: usize,
     ) -> StorageResult<Vec<KnowledgeFtsHit>> {
@@ -802,7 +802,6 @@ impl IndexDb {
         } else {
             ""
         };
-        let escaped = format!("\"{}\"", query.replace('"', "\"\""));
         let sql = format!(
             "SELECT k.id, k.scope, k.scope_id, k.kind, k.status, k.trust_tier, k.title, k.body, k.updated_at
              FROM knowledge_fts f
@@ -813,7 +812,7 @@ impl IndexDb {
         );
         let mut stmt = conn.prepare(&sql)?;
         let rows = stmt
-            .query_map(params![escaped, lim], |r| {
+            .query_map(params![fts_query, lim], |r| {
                 Ok(KnowledgeFtsHit {
                     id: r.get(0)?,
                     scope: r.get(1)?,
@@ -828,6 +827,36 @@ impl IndexDb {
             })?
             .collect::<Result<Vec<_>, _>>()?;
         Ok(rows)
+    }
+
+    pub fn search_knowledge_fts(
+        &self,
+        query: &str,
+        active_only: bool,
+        limit: usize,
+    ) -> StorageResult<Vec<KnowledgeFtsHit>> {
+        let escaped = format!("\"{}\"", query.replace('"', "\"\""));
+        self.search_knowledge_fts_raw(&escaped, active_only, limit)
+    }
+
+    /// Tokenizes a natural-language query into a bounded OR expression so work-item
+    /// briefs retrieve relevant knowledge without requiring an exact phrase match.
+    pub fn search_knowledge_fts_terms(
+        &self,
+        query: &str,
+        active_only: bool,
+        limit: usize,
+    ) -> StorageResult<Vec<KnowledgeFtsHit>> {
+        let terms: Vec<String> = query
+            .split(|c: char| !(c.is_alphanumeric() || c == '_'))
+            .filter(|t| t.len() >= 3)
+            .take(12)
+            .map(|t| format!("\"{}\"", t.replace('"', "\"\"")))
+            .collect();
+        if terms.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.search_knowledge_fts_raw(&terms.join(" OR "), active_only, limit)
     }
 
     pub fn rebuild_knowledge_fts_from(&self, entries: &[crate::KnowledgeEntryRecord]) -> StorageResult<()> {
