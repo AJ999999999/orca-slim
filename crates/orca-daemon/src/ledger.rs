@@ -42,7 +42,14 @@ pub fn resolve_ledger_dir() -> PathBuf {
             return PathBuf::from(dir);
         }
     }
-    PathBuf::from("C:/WorkSpace/wiki/ledger")
+    if cfg!(windows) {
+        PathBuf::from("C:/WorkSpace/wiki/ledger")
+    } else {
+        std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join("wiki/ledger")
+    }
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
@@ -207,17 +214,31 @@ fn parse_lessons(
                 ));
                 continue;
             }
+            if is_pinned {
+                warnings.push(format!(
+                    "{rel}:{}: [workaround] cannot be pinned; ignoring pinned flag",
+                    idx + 1
+                ));
+            }
+            if !traits.is_empty() {
+                warnings.push(format!(
+                    "{rel}:{}: [workaround] cannot declare traits:; ignoring traits",
+                    idx + 1
+                ));
+            }
             scope = "app".into();
             scope_id = Some(repos[0].clone());
             authority = "workaround";
             expires_at = Some(last_ms.unwrap_or(now_ms) + WORKAROUND_TTL_MS);
         }
-        let trust_tier = if is_pinned {
+        let effective_pinned = is_pinned && !is_workaround;
+        let effective_traits = if is_workaround { Vec::new() } else { traits };
+        let trust_tier = if effective_pinned {
             "trusted_kernel"
         } else {
             "advisory"
         };
-        if is_pinned {
+        if effective_pinned {
             authority = "global_standard";
         }
         let kind = if lower_text.contains("anti-pattern") {
@@ -261,8 +282,8 @@ fn parse_lessons(
             expires_at,
             now_ms,
             source_file: Some(rel.to_string()),
-            source_hash: Some(sha256_hex(text.as_bytes())),
-            trigger_traits: traits,
+            source_hash: Some(sha256_hex(format!("{text}\0{meta_raw}").as_bytes())),
+            trigger_traits: effective_traits,
             authority_level: authority.into(),
             superseded_by: None,
             invalidates_when: None,
@@ -413,7 +434,9 @@ fn apply_source_entries(
             .delete_knowledge_entry(&row.id, false)
             .map_err(|e| e.to_string())?
         {
-            let _ = index_db.delete_knowledge_fts(&row.id);
+            index_db
+                .delete_knowledge_fts(&row.id)
+                .map_err(|e| e.to_string())?;
             report.entries_deleted += 1;
         }
     }
@@ -592,8 +615,22 @@ fn write_atomic(target: &Path, content: &str) -> Result<(), String> {
         .unwrap_or("file");
     let tmp = target.with_file_name(format!(".{name}.tmp.{}", Uuid::new_v4().simple()));
     std::fs::write(&tmp, content).map_err(|e| format!("write temp file failed: {e}"))?;
-    std::fs::rename(&tmp, target).map_err(|e| format!("rename temp file failed: {e}"))?;
+    if let Err(err) = std::fs::rename(&tmp, target) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("rename temp file failed: {err}"));
+    }
     Ok(())
+}
+
+fn git_cmd(ledger_dir: &Path) -> Command {
+    let mut cmd = Command::new("git");
+    cmd.arg("-C").arg(ledger_dir);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    cmd
 }
 
 fn commit_ledger_paths(
@@ -604,9 +641,7 @@ fn commit_ledger_paths(
     if !ledger_dir.join(".git").exists() {
         return Ok(None);
     }
-    let add = Command::new("git")
-        .arg("-C")
-        .arg(ledger_dir)
+    let add = git_cmd(ledger_dir)
         .arg("add")
         .arg("--")
         .args(rel_paths)
@@ -618,23 +653,24 @@ fn commit_ledger_paths(
             String::from_utf8_lossy(&add.stderr).trim()
         ));
     }
-    let diff = Command::new("git")
-        .arg("-C")
-        .arg(ledger_dir)
+    let diff = git_cmd(ledger_dir)
         .arg("diff")
         .arg("--cached")
         .arg("--quiet")
+        .arg("--")
+        .args(rel_paths)
         .status()
         .map_err(|e| format!("git diff failed: {e}"))?;
     if diff.success() {
         return Ok(None);
     }
-    let commit = Command::new("git")
-        .arg("-C")
-        .arg(ledger_dir)
+    let commit = git_cmd(ledger_dir)
         .arg("commit")
+        .arg("--only")
         .arg("-m")
         .arg(message)
+        .arg("--")
+        .args(rel_paths)
         .output()
         .map_err(|e| format!("git commit failed: {e}"))?;
     if !commit.status.success() {
@@ -643,9 +679,7 @@ fn commit_ledger_paths(
             String::from_utf8_lossy(&commit.stderr).trim()
         ));
     }
-    let rev = Command::new("git")
-        .arg("-C")
-        .arg(ledger_dir)
+    let rev = git_cmd(ledger_dir)
         .arg("rev-parse")
         .arg("HEAD")
         .output()
@@ -752,6 +786,9 @@ pub fn export_phase1_entries_to_proposals(
     let target = ledger_dir.join(rel);
     let mut content =
         std::fs::read_to_string(&target).unwrap_or_else(|_| "# Proposals\n\n".to_string());
+    if !content.is_empty() && !content.ends_with('\n') {
+        content.push('\n');
+    }
     let mut exported = 0usize;
     for entry in pending {
         let marker = format!("[export:{}]", entry.id);
@@ -932,6 +969,22 @@ mod tests {
         git(dir, &["config", "user.email", "test@example.com"]);
         git(dir, &["config", "user.name", "Test"]);
         git(dir, &["config", "commit.gpgsign", "false"]);
+    }
+
+    fn git_output(dir: &Path, args: &[&str]) -> String {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).into_owned()
     }
 
     #[test]
@@ -1164,10 +1217,12 @@ mod tests {
             .unwrap();
 
         let self_writes = SelfWriteRegistry::new();
+        std::fs::write(ledger.join("proposals.md"), "# Proposals").unwrap();
         let exported =
             export_phase1_entries_to_proposals(&core_db, ledger, &self_writes).unwrap();
         assert_eq!(exported, 1);
         let content = std::fs::read_to_string(ledger.join("proposals.md")).unwrap();
+        assert!(content.starts_with("# Proposals\n- [export:kn-legacy-1]"));
         assert!(content.contains("[export:kn-legacy-1]"));
         assert!(content.contains("citations: 1"));
         assert!(content.contains("projects: billing-api"));
@@ -1177,6 +1232,151 @@ mod tests {
         let again =
             export_phase1_entries_to_proposals(&core_db, ledger, &self_writes).unwrap();
         assert_eq!(again, 0);
+    }
+
+    #[test]
+    fn workaround_cannot_be_pinned_or_carry_traits() {
+        let dir = tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("lessons.md"),
+            "- [workaround] Hotfix timeout (pinned, traits: [openshift], repos: billing-api, seen: 1, last: 2026-12-10)\n- [workaround] Bad multi repo (repos: [a, b], seen: 1, last: 2026-12-10)\n",
+        )
+        .unwrap();
+        let core_db = CoreDb::open_in_memory().unwrap();
+        let index_db = IndexDb::open_in_memory().unwrap();
+        let report = sync_ledger(&core_db, &index_db, dir.path(), 1_000).unwrap();
+        assert_eq!(report.entries_upserted, 1);
+        assert_eq!(report.warnings.len(), 3, "warnings: {:?}", report.warnings);
+        assert!(report
+            .warnings
+            .iter()
+            .any(|w| w.contains("cannot be pinned")));
+        assert!(report
+            .warnings
+            .iter()
+            .any(|w| w.contains("cannot declare traits")));
+        assert!(report
+            .warnings
+            .iter()
+            .any(|w| w.contains("exactly one repos")));
+
+        let entries = core_db
+            .list_knowledge_entries(None, None, None, 10)
+            .unwrap();
+        assert_eq!(entries.len(), 1);
+        let entry = &entries[0];
+        assert_eq!(entry.scope, "app");
+        assert_eq!(entry.scope_id.as_deref(), Some("billing-api"));
+        assert_eq!(entry.trust_tier, "advisory");
+        assert_eq!(entry.authority_level, "workaround");
+        assert!(entry.trigger_traits.is_empty());
+        assert_eq!(
+            entry.expires_at,
+            Some(parse_date_ms("2026-12-10").unwrap() + WORKAROUND_TTL_MS)
+        );
+    }
+
+    #[test]
+    fn metadata_only_edit_counts_as_skipped_manual_override() {
+        let dir = tempdir().unwrap();
+        let lessons = dir.path().join("lessons.md");
+        std::fs::write(
+            &lessons,
+            "- Meta lesson (seen: 1, last: 2026-12-01, verified: t1)\n",
+        )
+        .unwrap();
+        let core_db = CoreDb::open_in_memory().unwrap();
+        let index_db = IndexDb::open_in_memory().unwrap();
+        sync_ledger(&core_db, &index_db, dir.path(), 1_000).unwrap();
+        let original = core_db
+            .list_knowledge_entries(None, None, None, 10)
+            .unwrap()
+            .remove(0);
+        assert!(core_db.delete_knowledge_entry(&original.id, true).unwrap());
+        let locked = NewKnowledgeEntryInput {
+            id: original.id.clone(),
+            scope: original.scope.clone(),
+            scope_id: original.scope_id.clone(),
+            kind: original.kind.clone(),
+            status: original.status.clone(),
+            trust_tier: original.trust_tier.clone(),
+            title: "HUMAN OVERRIDE".into(),
+            body: original.body.clone(),
+            applies_when: None,
+            failure_boundary: None,
+            provenance_json: original.provenance_json.clone(),
+            evidence_status: original.evidence_status.clone(),
+            evidence_ref: original.evidence_ref.clone(),
+            conflict_with: None,
+            manual_override: true,
+            expires_at: original.expires_at,
+            now_ms: 1_000,
+            source_file: original.source_file.clone(),
+            source_hash: original.source_hash.clone(),
+            trigger_traits: original.trigger_traits.clone(),
+            authority_level: original.authority_level.clone(),
+            superseded_by: None,
+            invalidates_when: None,
+            last_verified_at: original.last_verified_at,
+        };
+        core_db.insert_knowledge_entry(&locked).unwrap();
+
+        std::fs::write(
+            &lessons,
+            "- Meta lesson (seen: 2, last: 2026-12-02, verified: t1)\n",
+        )
+        .unwrap();
+        let report = sync_ledger(&core_db, &index_db, dir.path(), 2_000).unwrap();
+        assert_eq!(report.entries_skipped_manual_override, 1);
+        let after = core_db.get_knowledge_entry(&original.id).unwrap().unwrap();
+        assert_eq!(after.title, "HUMAN OVERRIDE");
+        assert!(after.manual_override);
+    }
+
+    #[test]
+    fn locked_write_does_not_sweep_unrelated_staged_files() {
+        let dir = tempdir().unwrap();
+        let ledger = dir.path();
+        init_git(ledger);
+        std::fs::write(ledger.join("lessons.md"), "# Lessons\n\n").unwrap();
+        std::fs::write(ledger.join("other.md"), "v1\n").unwrap();
+        git(ledger, &["add", "-A"]);
+        git(ledger, &["commit", "-m", "init"]);
+        std::fs::write(ledger.join("other.md"), "v2\n").unwrap();
+        git(ledger, &["add", "other.md"]);
+
+        let self_writes = SelfWriteRegistry::new();
+        let receipt = append_lesson_locked(
+            ledger,
+            &self_writes,
+            "Committed alone",
+            "seen: 1, last: 2026-12-21",
+            "orca: add lesson",
+        )
+        .unwrap();
+        assert!(receipt.commit_sha.is_some());
+
+        let names = git_output(ledger, &["show", "--name-only", "--pretty=", "HEAD"]);
+        assert!(names.lines().any(|line| line.trim() == "lessons.md"));
+        assert!(!names.lines().any(|line| line.trim() == "other.md"));
+        let staged = git_output(ledger, &["diff", "--cached", "--name-only"]);
+        assert!(staged.lines().any(|line| line.trim() == "other.md"));
+    }
+
+    #[test]
+    fn write_atomic_cleans_temp_file_when_rename_fails() {
+        let dir = tempdir().unwrap();
+        let target = dir.path().join("target");
+        std::fs::create_dir_all(&target).unwrap();
+        let err = write_atomic(&target, "x").unwrap_err();
+        assert!(err.contains("rename"), "err: {err}");
+        let leaked: Vec<String> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with(".target.tmp."))
+            .collect();
+        assert!(leaked.is_empty(), "leaked: {leaked:?}");
     }
 
     #[test]

@@ -77,6 +77,7 @@ async fn main() -> Result<()> {
         uuid::Uuid::new_v4().simple()
     )
     .into_bytes();
+    let ledger_dir = ledger::resolve_ledger_dir();
 
     let state = Arc::new(DaemonState {
         endpoint,
@@ -92,6 +93,7 @@ async fn main() -> Result<()> {
         brain_observers: Mutex::new(HashMap::new()),
         watchers: WorktreeWatcherRegistry::new(),
         self_writes: Arc::new(SelfWriteRegistry::new()),
+        ledger_dir: ledger_dir.clone(),
         hmac_secret,
         shutdown: Arc::new(Notify::new()),
     });
@@ -144,7 +146,7 @@ async fn main() -> Result<()> {
 
     // Start watching the human-owned wiki ledger for external Markdown edits.
     ledger::start_ledger_watcher(
-        ledger::resolve_ledger_dir(),
+        ledger_dir,
         core_db_path,
         index_db_path,
         Arc::clone(&state.self_writes),

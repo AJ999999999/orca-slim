@@ -618,11 +618,20 @@ fn resolve_app_tier(state: &DaemonState, project_id: Option<&str>, item: &WorkIt
 }
 
 fn overall_evidence_status(checks: &[EvalCheck]) -> String {
-    let verified = checks
+    let eval_checks: Vec<&EvalCheck> = checks
+        .iter()
+        .filter(|c| !matches!(c.name.as_str(), "writer_turn_completed" | "non_empty_output"))
+        .collect();
+    let pool: Vec<&EvalCheck> = if eval_checks.is_empty() {
+        checks.iter().collect()
+    } else {
+        eval_checks
+    };
+    let verified = pool
         .iter()
         .filter(|c| c.evidence_status == "verified")
         .count();
-    let not_verified = checks
+    let not_verified = pool
         .iter()
         .filter(|c| c.evidence_status == "not_verified")
         .count();
@@ -635,13 +644,69 @@ fn overall_evidence_status(checks: &[EvalCheck]) -> String {
     }
 }
 
+fn looks_like_uuid(token: &str) -> bool {
+    let parts: Vec<&str> = token.split('-').collect();
+    parts.len() == 5
+        && [8usize, 4, 4, 4, 12]
+            .iter()
+            .zip(parts.iter())
+            .all(|(len, part)| {
+                part.len() == *len && part.chars().all(|c| c.is_ascii_hexdigit())
+            })
+}
+
+fn normalize_signature_token(token: &str) -> String {
+    if let Some(idx) = token.find(".tmp.") {
+        return format!("{}<tmp>", &token[..idx + 5]);
+    }
+    if looks_like_uuid(token) {
+        return "<uuid>".into();
+    }
+    let mut out = String::new();
+    let mut run = String::new();
+    let flush_run = |run: &mut String, out: &mut String| {
+        if run.len() >= 8
+            && run.chars().any(|c| c.is_ascii_digit())
+            && run.chars().all(|c| c.is_ascii_hexdigit())
+        {
+            out.push_str("<hex>");
+        } else {
+            out.push_str(run);
+        }
+        run.clear();
+    };
+    for ch in token.chars() {
+        if ch.is_ascii_hexdigit() {
+            run.push(ch);
+        } else {
+            flush_run(&mut run, &mut out);
+            out.push(ch);
+        }
+    }
+    flush_run(&mut run, &mut out);
+    let mut masked = String::new();
+    let mut prev_digit = false;
+    for ch in out.chars() {
+        if ch.is_ascii_digit() {
+            if !prev_digit {
+                masked.push('#');
+            }
+            prev_digit = true;
+        } else {
+            prev_digit = false;
+            masked.push(ch);
+        }
+    }
+    masked
+}
+
 fn normalize_signature(raw: &str) -> String {
-    let lowered = raw.to_ascii_lowercase();
-    let no_digits: String = lowered
-        .chars()
-        .map(|c| if c.is_ascii_digit() { '#' } else { c })
-        .collect();
-    no_digits.split_whitespace().collect::<Vec<_>>().join(" ")
+    let lowered = raw.to_ascii_lowercase().replace('\\', "/");
+    lowered
+        .split_whitespace()
+        .map(normalize_signature_token)
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 fn failure_signature_of_checks(checks: &[EvalCheck]) -> Option<String> {
@@ -1363,6 +1428,7 @@ mod tests {
             brain_observers: Mutex::new(HashMap::new()),
             watchers: WorktreeWatcherRegistry::new(),
             self_writes: Arc::new(SelfWriteRegistry::new()),
+            ledger_dir: crate::ledger::resolve_ledger_dir(),
             hmac_secret: b"secret".to_vec(),
             shutdown: Arc::new(Notify::new()),
         })
@@ -1820,6 +1886,20 @@ review_pipeline:
     fn read_eval_report(runs_root: &Path, item_id: &str) -> EvalReport {
         let bytes = std::fs::read(runs_root.join(item_id).join("eval_report.json")).unwrap();
         serde_json::from_slice(&bytes).unwrap()
+    }
+
+    #[test]
+    fn failure_signature_normalizes_noisy_tool_output() {
+        let first = normalize_signature(
+            "ruff:C:\\temp\\.tmp.Ab12Cd34\\file.py failed at 2026-12-21T08:17:24Z uuid 550e8400-e29b-41d4-a716-446655440000 duration 42ms hash deadbeef12",
+        );
+        let second = normalize_signature(
+            "ruff:C:\\temp\\.tmp.Zz98Yy76\\file.py failed at 2026-12-22T11:02:59Z uuid 123e4567-e89b-12d3-a456-426614174000 duration 517ms hash a1b2c3d4e5",
+        );
+        assert_eq!(first, second);
+
+        let different = normalize_signature("ruff:C:\\temp\\.tmp.Zz98Yy76\\file.py missing import");
+        assert_ne!(first, different);
     }
 
     #[tokio::test]

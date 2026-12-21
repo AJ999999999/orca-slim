@@ -83,18 +83,9 @@ fn is_doc_file(path: &str) -> bool {
 }
 
 fn is_planned_target(path: &str, planned_files: &[String]) -> bool {
-    if planned_files
+    planned_files
         .iter()
         .any(|planned| normalize_rel(planned) == path)
-    {
-        return true;
-    }
-    let name = path.rsplit('/').next().unwrap_or(path);
-    let lower = name.to_ascii_lowercase();
-    has_auth_token(name)
-        || lower.ends_with(".proto")
-        || lower.ends_with(".graphql")
-        || lower.contains("openapi")
 }
 
 fn inventory_spillover(ctx: &CircuitBreakerContext<'_>) -> Option<CircuitBreakerTrip> {
@@ -249,6 +240,27 @@ mod tests {
         )
         .unwrap();
         assert!(evaluate(&ctx).is_none());
+    }
+
+    #[test]
+    fn auth_named_caller_outside_planned_and_census_trips_inventory_spillover() {
+        let dir = tempdir().unwrap();
+        let changed = strings(&["src/auth/service.py", "src/auth/oauth_callback.py"]);
+        let planned = strings(&["src/auth/service.py"]);
+        std::fs::write(
+            dir.path().join("inventory.json"),
+            r#"{"callers":[{"path":"src/auth/caller_a.py"}]}"#,
+        )
+        .unwrap();
+        let ctx = CircuitBreakerContext {
+            run_dir: dir.path(),
+            app_tier: "A",
+            planned_files: &planned,
+            changed_files: &changed,
+        };
+        let trip = evaluate(&ctx).expect("auth-named caller outside census should trip");
+        assert_eq!(trip.breaker, "inventory_spillover");
+        assert!(trip.detail.contains("src/auth/oauth_callback.py"));
     }
 
     #[test]

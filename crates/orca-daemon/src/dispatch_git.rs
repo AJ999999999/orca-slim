@@ -718,6 +718,7 @@ mod tests {
             brain_observers: Mutex::new(HashMap::new()),
             watchers: WorktreeWatcherRegistry::new(),
             self_writes: Arc::new(orca_workspace::fs_ops::SelfWriteRegistry::new()),
+            ledger_dir: crate::ledger::resolve_ledger_dir(),
             hmac_secret: b"secret".to_vec(),
             shutdown: Arc::new(Notify::new()),
         });

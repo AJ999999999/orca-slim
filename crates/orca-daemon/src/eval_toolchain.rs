@@ -8,14 +8,35 @@ use std::time::{Duration, Instant};
 const TOOL_TIMEOUT: Duration = Duration::from_secs(120);
 const DETAIL_TAIL_CHARS: usize = 800;
 const ASSERTION_MARKERS: &[&str] = &[
-    "assert",
     "expect(",
     "xctassert",
     "t.error",
     "t.fatal",
     "require.",
-    "should",
 ];
+
+fn has_word(haystack: &str, needle: &str) -> bool {
+    let mut start = 0;
+    while let Some(idx) = haystack[start..].find(needle) {
+        let abs = start + idx;
+        let before_ok = abs == 0
+            || !haystack[..abs]
+                .chars()
+                .next_back()
+                .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
+        let end = abs + needle.len();
+        let after_ok = end == haystack.len()
+            || !haystack[end..]
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
+        if before_ok && after_ok {
+            return true;
+        }
+        start = abs + needle.len();
+    }
+    false
+}
 const SKIP_MARKERS: &[&str] = &[
     ".skip(",
     ".skip ",
@@ -53,6 +74,8 @@ fn normalize_rel(path: &str) -> String {
 
 fn run_git(cwd: &Path, args: &[&str]) -> Option<String> {
     let out = Command::new("git")
+        .arg("-c")
+        .arg("core.quotepath=false")
         .arg("-C")
         .arg(cwd)
         .args(args)
@@ -143,12 +166,29 @@ pub(crate) fn is_test_file(path: &str) -> bool {
 
 fn count_assertions(text: &str) -> usize {
     text.lines()
+        .filter(|line| {
+            let trimmed = line.trim_start();
+            !(trimmed.starts_with("//") || trimmed.starts_with('#') || trimmed.starts_with('*'))
+        })
         .map(|line| {
             let lowered = line.to_ascii_lowercase();
-            ASSERTION_MARKERS
+            let mut count = ASSERTION_MARKERS
                 .iter()
                 .filter(|marker| lowered.contains(**marker))
-                .count()
+                .count();
+            if has_word(&lowered, "assert")
+                || lowered.contains("assert_")
+                || lowered.contains(".assert")
+                || lowered.contains("debug_assert")
+            {
+                count += 1;
+            }
+            if has_word(&lowered, "should")
+                && (lowered.contains(".should") || lowered.contains("should("))
+            {
+                count += 1;
+            }
+            count
         })
         .sum()
 }
@@ -243,6 +283,19 @@ fn is_js_ts(path: &str) -> bool {
 fn is_dockerfile(path: &str) -> bool {
     let name = path.rsplit('/').next().unwrap_or(path).to_ascii_lowercase();
     name == "dockerfile" || name.ends_with(".dockerfile")
+}
+
+fn is_iac_file(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    let name = lower.rsplit('/').next().unwrap_or(&lower);
+    is_dockerfile(&lower)
+        || lower == ".gitlab-ci.yml"
+        || lower.ends_with("/.gitlab-ci.yml")
+        || name == "chart.yaml"
+        || name == "kustomization.yaml"
+        || lower.starts_with("openshift/")
+        || lower.starts_with("k8s/")
+        || lower.starts_with("templates/")
 }
 
 fn tool_path(tool: &str) -> Option<PathBuf> {
@@ -381,25 +434,30 @@ fn run_tool_check(name: &str, tool: &str, args: &[String], cwd: &Path) -> EvalCh
 }
 
 pub fn run_deterministic_checks(cwd: &Path, changed: &[String]) -> Vec<EvalCheck> {
-    if changed.is_empty() {
+    let existing: Vec<String> = changed
+        .iter()
+        .filter(|p| cwd.join(p).is_file())
+        .cloned()
+        .collect();
+    if existing.is_empty() {
         return vec![eval_check(
             "deterministic_toolchain",
             true,
             "not_verified",
-            Some("no changed files detected; no deterministic checks executed".into()),
+            Some("no existing changed files detected; no deterministic checks executed".into()),
             0,
         )];
     }
     let mut checks = Vec::new();
 
-    let js_files: Vec<String> = changed.iter().filter(|p| is_js_ts(p)).cloned().collect();
+    let js_files: Vec<String> = existing.iter().filter(|p| is_js_ts(p)).cloned().collect();
     if !js_files.is_empty() {
         let mut args = vec!["--type-aware".to_string()];
         args.extend(js_files);
         checks.push(run_tool_check("oxlint", "oxlint", &args, cwd));
     }
 
-    let py_files: Vec<String> = changed
+    let py_files: Vec<String> = existing
         .iter()
         .filter(|p| p.to_ascii_lowercase().ends_with(".py"))
         .cloned()
@@ -413,7 +471,7 @@ pub fn run_deterministic_checks(cwd: &Path, changed: &[String]) -> Vec<EvalCheck
         checks.push(run_tool_check("ty", "ty", &ty_args, cwd));
     }
 
-    let cs_files: Vec<String> = changed
+    let cs_files: Vec<String> = existing
         .iter()
         .filter(|p| p.to_ascii_lowercase().ends_with(".cs"))
         .cloned()
@@ -429,11 +487,11 @@ pub fn run_deterministic_checks(cwd: &Path, changed: &[String]) -> Vec<EvalCheck
 
     if cwd.join("sgconfig.yml").is_file() || cwd.join("sgconfig.yaml").is_file() {
         let mut args = vec!["scan".to_string()];
-        args.extend(changed.iter().cloned());
+        args.extend(existing.iter().cloned());
         checks.push(run_tool_check("ast_grep", "ast-grep", &args, cwd));
     }
 
-    let docker_files: Vec<String> = changed
+    let docker_files: Vec<String> = existing
         .iter()
         .filter(|p| is_dockerfile(p))
         .cloned()
@@ -442,7 +500,7 @@ pub fn run_deterministic_checks(cwd: &Path, changed: &[String]) -> Vec<EvalCheck
         checks.push(run_tool_check("hadolint", "hadolint", &docker_files, cwd));
     }
 
-    if changed.iter().any(|p| {
+    if existing.iter().any(|p| {
         let lower = p.to_ascii_lowercase();
         lower == ".gitlab-ci.yml" || lower.ends_with("/.gitlab-ci.yml")
     }) {
@@ -454,7 +512,7 @@ pub fn run_deterministic_checks(cwd: &Path, changed: &[String]) -> Vec<EvalCheck
         ));
     }
 
-    if changed.iter().any(|p| {
+    if existing.iter().any(|p| {
         let lower = p.to_ascii_lowercase();
         lower == "chart.yaml" || lower.ends_with("/chart.yaml")
     }) {
@@ -464,6 +522,21 @@ pub fn run_deterministic_checks(cwd: &Path, changed: &[String]) -> Vec<EvalCheck
             &["template".into(), ".".into()],
             cwd,
         ));
+    }
+
+    let iac_files: Vec<String> = existing
+        .iter()
+        .filter(|p| is_iac_file(p))
+        .cloned()
+        .collect();
+    if !iac_files.is_empty() {
+        let mut args = vec![
+            "config".to_string(),
+            "--exit-code".to_string(),
+            "1".to_string(),
+        ];
+        args.extend(iac_files);
+        checks.push(run_tool_check("trivy_config", "trivy", &args, cwd));
     }
 
     if checks.is_empty() {
@@ -511,6 +584,49 @@ mod tests {
         let check = run_command_check("failing_tool", &bin, &args, dir.path());
         assert!(!check.passed);
         assert_eq!(check.evidence_status, "verified");
+    }
+
+    #[test]
+    fn assertion_counter_ignores_prose_and_counts_real_assertions() {
+        let text = "\
+// assert not a real assertion in a comment
+# assert also a comment
+* assert bullet comment
+let should_retry = true;
+let assertion_helper = 1;
+assert x == 1
+self.assertEqual(1, 1)
+self.assertRaises(ValueError, fn)
+debug_assert!(x > 0);
+assert_eq!(a, b);
+expect(page).to_have_title(\"x\");
+value.should(equal(1));
+";
+        assert_eq!(count_assertions(text), 7);
+    }
+
+    #[test]
+    fn deleted_files_are_not_passed_to_deterministic_checks() {
+        let dir = tempdir().unwrap();
+        let checks = run_deterministic_checks(dir.path(), &["deleted.py".to_string()]);
+        assert_eq!(checks.len(), 1);
+        assert_eq!(checks[0].name, "deterministic_toolchain");
+        assert_eq!(checks[0].evidence_status, "not_verified");
+        assert!(checks[0]
+            .detail
+            .as_deref()
+            .unwrap_or("")
+            .contains("no existing changed files"));
+    }
+
+    #[test]
+    fn iac_changes_select_glab_and_trivy_checks() {
+        let dir = tempdir().unwrap();
+        std::fs::write(dir.path().join(".gitlab-ci.yml"), "stages: [test]\n").unwrap();
+        let checks = run_deterministic_checks(dir.path(), &[".gitlab-ci.yml".to_string()]);
+        let names: Vec<&str> = checks.iter().map(|c| c.name.as_str()).collect();
+        assert!(names.contains(&"glab_ci_lint"), "names: {names:?}");
+        assert!(names.contains(&"trivy_config"), "names: {names:?}");
     }
 
     #[test]

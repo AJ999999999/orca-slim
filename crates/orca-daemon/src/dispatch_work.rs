@@ -1442,20 +1442,11 @@ fn handle_state_card_upsert(
     serde_json::to_value(saved).map_err(internal)
 }
 
-fn resolve_ledger_dir_param(params: &Value) -> std::path::PathBuf {
-    params
-        .get("ledger_dir")
-        .and_then(Value::as_str)
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(crate::ledger::resolve_ledger_dir)
-}
-
-fn handle_ledger_sync(state: &Arc<DaemonState>, params: &Value) -> Result<Value, (i32, String)> {
-    let ledger_dir = resolve_ledger_dir_param(params);
+fn handle_ledger_sync(state: &Arc<DaemonState>, _params: &Value) -> Result<Value, (i32, String)> {
     let report = crate::ledger::sync_ledger(
         &state.core_db,
         &state.index_db,
-        &ledger_dir,
+        &state.ledger_dir,
         Utc::now().timestamp_millis(),
     )
     .map_err(|err| (-32000, err))?;
@@ -1464,9 +1455,9 @@ fn handle_ledger_sync(state: &Arc<DaemonState>, params: &Value) -> Result<Value,
 
 fn handle_ledger_export_phase1(
     state: &Arc<DaemonState>,
-    params: &Value,
+    _params: &Value,
 ) -> Result<Value, (i32, String)> {
-    let ledger_dir = resolve_ledger_dir_param(params);
+    let ledger_dir = &state.ledger_dir;
     if !ledger_dir.is_dir() {
         return Err((
             -32004,
@@ -1475,7 +1466,7 @@ fn handle_ledger_export_phase1(
     }
     let exported = crate::ledger::export_phase1_entries_to_proposals(
         &state.core_db,
-        &ledger_dir,
+        ledger_dir,
         &state.self_writes,
     )
     .map_err(|err| (-32000, err))?;
@@ -1633,6 +1624,7 @@ mod tests {
             brain_observers: Mutex::new(HashMap::new()),
             watchers: WorktreeWatcherRegistry::new(),
             self_writes: Arc::new(SelfWriteRegistry::new()),
+            ledger_dir: dir.join("ledger"),
             hmac_secret: b"secret".to_vec(),
             shutdown: Arc::new(Notify::new()),
         })
@@ -2322,6 +2314,8 @@ mod tests {
         let dir = tempdir().unwrap();
         let ledger = dir.path().join("ledger");
         std::fs::create_dir_all(&ledger).unwrap();
+        let other = dir.path().join("other");
+        std::fs::create_dir_all(&other).unwrap();
         std::fs::write(
             ledger.join("lessons.md"),
             "- Ledger RPC lesson (seen: 1, last: 2026-12-01, verified: rpc)\n",
@@ -2365,7 +2359,7 @@ mod tests {
         let exported = try_handle_work_with_roots(
             &state,
             "ledger.export_phase1",
-            json!({ "ledger_dir": ledger }),
+            json!({ "ledger_dir": other }),
             &config_root,
             &runs_root,
             &evals_root,
@@ -2377,11 +2371,12 @@ mod tests {
         assert!(std::fs::read_to_string(ledger.join("proposals.md"))
             .unwrap()
             .contains("[export:kn-rpc-legacy]"));
+        assert!(!other.join("proposals.md").exists());
 
         let report = try_handle_work_with_roots(
             &state,
             "ledger.sync",
-            json!({ "ledger_dir": ledger }),
+            json!({ "ledger_dir": other }),
             &config_root,
             &runs_root,
             &evals_root,

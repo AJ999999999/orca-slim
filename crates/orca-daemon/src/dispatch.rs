@@ -44,6 +44,7 @@ pub struct DaemonState {
     pub brain_observers: Mutex<HashMap<String, AgyBrainObserver>>,
     pub watchers: WorktreeWatcherRegistry,
     pub self_writes: Arc<SelfWriteRegistry>,
+    pub ledger_dir: PathBuf,
     pub hmac_secret: Vec<u8>,
     pub shutdown: Arc<Notify>,
 }
