@@ -789,6 +789,12 @@ impl IndexDb {
         Ok(())
     }
 
+    pub fn delete_knowledge_fts(&self, id: &str) -> StorageResult<()> {
+        let conn = self.conn.lock().expect("index db lock poisoned");
+        conn.execute("DELETE FROM knowledge_index WHERE id = ?1", params![id])?;
+        Ok(())
+    }
+
     fn search_knowledge_fts_raw(
         &self,
         fts_query: &str,

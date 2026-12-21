@@ -493,6 +493,154 @@ impl CoreDb {
         Ok(conn.query_row(&sql, params![input.id], map_knowledge_row)?)
     }
 
+    /// Upserts a synced ledger entry while preserving runtime telemetry and manual overrides.
+    pub fn upsert_ledger_knowledge_entry(
+        &self,
+        input: &NewKnowledgeEntryInput,
+        is_human: bool,
+    ) -> StorageResult<KnowledgeEntryRecord> {
+        self.assert_active()?;
+        let sql_get = format!("SELECT {KNOWLEDGE_COLS} FROM knowledge_entries WHERE id = ?1");
+        let conn = self.lock_conn();
+        let existing: Option<KnowledgeEntryRecord> = conn
+            .query_row(&sql_get, params![input.id], map_knowledge_row)
+            .optional()?;
+        let effective_trust = if input.status == "candidate" {
+            "advisory"
+        } else {
+            input.trust_tier.as_str()
+        };
+        let traits_json = serde_json::to_string(&input.trigger_traits)?;
+        if let Some(existing) = existing {
+            if existing.manual_override && !is_human {
+                return Ok(existing);
+            }
+            conn.execute(
+                "UPDATE knowledge_entries
+                   SET scope = ?2,
+                       scope_id = ?3,
+                       kind = ?4,
+                       status = ?5,
+                       trust_tier = ?6,
+                       title = ?7,
+                       body = ?8,
+                       applies_when = ?9,
+                       failure_boundary = ?10,
+                       provenance_json = ?11,
+                       evidence_status = ?12,
+                       evidence_ref = ?13,
+                       conflict_with = ?14,
+                       expires_at = ?15,
+                       updated_at = ?16,
+                       source_file = ?17,
+                       source_hash = ?18,
+                       trigger_traits_json = ?19,
+                       authority_level = ?20,
+                       superseded_by = ?21,
+                       invalidates_when = ?22,
+                       last_verified_at = ?23
+                 WHERE id = ?1",
+                params![
+                    input.id,
+                    input.scope,
+                    input.scope_id,
+                    input.kind,
+                    input.status,
+                    effective_trust,
+                    input.title,
+                    input.body,
+                    input.applies_when,
+                    input.failure_boundary,
+                    input.provenance_json,
+                    input.evidence_status,
+                    input.evidence_ref,
+                    input.conflict_with,
+                    input.expires_at,
+                    input.now_ms,
+                    input.source_file,
+                    input.source_hash,
+                    traits_json,
+                    input.authority_level,
+                    input.superseded_by,
+                    input.invalidates_when,
+                    input.last_verified_at,
+                ],
+            )?;
+        } else {
+            conn.execute(
+                "INSERT INTO knowledge_entries
+                   (id, scope, scope_id, kind, status, trust_tier, title, body,
+                    applies_when, failure_boundary, provenance_json, evidence_status, evidence_ref,
+                    conflict_with, manual_override, expires_at, created_at, updated_at,
+                    source_file, source_hash, trigger_traits_json, authority_level, superseded_by,
+                    invalidates_when, last_verified_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?17,
+                         ?18, ?19, ?20, ?21, ?22, ?23, ?24)",
+                params![
+                    input.id,
+                    input.scope,
+                    input.scope_id,
+                    input.kind,
+                    input.status,
+                    effective_trust,
+                    input.title,
+                    input.body,
+                    input.applies_when,
+                    input.failure_boundary,
+                    input.provenance_json,
+                    input.evidence_status,
+                    input.evidence_ref,
+                    input.conflict_with,
+                    if input.manual_override { 1 } else { 0 },
+                    input.expires_at,
+                    input.now_ms,
+                    input.source_file,
+                    input.source_hash,
+                    traits_json,
+                    input.authority_level,
+                    input.superseded_by,
+                    input.invalidates_when,
+                    input.last_verified_at,
+                ],
+            )?;
+        }
+        Ok(conn.query_row(&sql_get, params![input.id], map_knowledge_row)?)
+    }
+
+    pub fn delete_knowledge_entry(&self, id: &str, is_human: bool) -> StorageResult<bool> {
+        self.assert_active()?;
+        let conn = self.lock_conn();
+        let sql_get = format!("SELECT {KNOWLEDGE_COLS} FROM knowledge_entries WHERE id = ?1");
+        let existing = conn
+            .query_row(&sql_get, params![id], map_knowledge_row)
+            .optional()?;
+        let Some(existing) = existing else {
+            return Ok(false);
+        };
+        if existing.manual_override && !is_human {
+            return Err(StorageError::Forbidden(format!(
+                "knowledge_entry {id} has manual_override enabled and cannot be deleted automatically"
+            )));
+        }
+        conn.execute("DELETE FROM knowledge_entries WHERE id = ?1", params![id])?;
+        Ok(true)
+    }
+
+    pub fn list_knowledge_entries_by_source(
+        &self,
+        source_file: &str,
+    ) -> StorageResult<Vec<KnowledgeEntryRecord>> {
+        let conn = self.lock_conn();
+        let sql = format!(
+            "SELECT {KNOWLEDGE_COLS} FROM knowledge_entries WHERE source_file = ?1 ORDER BY id ASC"
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt
+            .query_map(params![source_file], map_knowledge_row)?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
     pub fn get_knowledge_entry(&self, id: &str) -> StorageResult<Option<KnowledgeEntryRecord>> {
         let conn = self.lock_conn();
         let sql = format!("SELECT {KNOWLEDGE_COLS} FROM knowledge_entries WHERE id = ?1");
@@ -1220,6 +1368,74 @@ mod tests {
         assert_eq!(again.authority_level, "global_standard");
         assert_eq!(again.trigger_traits, vec!["dotnet-core".to_string()]);
         assert_eq!(again.last_verified_at, Some(now));
+    }
+
+    #[test]
+    fn ledger_upsert_preserves_telemetry_and_respects_manual_override() {
+        let db = CoreDb::open_in_memory().unwrap();
+        let now = 1_700_000_000_000;
+        let base = NewKnowledgeEntryInput {
+            id: "kn-ldg-test".into(),
+            scope: "global".into(),
+            scope_id: None,
+            kind: "pattern".into(),
+            status: "active".into(),
+            trust_tier: "advisory".into(),
+            title: "Lesson v1".into(),
+            body: "Body v1".into(),
+            applies_when: None,
+            failure_boundary: None,
+            provenance_json: "{}".into(),
+            evidence_status: "verified".into(),
+            evidence_ref: Some("t1".into()),
+            conflict_with: None,
+            manual_override: false,
+            expires_at: None,
+            now_ms: now,
+            source_file: Some("lessons.md".into()),
+            source_hash: Some("hash-v1".into()),
+            trigger_traits: vec![],
+            authority_level: "global_standard".into(),
+            superseded_by: None,
+            invalidates_when: None,
+            last_verified_at: Some(now),
+        };
+        db.upsert_ledger_knowledge_entry(&base, false).unwrap();
+        db.record_knowledge_citation("kn-ldg-test", "billing-api", now + 1)
+            .unwrap();
+
+        let mut changed = base.clone();
+        changed.title = "Lesson v2".into();
+        changed.body = "Body v2".into();
+        changed.source_hash = Some("hash-v2".into());
+        changed.now_ms = now + 2;
+        let updated = db.upsert_ledger_knowledge_entry(&changed, false).unwrap();
+        assert_eq!(updated.title, "Lesson v2");
+        assert_eq!(updated.source_hash.as_deref(), Some("hash-v2"));
+        assert_eq!(updated.citation_count, 1);
+        assert_eq!(updated.distinct_projects, vec!["billing-api".to_string()]);
+
+        let mut locked = changed.clone();
+        locked.id = "kn-ldg-locked".into();
+        locked.title = "Human locked".into();
+        locked.manual_override = true;
+        locked.source_hash = Some("hash-locked".into());
+        db.upsert_ledger_knowledge_entry(&locked, true).unwrap();
+
+        let mut automated = locked.clone();
+        automated.title = "BOT OVERWRITE".into();
+        automated.source_hash = Some("hash-overwrite".into());
+        let kept = db.upsert_ledger_knowledge_entry(&automated, false).unwrap();
+        assert_eq!(kept.title, "Human locked");
+        assert!(kept.manual_override);
+
+        assert!(db.delete_knowledge_entry("kn-ldg-locked", false).is_err());
+        assert!(db.delete_knowledge_entry("kn-ldg-locked", true).unwrap());
+        assert!(db.get_knowledge_entry("kn-ldg-locked").unwrap().is_none());
+
+        let by_source = db.list_knowledge_entries_by_source("lessons.md").unwrap();
+        assert_eq!(by_source.len(), 1);
+        assert_eq!(by_source[0].id, "kn-ldg-test");
     }
 
     #[test]

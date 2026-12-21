@@ -7,6 +7,7 @@ mod dispatch_mcp;
 mod dispatch_work;
 mod eval_toolchain;
 mod events;
+mod ledger;
 mod scheduler_loop;
 mod server;
 mod watchers;
@@ -64,8 +65,10 @@ async fn main() -> Result<()> {
     let endpoint = cli.endpoint.unwrap_or_else(default_rpc_endpoint);
 
     std::fs::create_dir_all(&data_dir)?;
-    let core_db = CoreDb::open(data_dir.join("orca-core.db"))?;
-    let index_db = IndexDb::open(data_dir.join("orca-index.db"))?;
+    let core_db_path = data_dir.join("orca-core.db");
+    let index_db_path = data_dir.join("orca-index.db");
+    let core_db = CoreDb::open(&core_db_path)?;
+    let index_db = IndexDb::open(&index_db_path)?;
     let pty_host = PtyHost::new(data_dir.join("scrollback"));
 
     let hmac_secret = format!(
@@ -138,6 +141,14 @@ async fn main() -> Result<()> {
             }
         }
     }
+
+    // Start watching the human-owned wiki ledger for external Markdown edits.
+    ledger::start_ledger_watcher(
+        ledger::resolve_ledger_dir(),
+        core_db_path,
+        index_db_path,
+        Arc::clone(&state.self_writes),
+    );
 
     server::run_rpc_server(state).await
 }

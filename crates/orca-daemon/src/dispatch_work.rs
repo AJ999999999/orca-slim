@@ -93,6 +93,8 @@ pub async fn try_handle_work_with_roots(
         "state_card.get" => Some(handle_state_card_get(state, &params)),
         "state_card.upsert" => Some(handle_state_card_upsert(state, &params)),
         "governance.metrics" => Some(handle_governance_metrics(state, &params)),
+        "ledger.sync" => Some(handle_ledger_sync(state, &params)),
+        "ledger.export_phase1" => Some(handle_ledger_export_phase1(state, &params)),
         _ => None,
     }
 }
@@ -1440,6 +1442,46 @@ fn handle_state_card_upsert(
     serde_json::to_value(saved).map_err(internal)
 }
 
+fn resolve_ledger_dir_param(params: &Value) -> std::path::PathBuf {
+    params
+        .get("ledger_dir")
+        .and_then(Value::as_str)
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(crate::ledger::resolve_ledger_dir)
+}
+
+fn handle_ledger_sync(state: &Arc<DaemonState>, params: &Value) -> Result<Value, (i32, String)> {
+    let ledger_dir = resolve_ledger_dir_param(params);
+    let report = crate::ledger::sync_ledger(
+        &state.core_db,
+        &state.index_db,
+        &ledger_dir,
+        Utc::now().timestamp_millis(),
+    )
+    .map_err(|err| (-32000, err))?;
+    serde_json::to_value(report).map_err(internal)
+}
+
+fn handle_ledger_export_phase1(
+    state: &Arc<DaemonState>,
+    params: &Value,
+) -> Result<Value, (i32, String)> {
+    let ledger_dir = resolve_ledger_dir_param(params);
+    if !ledger_dir.is_dir() {
+        return Err((
+            -32004,
+            format!("ledger directory not found: {}", ledger_dir.display()),
+        ));
+    }
+    let exported = crate::ledger::export_phase1_entries_to_proposals(
+        &state.core_db,
+        &ledger_dir,
+        &state.self_writes,
+    )
+    .map_err(|err| (-32000, err))?;
+    Ok(json!({ "exported": exported, "ledger_dir": ledger_dir }))
+}
+
 fn handle_governance_metrics(
     state: &Arc<DaemonState>,
     params: &Value,
@@ -2273,5 +2315,97 @@ mod tests {
         .unwrap()
         .unwrap_err();
         assert!(err.1.contains("invalid app_tier"));
+    }
+
+    #[tokio::test]
+    async fn ledger_rpc_syncs_markdown_and_exports_phase1_proposals() {
+        let dir = tempdir().unwrap();
+        let ledger = dir.path().join("ledger");
+        std::fs::create_dir_all(&ledger).unwrap();
+        std::fs::write(
+            ledger.join("lessons.md"),
+            "- Ledger RPC lesson (seen: 1, last: 2026-12-01, verified: rpc)\n",
+        )
+        .unwrap();
+        let state = test_state(dir.path());
+        let config_root = dir.path().join("cfg");
+        let runs_root = dir.path().join("runs");
+        let evals_root = dir.path().join("evals");
+
+        state
+            .core_db
+            .insert_knowledge_entry(&NewKnowledgeEntryInput {
+                id: "kn-rpc-legacy".into(),
+                scope: "global".into(),
+                scope_id: None,
+                kind: "pattern".into(),
+                status: "active".into(),
+                trust_tier: "advisory".into(),
+                title: "Legacy RPC knowledge".into(),
+                body: "Body".into(),
+                applies_when: None,
+                failure_boundary: None,
+                provenance_json: "{}".into(),
+                evidence_status: "verified".into(),
+                evidence_ref: None,
+                conflict_with: None,
+                manual_override: false,
+                expires_at: None,
+                now_ms: 1000,
+                source_file: None,
+                source_hash: None,
+                trigger_traits: vec![],
+                authority_level: "global_standard".into(),
+                superseded_by: None,
+                invalidates_when: None,
+                last_verified_at: None,
+            })
+            .unwrap();
+
+        let exported = try_handle_work_with_roots(
+            &state,
+            "ledger.export_phase1",
+            json!({ "ledger_dir": ledger }),
+            &config_root,
+            &runs_root,
+            &evals_root,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(exported["exported"], 1);
+        assert!(std::fs::read_to_string(ledger.join("proposals.md"))
+            .unwrap()
+            .contains("[export:kn-rpc-legacy]"));
+
+        let report = try_handle_work_with_roots(
+            &state,
+            "ledger.sync",
+            json!({ "ledger_dir": ledger }),
+            &config_root,
+            &runs_root,
+            &evals_root,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(report["files_scanned"], 1);
+        assert_eq!(report["entries_upserted"], 1);
+
+        let listed = try_handle_work_with_roots(
+            &state,
+            "knowledge.list",
+            json!({}),
+            &config_root,
+            &runs_root,
+            &evals_root,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let items = listed.as_array().unwrap();
+        assert!(items
+            .iter()
+            .any(|item| item["title"] == "Ledger RPC lesson"));
     }
 }
