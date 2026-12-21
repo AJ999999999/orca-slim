@@ -1,5 +1,11 @@
 import type { McpServerConfig } from '../rpc'
 
+export type WorkspaceMode = 'build' | 'triage' | 'fleet' | 'memory'
+export type BuildInspectorTab = 'diff' | 'editor'
+export type TriageTab = 'gates' | 'outbox' | 'queue'
+export type MemoryTab = 'rules' | 'vault' | 'briefings' | 'health'
+export type FleetOverviewTab = 'bots' | 'apps' | 'campaigns'
+
 export type RightPaneTab =
   | 'editor'
   | 'diff'

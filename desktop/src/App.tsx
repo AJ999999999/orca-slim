@@ -1,17 +1,21 @@
-import { useEffect } from 'react'
+import { Suspense, useEffect } from 'react'
 import { AgentChatPanel } from './components/AgentChatPanel'
 import { AcpModalHost } from './components/acp/AcpModalHost'
-import { CommandPalette } from './components/workbench/CommandPalette'
+import {
+  LazyCommandPalette,
+  LazySettingsModal,
+  scheduleIdlePrefetch,
+} from './components/workbench/lazyChunks'
 import { WorkbenchLayout } from './components/workbench/WorkbenchLayout'
-import { SettingsModal } from './components/settings/SettingsModal'
-import { registerCommands, useCommandRegistry } from './stores/commandRegistry'
 import { eventBus } from './events/eventBus'
 import { revealInExplorer } from './rpc'
+import { initAmbientSync, useAmbientStore } from './stores/ambientStore'
+import { initBotScorecardSync } from './stores/botScorecardStore'
+import { registerCommands, useCommandRegistry } from './stores/commandRegistry'
 import { useEditorStore } from './stores/editorStore'
 import { useGitStore } from './stores/gitStore'
 import { initLayoutBridgeSync, useLayoutStore } from './stores/layoutStore'
-import { initBotScorecardSync } from './stores/botScorecardStore'
-import { initReviewInboxSync } from './stores/reviewInboxStore'
+import { initReviewInboxSync, useReviewInboxStore } from './stores/reviewInboxStore'
 import { initSchedulerEventSync, useSchedulerStore } from './stores/schedulerStore'
 import { useTerminalStore } from './stores/terminalStore'
 import { initWorkspaceEventSync, useWorkspaceStore } from './stores/workspaceStore'
@@ -26,31 +30,96 @@ export function App() {
     refresh,
   } = useWorkspaceStore()
 
+  const commandPaletteOpen = useLayoutStore((s) => s.commandPaletteOpen)
+  const settingsOpen = useLayoutStore((s) => s.settingsOpen)
+
   const activeWorktree = worktrees.find((w) => w.id === activeWorktreeId) ?? null
 
   useEffect(() => {
+    // Wave 1 (Critical Path): workspace & daemon health + lightweight push subscriptions
     void refresh()
     const stopBridgeSync = initLayoutBridgeSync()
     const stopWorkspaceSync = initWorkspaceEventSync()
     const stopInboxSync = initReviewInboxSync()
     const stopBotSync = initBotScorecardSync()
     const stopSchedulerSync = initSchedulerEventSync()
-    void useSchedulerStore.getState().refreshMetrics()
+    const stopAmbientSync = initAmbientSync()
     const stopMenuSync = eventBus.subscribe('menu.command', ({ id }) => {
       void useCommandRegistry.getState().execute(id)
     })
+
+    // Wave 2 (Deferred Ambient Badges + Idle Chunk Prefetch): runs after first paint
+    const runWave2 = () => {
+      void useReviewInboxStore.getState().refreshListOnly()
+      void useSchedulerStore.getState().refreshMetrics()
+      void useAmbientStore.getState().refreshLightCounts()
+    }
+    const win = window as Window & {
+      requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number
+      cancelIdleCallback?: (id: number) => void
+    }
+    let cancelWave2: () => void
+    if (typeof win.requestIdleCallback === 'function') {
+      const id = win.requestIdleCallback(runWave2, { timeout: 900 })
+      cancelWave2 = () => win.cancelIdleCallback?.(id)
+    } else {
+      const timer = window.setTimeout(runWave2, 300)
+      cancelWave2 = () => window.clearTimeout(timer)
+    }
+
+    const cancelPrefetch = scheduleIdlePrefetch()
+
     return () => {
+      cancelWave2()
+      cancelPrefetch()
       stopBridgeSync()
       stopWorkspaceSync()
       stopInboxSync()
       stopBotSync()
       stopSchedulerSync()
+      stopAmbientSync()
       stopMenuSync()
     }
   }, [refresh])
 
   useEffect(() => {
     const unregister = registerCommands([
+      {
+        id: 'workspace.build',
+        title: 'Switch to Build Workspace',
+        subtitle: 'Agent chat, diffs, file editor & terminal dock',
+        category: 'Workspace',
+        shortcut: 'Ctrl+1',
+        keywords: ['build', 'chat', 'code', 'home', 'workspace'],
+        run: () => useLayoutStore.getState().setActiveWorkspace('build'),
+      },
+      {
+        id: 'workspace.triage',
+        title: 'Switch to Triage Workspace',
+        subtitle: 'Decision Gates, Action Outbox & Live Queue',
+        category: 'Workspace',
+        shortcut: 'Ctrl+2',
+        keywords: ['triage', 'inbox', 'outbox', 'review', 'decision', 'gate', 'queue'],
+        run: () => useLayoutStore.getState().openTriage(),
+      },
+      {
+        id: 'workspace.fleet',
+        title: 'Switch to Fleet Workspace',
+        subtitle: 'Standing bots, War Room, scorecards & campaigns',
+        category: 'Workspace',
+        shortcut: 'Ctrl+3',
+        keywords: ['fleet', 'bots', 'warroom', 'scorecard', 'apps', 'campaigns'],
+        run: () => useLayoutStore.getState().openFleet(),
+      },
+      {
+        id: 'workspace.memory',
+        title: 'Switch to Memory Workspace',
+        subtitle: 'Ledger rules, AI Vault, 9–5 briefings & Watchdog health',
+        category: 'Workspace',
+        shortcut: 'Ctrl+4',
+        keywords: ['memory', 'ledger', 'vault', 'briefings', 'watchdog', 'knowledge'],
+        run: () => useLayoutStore.getState().openMemory(),
+      },
       {
         id: 'workbench.toggleCommandPalette',
         title: 'Toggle Command Palette',
@@ -66,6 +135,22 @@ export function App() {
         shortcut: 'Ctrl+O',
         keywords: ['add', 'project', 'folder', 'explorer', 'repo'],
         run: () => useWorkspaceStore.getState().pickAndRegisterProject(),
+      },
+      {
+        id: 'workbench.newWorktree',
+        title: 'New Git Worktree...',
+        category: 'Workbench',
+        keywords: ['worktree', 'branch', 'create'],
+        when: () => Boolean(useWorkspaceStore.getState().activeProjectId),
+        run: () => useLayoutStore.getState().setWorktreeDialogMode('worktree'),
+      },
+      {
+        id: 'workbench.newTaskFolder',
+        title: 'New Multi-Repo TaskFolder...',
+        category: 'Workbench',
+        keywords: ['task', 'folder', 'multi-repo', 'create'],
+        when: () => Boolean(useWorkspaceStore.getState().activeProjectId),
+        run: () => useLayoutStore.getState().setWorktreeDialogMode('task_folder'),
       },
       {
         id: 'workbench.revealWorktree',
@@ -99,11 +184,11 @@ export function App() {
       },
       {
         id: 'workbench.toggleEditor',
-        title: 'Toggle File Editor',
+        title: 'Toggle File Editor Inspector',
         category: 'Editor',
         shortcut: 'Ctrl+Shift+E',
         keywords: ['editor', 'file', 'code', 'codemirror'],
-        run: () => useLayoutStore.getState().toggleRightPane('editor'),
+        run: () => useLayoutStore.getState().toggleBuildInspector('editor'),
       },
       {
         id: 'editor.saveActiveFile',
@@ -137,11 +222,11 @@ export function App() {
       },
       {
         id: 'workbench.toggleTerminal',
-        title: 'Toggle Terminal Panel',
+        title: 'Toggle Terminal Dock',
         category: 'Terminal',
         shortcut: 'Ctrl+`',
-        keywords: ['pty', 'shell', 'bottom'],
-        run: () => useLayoutStore.getState().toggleBottomPane(),
+        keywords: ['pty', 'shell', 'bottom', 'dock'],
+        run: () => useLayoutStore.getState().toggleTerminalDock(),
       },
       {
         id: 'workbench.newTerminal',
@@ -156,17 +241,18 @@ export function App() {
           const ws = useWorkspaceStore.getState()
           const wt = ws.worktrees.find((w) => w.id === ws.activeWorktreeId)
           if (!wt) return
-          useLayoutStore.getState().setBottomPaneOpen(true)
+          useLayoutStore.getState().setActiveWorkspace('build')
+          useLayoutStore.getState().setTerminalDockOpen(true)
           await useTerminalStore.getState().spawn(wt.path, wt.id)
         },
       },
       {
         id: 'workbench.toggleDiff',
-        title: 'Toggle Diff Viewer',
+        title: 'Toggle Diff Inspector',
         category: 'Git',
         shortcut: 'Ctrl+Shift+D',
         keywords: ['git', 'changes', 'status', 'review'],
-        run: () => useLayoutStore.getState().toggleRightPane('diff'),
+        run: () => useLayoutStore.getState().toggleBuildInspector('diff'),
       },
       {
         id: 'workbench.toggleDiffMode',
@@ -175,7 +261,7 @@ export function App() {
         keywords: ['shiki', 'codemirror', 'merge'],
         run: () => {
           const git = useGitStore.getState()
-          useLayoutStore.getState().setRightPaneTab('diff')
+          useLayoutStore.getState().openBuildInspector('diff')
           git.setViewMode(git.viewMode === 'unified' ? 'side-by-side' : 'unified')
         },
       },
@@ -185,47 +271,61 @@ export function App() {
         category: 'Git',
         keywords: ['branch', 'diff', 'base'],
         run: () => {
-          useLayoutStore.getState().setRightPaneTab('diff')
+          useLayoutStore.getState().openBuildInspector('diff')
           useGitStore.getState().setScope('branch')
         },
       },
       {
         id: 'workbench.toggleVault',
-        title: 'Toggle AI Vault & Insights',
-        category: 'Vault',
+        title: 'Open AI Vault & Insights',
+        category: 'Memory',
         shortcut: 'Ctrl+Shift+V',
-        keywords: ['search', 'fts5', 'insights', 'memory'],
-        run: () => useLayoutStore.getState().toggleRightPane('vault'),
+        keywords: ['search', 'fts5', 'insights', 'memory', 'vault'],
+        run: () => useLayoutStore.getState().openMemory('vault'),
+      },
+      {
+        id: 'workbench.openMemoryRules',
+        title: 'Open Ledger Rules & Memory',
+        category: 'Memory',
+        keywords: ['ledger', 'rules', 'knowledge', 'promote'],
+        run: () => useLayoutStore.getState().openMemory('rules'),
+      },
+      {
+        id: 'workbench.openWatchdogHealth',
+        title: 'Open Watchdog & Setup Health',
+        category: 'Memory',
+        keywords: ['watchdog', 'health', 'briefings', 'waivers'],
+        run: () => useLayoutStore.getState().openMemory('health'),
       },
       {
         id: 'workbench.toggleDecisionInbox',
-        title: 'Toggle Decision Inbox',
-        category: 'Review',
+        title: 'Open Decision Gates (Triage)',
+        category: 'Triage',
         shortcut: 'Ctrl+Shift+I',
         keywords: ['inbox', 'decision', 'gate', 'review', 'pack'],
-        run: () => useLayoutStore.getState().toggleRightPane('inbox'),
+        run: () => useLayoutStore.getState().openTriage('gates'),
       },
       {
-        id: 'workbench.toggleInboxExpanded',
-        title: 'Expand / Restore Decision Inbox Center-Stage',
-        category: 'Review',
-        keywords: ['expand', 'wide', 'inbox', 'review'],
-        run: () => useLayoutStore.getState().toggleInboxExpanded(),
-      },
-      {
-        id: 'workbench.toggleBotScorecard',
-        title: 'Toggle Bot Scorecard & Fleet',
-        category: 'Review',
-        shortcut: 'Ctrl+Shift+B',
-        keywords: ['bots', 'scorecard', 'eval', 'apps', 'campaigns'],
-        run: () => useLayoutStore.getState().toggleRightPane('scorecard'),
+        id: 'workbench.openActionOutbox',
+        title: 'Open Action Outbox (Triage)',
+        category: 'Triage',
+        keywords: ['outbox', 'approve', 'jira', 'mr', 'deploy'],
+        run: () => useLayoutStore.getState().openTriage('outbox'),
       },
       {
         id: 'workbench.toggleReviewQueue',
-        title: 'Toggle Review Queue & Pressure',
-        category: 'Workbench',
+        title: 'Open Live Queue & Pressure (Triage)',
+        category: 'Triage',
         keywords: ['review', 'queue', 'scheduler', 'wip', 'rho'],
-        run: () => useLayoutStore.getState().toggleRightPane('review'),
+        run: () => useLayoutStore.getState().openTriage('queue'),
+      },
+      {
+        id: 'workbench.toggleBotScorecard',
+        title: 'Open Bot Scorecard & Fleet',
+        category: 'Fleet',
+        shortcut: 'Ctrl+Shift+B',
+        keywords: ['bots', 'scorecard', 'eval', 'apps', 'campaigns'],
+        run: () => useLayoutStore.getState().openFleet('overview', 'bots'),
       },
       {
         id: 'workbench.openSettings',
@@ -266,33 +366,69 @@ export function App() {
       if (!mod) return
 
       const key = e.key.toLowerCase()
-      if (key === 'o' && !e.shiftKey && !e.altKey) {
-        e.preventDefault()
-        void useWorkspaceStore.getState().pickAndRegisterProject()
-      } else if (key === 'k' && !e.shiftKey && !e.altKey) {
-        e.preventDefault()
-        useLayoutStore.getState().toggleCommandPalette()
-      } else if (e.key === '`' && !e.shiftKey && !e.altKey) {
-        e.preventDefault()
-        useLayoutStore.getState().toggleBottomPane()
-      } else if (key === 'd' && e.shiftKey && !e.altKey) {
-        e.preventDefault()
-        useLayoutStore.getState().toggleRightPane('diff')
-      } else if (key === 'v' && e.shiftKey && !e.altKey) {
-        e.preventDefault()
-        useLayoutStore.getState().toggleRightPane('vault')
-      } else if (key === 'i' && e.shiftKey && !e.altKey) {
-        e.preventDefault()
-        useLayoutStore.getState().toggleRightPane('inbox')
-      } else if (key === 'b' && e.shiftKey && !e.altKey) {
-        e.preventDefault()
-        useLayoutStore.getState().toggleRightPane('scorecard')
-      } else if (key === 'b' && !e.shiftKey && !e.altKey) {
-        e.preventDefault()
-        useLayoutStore.getState().toggleSidebar()
-      } else if (e.key === ',' && !e.shiftKey && !e.altKey) {
-        e.preventDefault()
-        useLayoutStore.getState().openSettings()
+      if (!e.shiftKey && !e.altKey) {
+        if (key === '1') {
+          e.preventDefault()
+          useLayoutStore.getState().setActiveWorkspace('build')
+          return
+        }
+        if (key === '2') {
+          e.preventDefault()
+          useLayoutStore.getState().openTriage()
+          return
+        }
+        if (key === '3') {
+          e.preventDefault()
+          useLayoutStore.getState().openFleet()
+          return
+        }
+        if (key === '4') {
+          e.preventDefault()
+          useLayoutStore.getState().openMemory()
+          return
+        }
+        if (key === 'o') {
+          e.preventDefault()
+          void useWorkspaceStore.getState().pickAndRegisterProject()
+          return
+        }
+        if (key === 'k') {
+          e.preventDefault()
+          useLayoutStore.getState().toggleCommandPalette()
+          return
+        }
+        if (e.key === '`') {
+          e.preventDefault()
+          useLayoutStore.getState().toggleTerminalDock()
+          return
+        }
+        if (key === 'b') {
+          e.preventDefault()
+          useLayoutStore.getState().toggleSidebar()
+          return
+        }
+        if (e.key === ',') {
+          e.preventDefault()
+          useLayoutStore.getState().openSettings()
+          return
+        }
+      } else if (e.shiftKey && !e.altKey) {
+        if (key === 'd') {
+          e.preventDefault()
+          useLayoutStore.getState().toggleBuildInspector('diff')
+        } else if (key === 'e') {
+          e.preventDefault()
+          useLayoutStore.getState().toggleBuildInspector('editor')
+        } else if (key === 'v') {
+          e.preventDefault()
+          useLayoutStore.getState().openMemory('vault')
+        } else if (key === 'i') {
+          e.preventDefault()
+          useLayoutStore.getState().openTriage('gates')
+        } else if (key === 'b') {
+          e.preventDefault()
+          useLayoutStore.getState().openFleet('overview', 'bots')
+        }
       }
     }
     window.addEventListener('keydown', onKeyDown)
@@ -309,8 +445,16 @@ export function App() {
         onClearError={clearError}
         centerPane={<AgentChatPanel projectId={activeProjectId} worktreeId={activeWorktreeId} />}
       />
-      <CommandPalette />
-      <SettingsModal />
+      {commandPaletteOpen && (
+        <Suspense fallback={null}>
+          <LazyCommandPalette />
+        </Suspense>
+      )}
+      {settingsOpen && (
+        <Suspense fallback={null}>
+          <LazySettingsModal />
+        </Suspense>
+      )}
       <AcpModalHost projectId={activeProjectId} worktreeId={activeWorktreeId} />
     </>
   )

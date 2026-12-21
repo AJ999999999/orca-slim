@@ -1,6 +1,7 @@
 import { create } from 'zustand'
 import { eventBus, TOPIC_WORK_ITEM_CHANGED } from '../events/eventBus'
 import { appList, botList, botMetrics, campaignList, evalReport, evalRun } from '../rpc'
+import { useLayoutStore } from './layoutStore'
 import type {
   AppCard,
   BotMetrics,
@@ -113,13 +114,14 @@ export const useBotScorecardStore = create<BotScorecardState>((set, get) => ({
 }))
 
 export function initBotScorecardSync(): () => void {
-  const unsubWorkItem = eventBus.subscribe(TOPIC_WORK_ITEM_CHANGED, () => {
-    void useBotScorecardStore.getState().refresh()
-  })
-  const unsubBridge = eventBus.subscribe('bridge.status', (ev) => {
-    if (ev.state === 'connected') {
+  const refreshIfVisible = () => {
+    if (useLayoutStore.getState().activeWorkspace === 'fleet') {
       void useBotScorecardStore.getState().refresh()
     }
+  }
+  const unsubWorkItem = eventBus.subscribe(TOPIC_WORK_ITEM_CHANGED, refreshIfVisible)
+  const unsubBridge = eventBus.subscribe('bridge.status', (ev) => {
+    if (ev.state === 'connected') refreshIfVisible()
   })
   return () => {
     unsubWorkItem()

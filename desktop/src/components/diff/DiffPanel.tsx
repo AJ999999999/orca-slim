@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react'
+import { lazy, Suspense, useEffect, useMemo, useState } from 'react'
 import { Columns2, GitCompare, Layers, List, Loader2, RefreshCw } from 'lucide-react'
 import { copyToClipboard } from '../../rpc'
 import { useEditorStore } from '../../stores/editorStore'
@@ -6,9 +6,12 @@ import { useGitStore } from '../../stores/gitStore'
 import { useLayoutStore } from '../../stores/layoutStore'
 import { useSessionStore } from '../../stores/sessionStore'
 import { ChangedFilesList } from './ChangedFilesList'
-import { CodeMirrorDiffView } from './CodeMirrorDiffView'
 import { SendNotesButton, buildReviewNotesPrompt } from './SendNotesButton'
 import { ShikiUnifiedDiff, parseUnifiedDiff } from './ShikiUnifiedDiff'
+
+const LazyCodeMirrorDiffView = lazy(async () => ({
+  default: (await import('./CodeMirrorDiffView')).CodeMirrorDiffView,
+}))
 
 interface Props {
   worktreeId: string | null
@@ -257,20 +260,28 @@ export function DiffPanel({ worktreeId }: Props) {
               </div>
             </div>
           ) : viewMode === 'side-by-side' ? (
-            <CodeMirrorDiffView
-              worktreeId={worktreeId}
-              gitRef={scope === 'branch' ? (diff?.merge_base_sha || baseRef || 'HEAD') : 'HEAD'}
-              editable={scope !== 'staged'}
-              files={parsedFiles}
-              comments={comments}
-              onCreateComment={async (filePath, side, lineNumber, body) => {
-                const created = await createComment({ worktreeId, filePath, side, lineNumber, body })
-                return Boolean(created)
-              }}
-              onResolveComment={resolveComment}
-              onDeleteComment={deleteComment}
-              onOpenFile={(fp) => handleOpenInEditor(fp)}
-            />
+            <Suspense
+              fallback={
+                <div className="empty-hint">
+                  <Loader2 size={14} className="spin" /> Loading side-by-side merge editor…
+                </div>
+              }
+            >
+              <LazyCodeMirrorDiffView
+                worktreeId={worktreeId}
+                gitRef={scope === 'branch' ? (diff?.merge_base_sha || baseRef || 'HEAD') : 'HEAD'}
+                editable={scope !== 'staged'}
+                files={parsedFiles}
+                comments={comments}
+                onCreateComment={async (filePath, side, lineNumber, body) => {
+                  const created = await createComment({ worktreeId, filePath, side, lineNumber, body })
+                  return Boolean(created)
+                }}
+                onResolveComment={resolveComment}
+                onDeleteComment={deleteComment}
+                onOpenFile={(fp) => handleOpenInEditor(fp)}
+              />
+            </Suspense>
           ) : (
             <ShikiUnifiedDiff
               files={parsedFiles}

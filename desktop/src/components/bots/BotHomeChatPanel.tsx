@@ -31,8 +31,10 @@ const ALL_BOTS: BotId[] = ['cos', 'sre', 'cicd', 'triage', 'app', 'etl']
 export function BotHomeChatPanel() {
   const activeBotChatId = useLayoutStore((s) => s.activeBotChatId)
   const openBotChat = useLayoutStore((s) => s.openBotChat)
-  const closeBotChat = useLayoutStore((s) => s.closeBotChat)
-  const setRightPaneTab = useLayoutStore((s) => s.setRightPaneTab)
+  const setFleetSelection = useLayoutStore((s) => s.setFleetSelection)
+  const openTriage = useLayoutStore((s) => s.openTriage)
+  const openMemory = useLayoutStore((s) => s.openMemory)
+  const openBuildInspector = useLayoutStore((s) => s.openBuildInspector)
 
   const bots = useBotScorecardStore((s) => s.bots)
   const {
@@ -159,11 +161,11 @@ export function BotHomeChatPanel() {
           <button
             type="button"
             className="acp-btn acp-btn-ghost acp-btn-xs"
-            onClick={closeBotChat}
-            title="Back to ACP Agent Chat"
+            onClick={() => setFleetSelection('overview')}
+            title="Back to Fleet Scorecard Overview"
           >
             <ArrowLeft size={13} />
-            <span>Agent Chat</span>
+            <span>Overview</span>
           </button>
           <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontWeight: 600, fontSize: 13 }}>
             {isGroup ? <Users size={14} /> : <Bot size={14} />}
@@ -182,7 +184,7 @@ export function BotHomeChatPanel() {
                   type="button"
                   className="badge badge-accent"
                   style={{ border: 'none', cursor: 'pointer' }}
-                  onClick={() => setRightPaneTab('inbox')}
+                  onClick={() => openTriage('gates')}
                 >
                   {botSummary.review_ready_count} ready
                 </button>
@@ -283,7 +285,7 @@ export function BotHomeChatPanel() {
                   type="button"
                   onClick={() => {
                     if (hit.source === 'chat') openBotChat(hit.chatId)
-                    else setRightPaneTab('vault')
+                    else openMemory('vault')
                     setSearchOpen(false)
                   }}
                   style={{
@@ -353,15 +355,15 @@ export function BotHomeChatPanel() {
             onCancel={() => undefined}
             onSlashCommand={(cmd) => {
               if (cmd === 'inbox') {
-                setRightPaneTab('inbox')
+                openTriage('gates')
                 return true
               }
               if (cmd === 'bots') {
-                setRightPaneTab('scorecard')
+                setFleetSelection('overview')
                 return true
               }
               if (cmd === 'review') {
-                setRightPaneTab('diff')
+                openBuildInspector('diff')
                 return true
               }
               if (cmd === 'warroom') {

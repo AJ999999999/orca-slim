@@ -5,6 +5,7 @@ import {
   Bot,
   Flag,
   Loader2,
+  MessageSquare,
   Play,
   RefreshCw,
   Shield,
@@ -12,6 +13,7 @@ import {
 } from 'lucide-react'
 import { botApplyModelUpgrade, governanceMetrics, waveList } from '../../rpc'
 import { useBotScorecardStore } from '../../stores/botScorecardStore'
+import { useLayoutStore } from '../../stores/layoutStore'
 import type { GovernanceMetrics, WaveRecord } from '../../types/workbench'
 
 type ScorecardTab = 'bots' | 'apps' | 'campaigns'
@@ -43,7 +45,9 @@ export function BotScorecardPanel() {
     runGoldenEval,
   } = useBotScorecardStore()
 
-  const [tab, setTab] = useState<ScorecardTab>('bots')
+  const tab = useLayoutStore((s) => s.fleetOverviewTab)
+  const setTab = useLayoutStore((s) => s.setFleetOverviewTab)
+  const setFleetSelection = useLayoutStore((s) => s.setFleetSelection)
   const [waves, setWaves] = useState<WaveRecord[]>([])
   const [govMetrics, setGovMetrics] = useState<GovernanceMetrics | null>(null)
   const [upgradingBot, setUpgradingBot] = useState<string | null>(null)
@@ -247,6 +251,15 @@ export function BotScorecardPanel() {
                           >
                             {bot.active_items > 0 ? `${bot.active_items} active` : 'idle'}
                           </span>
+                          <button
+                            type="button"
+                            className="acp-btn acp-btn-ghost acp-btn-xs"
+                            onClick={() => setFleetSelection(`bot:${bot.bot_id}`)}
+                            title={`Open conversation with @${bot.bot_id}`}
+                          >
+                            <MessageSquare size={11} />
+                            <span>Chat</span>
+                          </button>
                         </div>
                       </div>
 

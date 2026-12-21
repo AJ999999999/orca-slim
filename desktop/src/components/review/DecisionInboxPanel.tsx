@@ -5,16 +5,15 @@ import {
   CheckCircle2,
   Inbox,
   Loader2,
-  Maximize2,
-  Minimize2,
   RefreshCw,
   SkipForward,
   Sparkles,
   XCircle,
 } from 'lucide-react'
-import { useAcpModalStore } from '../../stores/acpModalStore'
-import { useLayoutStore } from '../../stores/layoutStore'
 import { workItemEscapeHatch } from '../../rpc'
+import { useAcpModalStore } from '../../stores/acpModalStore'
+import { useAmbientStore } from '../../stores/ambientStore'
+import { useLayoutStore } from '../../stores/layoutStore'
 import { useReviewInboxStore } from '../../stores/reviewInboxStore'
 import type {
   ReviewDecision,
@@ -50,14 +49,12 @@ export function DecisionInboxPanel() {
   } = useReviewInboxStore()
 
   const theme = useLayoutStore((s) => s.theme)
-  const inboxExpanded = useLayoutStore((s) => s.inboxExpanded)
-  const toggleInboxExpanded = useLayoutStore((s) => s.toggleInboxExpanded)
+  const activeWorkspace = useLayoutStore((s) => s.activeWorkspace)
+  const triageTab = useLayoutStore((s) => s.triageTab)
   const toggleSidebar = useLayoutStore((s) => s.toggleSidebar)
   const setCommandPaletteOpen = useLayoutStore((s) => s.setCommandPaletteOpen)
   const commandPaletteOpen = useLayoutStore((s) => s.commandPaletteOpen)
   const settingsOpen = useLayoutStore((s) => s.settingsOpen)
-  const rightPaneOpen = useLayoutStore((s) => s.rightPaneOpen)
-  const rightPaneTab = useLayoutStore((s) => s.rightPaneTab)
 
   const promptQueueLen = useAcpModalStore((s) => s.promptQueue.length)
   const handoffModalOpen = useAcpModalStore((s) => s.handoffModalOpen)
@@ -69,7 +66,7 @@ export function DecisionInboxPanel() {
   const [saveAsGolden, setSaveAsGolden] = useState(false)
 
   const activeSummary = gates.find((g) => g.id === activeGateId) ?? null
-  const isInboxActive = (rightPaneOpen && rightPaneTab === 'inbox') || inboxExpanded
+  const isInboxActive = activeWorkspace === 'triage' && triageTab === 'gates'
   const hasModalOpen = commandPaletteOpen || settingsOpen || handoffModalOpen || promptQueueLen > 0
 
   useEffect(() => {
@@ -91,13 +88,14 @@ export function DecisionInboxPanel() {
   const handleNativeVerdict = async (decision: ReviewDecision) => {
     if (submitting || !activeSummary) return
     const trimmed = note.trim()
-    await submitVerdict({
+    const ok = await submitVerdict({
       decision,
       selectedOptionId,
       note: trimmed || undefined,
       pinnedComments: existingVerdict?.pinnedComments ?? [],
       saveAsGolden,
     })
+    if (ok) void useAmbientStore.getState().refreshLightCounts()
   }
 
   const handleIframeAction = (action: ReviewHostAction) => {
@@ -179,15 +177,6 @@ export function DecisionInboxPanel() {
           >
             <RefreshCw size={13} className={loadingList ? 'spin' : ''} />
           </button>
-          <button
-            type="button"
-            className={`icon-btn ${inboxExpanded ? 'active' : ''}`}
-            onClick={toggleInboxExpanded}
-            title={inboxExpanded ? 'Restore side pane' : 'Expand center-stage'}
-            aria-label={inboxExpanded ? 'Restore side pane' : 'Expand center-stage'}
-          >
-            {inboxExpanded ? <Minimize2 size={13} /> : <Maximize2 size={13} />}
-          </button>
         </div>
       </div>
 
@@ -218,7 +207,7 @@ export function DecisionInboxPanel() {
           <div className="muted-xs">No pending Decision Gates require review right now.</div>
         </div>
       ) : (
-        <div className={`inbox-body ${inboxExpanded ? 'expanded' : ''}`}>
+        <div className="inbox-body expanded">
           <div className="inbox-queue" role="listbox" aria-label="Pending decision gates">
             {gates.map((gate) => {
               const selected = gate.id === activeGateId

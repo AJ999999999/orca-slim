@@ -6,6 +6,7 @@ import {
   type ClipboardEvent,
   type FormEvent,
   type KeyboardEvent,
+  type ReactNode,
 } from 'react'
 import {
   ArrowDown,
@@ -116,6 +117,8 @@ interface Props {
   draftOverride?: string | null
   onDraftOverrideConsumed?: () => void
   appendSnippet?: { nonce: number; text: string } | null
+  footerLeft?: ReactNode
+  footerRight?: ReactNode
 }
 
 function MentionIcon({ kind }: { kind: MentionItem['kind'] }) {
@@ -149,6 +152,8 @@ export function PromptComposer({
   draftOverride,
   onDraftOverrideConsumed,
   appendSnippet,
+  footerLeft,
+  footerRight,
 }: Props) {
   const [text, setText] = useState(() => loadDraft(draftKey))
   const [attachments, setAttachments] = useState<ComposerAttachment[]>([])
@@ -759,11 +764,20 @@ export function PromptComposer({
           )}
         </div>
         <div className="acp-composer-hint">
-          <span>
-            Enter {promptInFlight && onQueue ? 'queue' : 'send'} · @ mention · / command · Ctrl+V
-            image
-          </span>
-          <span>{promptInFlight ? 'Streaming…' : 'Ready'}</span>
+          {footerLeft || footerRight ? (
+            <>
+              <div className="acp-composer-controls">{footerLeft}</div>
+              <div className="acp-composer-controls">{footerRight}</div>
+            </>
+          ) : (
+            <>
+              <span>
+                Enter {promptInFlight && onQueue ? 'queue' : 'send'} · @ mention · / command · Ctrl+V
+                image
+              </span>
+              <span>{promptInFlight ? 'Streaming…' : 'Ready'}</span>
+            </>
+          )}
         </div>
       </form>
     </div>

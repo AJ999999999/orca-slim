@@ -1,6 +1,7 @@
 import { useState } from 'react'
 import {
   Archive,
+  Bot,
   ChevronDown,
   ChevronRight,
   Copy,
@@ -13,26 +14,10 @@ import {
   RefreshCw,
   Trash2,
 } from 'lucide-react'
+import { copyToClipboard, pathBasename, revealInExplorer } from '../../rpc'
+import { useAmbientStore } from '../../stores/ambientStore'
+import { useLayoutStore } from '../../stores/layoutStore'
 import { useWorkspaceStore } from '../../stores/workspaceStore'
-import { BotStatusStrip } from '../bots/BotStatusStrip'
-import {
-  copyToClipboard,
-  joinPath,
-  pathBasename,
-  pathParent,
-  pickDirectory,
-  revealInExplorer,
-  type TaskFolderMemberInput,
-} from '../../rpc'
-
-type FormMode = 'none' | 'worktree' | 'task_folder'
-
-function sanitizeBranchDir(branch: string): string {
-  return branch
-    .trim()
-    .replace(/[^a-zA-Z0-9._-]+/g, '-')
-    .replace(/^-+|-+$/g, '')
-}
 
 export function Sidebar() {
   const {
@@ -47,132 +32,22 @@ export function Sidebar() {
     selectWorktree,
     pickAndRegisterProject,
     deleteProject,
-    createWorktree,
-    createTaskFolder,
     archiveWorktree,
     removeWorktree,
   } = useWorkspaceStore()
 
-  const [formMode, setFormMode] = useState<FormMode>('none')
+  const setWorktreeDialogMode = useLayoutStore((s) => s.setWorktreeDialogMode)
+  const openBuildInspector = useLayoutStore((s) => s.openBuildInspector)
+  const openFleet = useLayoutStore((s) => s.openFleet)
+  const requestConfirm = useLayoutStore((s) => s.requestConfirm)
+
+  const activeBotsCount = useAmbientStore((s) => s.activeBotsCount)
+  const readyBotGatesCount = useAmbientStore((s) => s.readyBotGatesCount)
+
   const [projectsOpen, setProjectsOpen] = useState(true)
   const [worktreesOpen, setWorktreesOpen] = useState(true)
 
-  // Worktree form (auto-computes checkout path from branch name; browse button overrides)
-  const [wtBranch, setWtBranch] = useState('')
-  const [wtPath, setWtPath] = useState('')
-  const [wtPathManual, setWtPathManual] = useState(false)
-  const [wtBaseRef, setWtBaseRef] = useState('')
-
-  // TaskFolder form
-  const [tfName, setTfName] = useState('')
-  const [tfRoot, setTfRoot] = useState('')
-  const [tfRootManual, setTfRootManual] = useState(false)
-  const [tfMemberName, setTfMemberName] = useState('')
-  const [tfMemberSource, setTfMemberSource] = useState('')
-  const [tfMemberRel, setTfMemberRel] = useState('')
-  const [tfMemberBranch, setTfMemberBranch] = useState('')
-  const [tfMemberIsGit, setTfMemberIsGit] = useState(true)
-
   const activeProject = projects.find((p) => p.id === activeProjectId) ?? null
-
-  const defaultWorktreePath = (branch: string): string => {
-    if (!activeProject || !branch.trim()) return ''
-    const slug = sanitizeBranchDir(branch)
-    if (!slug) return ''
-    const parent = pathParent(activeProject.root_path)
-    const repoDir = pathBasename(activeProject.root_path)
-    return joinPath(parent, `${repoDir}-worktrees`, slug)
-  }
-
-  const defaultTaskFolderRoot = (name: string): string => {
-    if (!activeProject || !name.trim()) return ''
-    const slug = sanitizeBranchDir(name)
-    if (!slug) return ''
-    const parent = pathParent(activeProject.root_path)
-    return joinPath(parent, 'orca-tasks', slug)
-  }
-
-  const handleBranchChange = (next: string) => {
-    setWtBranch(next)
-    if (!wtPathManual) {
-      setWtPath(defaultWorktreePath(next))
-    }
-  }
-
-  const handleTaskNameChange = (next: string) => {
-    setTfName(next)
-    if (!tfRootManual) {
-      setTfRoot(defaultTaskFolderRoot(next))
-    }
-  }
-
-  const handleBrowseWorktreePath = async () => {
-    const base = activeProject ? pathParent(activeProject.root_path) : undefined
-    const picked = await pickDirectory({ title: 'Select Worktree Checkout Directory', defaultPath: base })
-    if (!picked) return
-    const slug = sanitizeBranchDir(wtBranch)
-    setWtPath(slug ? joinPath(picked, slug) : picked)
-    setWtPathManual(true)
-  }
-
-  const handleBrowseTaskRoot = async () => {
-    const base = activeProject ? pathParent(activeProject.root_path) : undefined
-    const picked = await pickDirectory({ title: 'Select TaskFolder Root Directory', defaultPath: base })
-    if (!picked) return
-    setTfRoot(picked)
-    setTfRootManual(true)
-  }
-
-  const handleBrowseMemberSource = async () => {
-    const base = activeProject ? pathParent(activeProject.root_path) : undefined
-    const picked = await pickDirectory({ title: 'Select Member Repository Folder', defaultPath: base })
-    if (!picked) return
-    setTfMemberSource(picked)
-    if (!tfMemberName.trim()) setTfMemberName(pathBasename(picked))
-    if (!tfMemberRel.trim()) setTfMemberRel(pathBasename(picked))
-  }
-
-  const handleCreateWorktree = async () => {
-    const resolvedPath = wtPath.trim() || defaultWorktreePath(wtBranch)
-    if (!activeProjectId || !wtBranch.trim() || !resolvedPath) return
-    try {
-      await createWorktree(activeProjectId, wtBranch.trim(), resolvedPath, wtBaseRef.trim() || undefined)
-      setWtBranch('')
-      setWtPath('')
-      setWtPathManual(false)
-      setWtBaseRef('')
-      setFormMode('none')
-    } catch {
-      // Error surfaced in store banner.
-    }
-  }
-
-  const handleCreateTaskFolder = async () => {
-    const resolvedRoot = tfRoot.trim() || defaultTaskFolderRoot(tfName)
-    if (!activeProjectId || !tfName.trim() || !resolvedRoot) return
-    const sourcePath = tfMemberSource.trim() || activeProject?.root_path || ''
-    if (!sourcePath) return
-    const member: TaskFolderMemberInput = {
-      name: tfMemberName.trim() || pathBasename(sourcePath) || activeProject?.name || 'primary',
-      source_path: sourcePath,
-      relative_path: tfMemberRel.trim() || tfMemberName.trim() || pathBasename(sourcePath) || 'repo',
-      is_git: tfMemberIsGit,
-      branch: tfMemberIsGit ? tfMemberBranch.trim() || `task/${sanitizeBranchDir(tfName)}` : null,
-    }
-    try {
-      await createTaskFolder(activeProjectId, tfName.trim(), resolvedRoot, [member])
-      setTfName('')
-      setTfRoot('')
-      setTfRootManual(false)
-      setTfMemberName('')
-      setTfMemberSource('')
-      setTfMemberRel('')
-      setTfMemberBranch('')
-      setFormMode('none')
-    } catch {
-      // Error surfaced in store banner.
-    }
-  }
 
   return (
     <aside className="wb-sidebar" data-testid="workbench-sidebar">
@@ -190,6 +65,7 @@ export function Sidebar() {
           </button>
           <div className="row-tight">
             <button
+              type="button"
               className="icon-btn"
               style={{ width: 20, height: 20 }}
               title="Refresh workspace"
@@ -200,6 +76,7 @@ export function Sidebar() {
               <RefreshCw size={12} className={loading ? 'spin' : ''} />
             </button>
             <button
+              type="button"
               className="icon-btn"
               style={{ width: 20, height: 20 }}
               title="Open Project Folder"
@@ -220,6 +97,7 @@ export function Sidebar() {
                 data-current={p.id === activeProjectId ? 'true' : undefined}
               >
                 <button
+                  type="button"
                   className="worktree-select-btn"
                   onClick={() => void selectProject(p.id)}
                   title={p.root_path}
@@ -231,6 +109,7 @@ export function Sidebar() {
                 </button>
                 <div className="worktree-actions">
                   <button
+                    type="button"
                     className="icon-btn"
                     title="Reveal in Explorer"
                     aria-label="Reveal in explorer"
@@ -239,14 +118,20 @@ export function Sidebar() {
                     <FolderOpen size={12} />
                   </button>
                   <button
+                    type="button"
                     className="icon-btn danger"
                     title="Remove project"
                     aria-label="Remove project"
-                    onClick={() => {
-                      if (window.confirm(`Remove project "${p.name}" from Orca? (Files on disk will not be deleted.)`)) {
-                        void deleteProject(p.id)
-                      }
-                    }}
+                    onClick={() =>
+                      requestConfirm({
+                        title: `Remove project "${p.name}"?`,
+                        description:
+                          'This unregisters the project from Orca Slim. Files on disk will not be deleted.',
+                        confirmLabel: 'Remove',
+                        destructive: true,
+                        onConfirm: () => deleteProject(p.id),
+                      })
+                    }
                   >
                     <Trash2 size={12} />
                   </button>
@@ -256,7 +141,7 @@ export function Sidebar() {
             {projects.length === 0 && (
               <div className="sidebar-empty-card">
                 <span>No projects registered yet.</span>
-                <button className="primary" onClick={() => void pickAndRegisterProject()}>
+                <button type="button" className="primary" onClick={() => void pickAndRegisterProject()}>
                   <FolderOpen size={13} /> Open Project Folder
                 </button>
               </div>
@@ -280,26 +165,22 @@ export function Sidebar() {
           {activeProjectId && (
             <div className="row-tight">
               <button
-                className={`icon-btn ${formMode === 'worktree' ? 'active' : ''}`}
+                type="button"
+                className="icon-btn"
                 style={{ width: 20, height: 20 }}
                 title="New Git Worktree"
                 aria-label="New git worktree"
-                onClick={() => {
-                  setWorktreesOpen(true)
-                  setFormMode(formMode === 'worktree' ? 'none' : 'worktree')
-                }}
+                onClick={() => setWorktreeDialogMode('worktree')}
               >
                 <GitBranch size={12} />
               </button>
               <button
-                className={`icon-btn ${formMode === 'task_folder' ? 'active' : ''}`}
+                type="button"
+                className="icon-btn"
                 style={{ width: 20, height: 20 }}
                 title="New TaskFolder"
                 aria-label="New task folder"
-                onClick={() => {
-                  setWorktreesOpen(true)
-                  setFormMode(formMode === 'task_folder' ? 'none' : 'task_folder')
-                }}
+                onClick={() => setWorktreeDialogMode('task_folder')}
               >
                 <FolderPlus size={12} />
               </button>
@@ -308,226 +189,144 @@ export function Sidebar() {
         </div>
 
         {worktreesOpen && (
-          <>
-
-        {formMode === 'worktree' && activeProjectId && (
-          <div className="inline-form">
-            <input
-              placeholder="Branch name (e.g. feat/auth)"
-              value={wtBranch}
-              onChange={(e) => handleBranchChange(e.target.value)}
-            />
-            <div className="row-tight">
-              <input
-                style={{ flex: 1, minWidth: 0 }}
-                placeholder="Checkout folder (auto-filled)"
-                value={wtPath}
-                onChange={(e) => {
-                  setWtPath(e.target.value)
-                  setWtPathManual(true)
-                }}
-              />
-              <button
-                className="secondary"
-                type="button"
-                title="Browse folder..."
-                onClick={() => void handleBrowseWorktreePath()}
-              >
-                <FolderOpen size={12} />
-              </button>
-            </div>
-            <input
-              placeholder="Base ref (optional, e.g. main)"
-              value={wtBaseRef}
-              onChange={(e) => setWtBaseRef(e.target.value)}
-            />
-            <div className="row-end">
-              <button className="secondary" onClick={() => setFormMode('none')}>
-                Cancel
-              </button>
-              <button
-                className="primary"
-                disabled={!wtBranch.trim() || !(wtPath.trim() || defaultWorktreePath(wtBranch))}
-                onClick={() => void handleCreateWorktree()}
-              >
-                + Worktree
-              </button>
-            </div>
-          </div>
-        )}
-
-        {formMode === 'task_folder' && activeProjectId && (
-          <div className="inline-form">
-            <input
-              placeholder="TaskFolder name"
-              value={tfName}
-              onChange={(e) => handleTaskNameChange(e.target.value)}
-            />
-            <div className="row-tight">
-              <input
-                style={{ flex: 1, minWidth: 0 }}
-                placeholder="Task root folder (auto-filled)"
-                value={tfRoot}
-                onChange={(e) => {
-                  setTfRoot(e.target.value)
-                  setTfRootManual(true)
-                }}
-              />
-              <button
-                className="secondary"
-                type="button"
-                title="Browse task root..."
-                onClick={() => void handleBrowseTaskRoot()}
-              >
-                <FolderOpen size={12} />
-              </button>
-            </div>
-            <div className="row-tight">
-              <input
-                style={{ flex: 1, minWidth: 0 }}
-                placeholder={`Member repo (default: ${activeProject?.name ?? 'active'})`}
-                value={tfMemberSource}
-                onChange={(e) => setTfMemberSource(e.target.value)}
-              />
-              <button
-                className="secondary"
-                type="button"
-                title="Browse member repo..."
-                onClick={() => void handleBrowseMemberSource()}
-              >
-                <FolderOpen size={12} />
-              </button>
-            </div>
-            <input
-              placeholder={`Relative subdir (default: ${tfMemberName || activeProject?.name || 'repo'})`}
-              value={tfMemberRel}
-              onChange={(e) => setTfMemberRel(e.target.value)}
-            />
-            <label className="checkbox-label">
-              <input
-                type="checkbox"
-                checked={tfMemberIsGit}
-                onChange={(e) => setTfMemberIsGit(e.target.checked)}
-              />
-              Materialize as Git worktree
-            </label>
-            {tfMemberIsGit && (
-              <input
-                placeholder="Member branch (optional)"
-                value={tfMemberBranch}
-                onChange={(e) => setTfMemberBranch(e.target.value)}
-              />
-            )}
-            <div className="row-end">
-              <button className="secondary" onClick={() => setFormMode('none')}>
-                Cancel
-              </button>
-              <button
-                className="primary"
-                disabled={!tfName.trim() || !(tfRoot.trim() || defaultTaskFolderRoot(tfName))}
-                onClick={() => void handleCreateTaskFolder()}
-              >
-                + TaskFolder
-              </button>
-            </div>
-          </div>
-        )}
-
-        <div className="sidebar-list">
-          {worktrees.map((w) => {
-            const summary = gitSummaries[w.id]
-            const label = w.branch || pathBasename(w.path) || w.id
-            const isActive = w.id === activeWorktreeId
-            const isTaskFolder = w.kind === 'task_folder'
-            const isRootCheckout = activeProject?.root_path === w.path
-            return (
-              <div
-                key={w.id}
-                className={`worktree-row ${isActive ? 'active' : ''}`}
-                data-current={isActive ? 'true' : undefined}
-              >
-                <button
-                  className="worktree-select-btn"
-                  onClick={() => selectWorktree(w.id)}
-                  title={w.path}
+          <div className="sidebar-list">
+            {worktrees.map((w) => {
+              const summary = gitSummaries[w.id]
+              const label = w.branch || pathBasename(w.path) || w.id
+              const isActive = w.id === activeWorktreeId
+              const isTaskFolder = w.kind === 'task_folder'
+              const isRootCheckout = activeProject?.root_path === w.path
+              return (
+                <div
+                  key={w.id}
+                  className={`worktree-row ${isActive ? 'active' : ''}`}
+                  data-current={isActive ? 'true' : undefined}
                 >
-                  <span className="list-item-main">
-                    {isTaskFolder ? (
-                      <FolderKanban size={13} className="accent-icon" />
-                    ) : (
-                      <GitBranch size={13} className="muted-icon" />
-                    )}
-                    <span className={`truncate ${w.archived_at ? 'archived-text' : ''}`}>{label}</span>
-                  </span>
-                  <span className="worktree-badges">
-                    {summary && summary.dirtyCount > 0 && (
-                      <span className="badge badge-amber" title={`${summary.dirtyCount} uncommitted changes`}>
-                        {summary.dirtyCount}
-                      </span>
-                    )}
-                    {summary && (summary.ahead > 0 || summary.behind > 0) && (
-                      <span className="badge badge-muted mono">
-                        {summary.ahead > 0 ? `+${summary.ahead}` : ''}
-                        {summary.behind > 0 ? `-${summary.behind}` : ''}
-                      </span>
-                    )}
-                    {w.archived_at && <span className="badge badge-muted">arc</span>}
-                  </span>
-                </button>
-                <div className="worktree-actions">
                   <button
-                    className="icon-btn"
-                    title="Reveal in Explorer"
-                    onClick={() => void revealInExplorer(w.path)}
+                    type="button"
+                    className="worktree-select-btn"
+                    onClick={() => selectWorktree(w.id)}
+                    title={w.path}
                   >
-                    <FolderOpen size={12} />
+                    <span className="list-item-main">
+                      {isTaskFolder ? (
+                        <FolderKanban size={13} className="accent-icon" />
+                      ) : (
+                        <GitBranch size={13} className="muted-icon" />
+                      )}
+                      <span className={`truncate ${w.archived_at ? 'archived-text' : ''}`}>
+                        {label}
+                      </span>
+                    </span>
+                    <span className="worktree-badges">
+                      {summary && summary.dirtyCount > 0 && (
+                        <span
+                          className="badge badge-amber mono"
+                          title={`${summary.dirtyCount} uncommitted changes — click to view Diff`}
+                          onClick={(e) => {
+                            e.stopPropagation()
+                            selectWorktree(w.id)
+                            openBuildInspector('diff')
+                          }}
+                        >
+                          {summary.dirtyCount}
+                        </span>
+                      )}
+                      {summary && (summary.ahead > 0 || summary.behind > 0) && (
+                        <span className="badge badge-muted mono">
+                          {summary.ahead > 0 ? `+${summary.ahead}` : ''}
+                          {summary.behind > 0 ? `-${summary.behind}` : ''}
+                        </span>
+                      )}
+                      {w.archived_at && <span className="badge badge-muted">arc</span>}
+                    </span>
                   </button>
-                  <button
-                    className="icon-btn"
-                    title="Copy path"
-                    onClick={() => void copyToClipboard(w.path)}
-                  >
-                    <Copy size={12} />
-                  </button>
-                  {!w.archived_at && !isRootCheckout && (
+                  <div className="worktree-actions">
                     <button
+                      type="button"
                       className="icon-btn"
-                      title="Archive worktree"
-                      onClick={() => {
-                        if (window.confirm(`Archive worktree "${label}"?`)) {
-                          void archiveWorktree(w.id)
-                        }
-                      }}
+                      title="Reveal in Explorer"
+                      onClick={() => void revealInExplorer(w.path)}
                     >
-                      <Archive size={12} />
+                      <FolderOpen size={12} />
                     </button>
-                  )}
-                  {!isRootCheckout && (
                     <button
-                      className="icon-btn danger"
-                      title="Remove worktree"
-                      onClick={() => {
-                        if (window.confirm(`Remove worktree "${label}"? Uncommitted changes may block removal.`)) {
-                          void removeWorktree(w.id, false)
-                        }
-                      }}
+                      type="button"
+                      className="icon-btn"
+                      title="Copy path"
+                      onClick={() => void copyToClipboard(w.path)}
                     >
-                      <Trash2 size={12} />
+                      <Copy size={12} />
                     </button>
-                  )}
+                    {!w.archived_at && !isRootCheckout && (
+                      <button
+                        type="button"
+                        className="icon-btn"
+                        title="Archive worktree"
+                        onClick={() =>
+                          requestConfirm({
+                            title: `Archive worktree "${label}"?`,
+                            description: 'Archived worktrees stay on disk and are tucked out of active defaults.',
+                            confirmLabel: 'Archive',
+                            onConfirm: () => archiveWorktree(w.id),
+                          })
+                        }
+                      >
+                        <Archive size={12} />
+                      </button>
+                    )}
+                    {!isRootCheckout && (
+                      <button
+                        type="button"
+                        className="icon-btn danger"
+                        title="Remove worktree"
+                        onClick={() =>
+                          requestConfirm({
+                            title: `Remove worktree "${label}"?`,
+                            description:
+                              'Removes the git worktree registration and checkout. Uncommitted changes will block removal.',
+                            confirmLabel: 'Remove',
+                            destructive: true,
+                            onConfirm: () => removeWorktree(w.id, false),
+                          })
+                        }
+                      >
+                        <Trash2 size={12} />
+                      </button>
+                    )}
+                  </div>
                 </div>
-              </div>
-            )
-          })}
-          {activeProjectId && worktrees.length === 0 && (
-            <div className="empty-hint">No worktrees in this project.</div>
-          )}
-        </div>
-          </>
+              )
+            })}
+            {activeProjectId && worktrees.length === 0 && (
+              <div className="empty-hint">No worktrees in this project.</div>
+            )}
+          </div>
         )}
       </div>
 
-      <BotStatusStrip />
+      {/* Minimal quiet Fleet Pulse footer (zero eager 5-RPC storm) */}
+      {(activeBotsCount > 0 || readyBotGatesCount > 0) && (
+        <div className="sidebar-fleet-pulse">
+          <button
+            type="button"
+            className="sidebar-pulse-btn"
+            onClick={() => openFleet('overview', 'bots')}
+            title="Open Fleet Workspace (Ctrl+3)"
+          >
+            <span className="bot-status-dot busy" />
+            <Bot size={12} className="muted-icon" />
+            <span className="truncate" style={{ flex: 1 }}>
+              {activeBotsCount > 0
+                ? `${activeBotsCount} bot${activeBotsCount === 1 ? '' : 's'} active`
+                : 'Standing Fleet'}
+            </span>
+            {readyBotGatesCount > 0 && (
+              <span className="badge badge-amber mono">{readyBotGatesCount} ready</span>
+            )}
+          </button>
+        </div>
+      )}
     </aside>
   )
 }

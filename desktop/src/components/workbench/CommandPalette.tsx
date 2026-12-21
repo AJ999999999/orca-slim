@@ -1,7 +1,9 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { Command, Search } from 'lucide-react'
+import { useBotScorecardStore } from '../../stores/botScorecardStore'
 import { useCommandRegistry, type CommandItem } from '../../stores/commandRegistry'
 import { useLayoutStore } from '../../stores/layoutStore'
+import { useWorkspaceStore } from '../../stores/workspaceStore'
 
 function fuzzyScore(query: string, target: string): number {
   const q = query.trim().toLowerCase()
@@ -25,13 +27,49 @@ export function CommandPalette() {
   const setOpen = useLayoutStore((s) => s.setCommandPaletteOpen)
   const commandsMap = useCommandRegistry((s) => s.commands)
   const execute = useCommandRegistry((s) => s.execute)
+  const projects = useWorkspaceStore((s) => s.projects)
+  const worktrees = useWorkspaceStore((s) => s.worktrees)
+  const bots = useBotScorecardStore((s) => s.bots)
 
   const [query, setQuery] = useState('')
   const [selectedIndex, setSelectedIndex] = useState(0)
   const inputRef = useRef<HTMLInputElement | null>(null)
 
   const items = useMemo<CommandItem[]>(() => {
-    const available = Object.values(commandsMap).filter((c) => (c.when ? c.when() : true))
+    const base = Object.values(commandsMap).filter((c) => (c.when ? c.when() : true))
+    const dynamic: CommandItem[] = [
+      ...projects.map((p) => ({
+        id: `jump.project.${p.id}`,
+        title: `Project: ${p.name}`,
+        subtitle: p.root_path,
+        category: 'Jump',
+        keywords: ['project', 'repo', p.name],
+        run: async () => {
+          useLayoutStore.getState().setActiveWorkspace('build')
+          await useWorkspaceStore.getState().selectProject(p.id)
+        },
+      })),
+      ...worktrees.map((w) => ({
+        id: `jump.worktree.${w.id}`,
+        title: `Worktree: ${w.branch || w.path.split(/[\\/]/).pop() || w.id}`,
+        subtitle: w.path,
+        category: 'Jump',
+        keywords: ['worktree', 'branch', w.branch ?? ''],
+        run: () => {
+          useLayoutStore.getState().setActiveWorkspace('build')
+          useWorkspaceStore.getState().selectWorktree(w.id)
+        },
+      })),
+      ...bots.map((b) => ({
+        id: `jump.bot.${b.bot_id}`,
+        title: `Chat with ${b.display_name} (@${b.bot_id})`,
+        subtitle: `${b.active_items} active · ${b.review_ready_count} ready`,
+        category: 'Fleet',
+        keywords: ['bot', b.bot_id, b.display_name],
+        run: () => useLayoutStore.getState().openBotChat(`bot:${b.bot_id}`),
+      })),
+    ]
+    const available = [...base, ...dynamic]
     if (!query.trim()) {
       return available.sort(
         (a, b) => a.category.localeCompare(b.category) || a.title.localeCompare(b.title),
@@ -45,7 +83,7 @@ export function CommandPalette() {
       .filter((entry) => entry.score > 0)
       .sort((a, b) => b.score - a.score || a.cmd.title.localeCompare(b.cmd.title))
       .map((entry) => entry.cmd)
-  }, [commandsMap, query, open])
+  }, [commandsMap, projects, worktrees, bots, query, open])
 
   useEffect(() => {
     if (open) {
@@ -66,7 +104,11 @@ export function CommandPalette() {
   const runSelected = async (cmd: CommandItem | undefined) => {
     if (!cmd) return
     setOpen(false)
-    await execute(cmd.id)
+    if (commandsMap[cmd.id]) {
+      await execute(cmd.id)
+    } else {
+      await cmd.run()
+    }
   }
 
   return (

@@ -1,4 +1,5 @@
-import { ShieldAlert, ShieldCheck, ShieldOff } from 'lucide-react'
+import { useState } from 'react'
+import { ChevronDown, ChevronRight, ShieldAlert, ShieldCheck, ShieldOff } from 'lucide-react'
 import type { ApprovalDecision, PromptQueueItem } from '../../types/acp'
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -60,6 +61,7 @@ export function ApprovalModal({
 }: Props) {
   const { record } = item
   const { toolName, commandOrPath, description } = extractSummary(record.params)
+  const [showRawPayload, setShowRawPayload] = useState(false)
 
   return (
     <div className="acp-modal-backdrop" role="dialog" aria-modal="true" aria-label="Approval Request">
@@ -93,8 +95,18 @@ export function ApprovalModal({
           )}
 
           <div className="acp-field">
-            <div className="acp-field-label">Request Payload</div>
-            <pre className="acp-tool-pre">{JSON.stringify(record.params, null, 2)}</pre>
+            <button
+              type="button"
+              className="disclosure-toggle"
+              aria-expanded={showRawPayload}
+              onClick={() => setShowRawPayload((v) => !v)}
+            >
+              {showRawPayload ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
+              <span>Inspect raw JSON payload</span>
+            </button>
+            {showRawPayload && (
+              <pre className="acp-tool-pre">{JSON.stringify(record.params, null, 2)}</pre>
+            )}
           </div>
         </div>
 

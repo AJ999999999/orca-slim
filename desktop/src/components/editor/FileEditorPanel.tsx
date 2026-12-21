@@ -1,12 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { defaultKeymap, history, historyKeymap, indentWithTab } from '@codemirror/commands'
-import { css } from '@codemirror/lang-css'
-import { javascript } from '@codemirror/lang-javascript'
-import { json } from '@codemirror/lang-json'
-import { markdown } from '@codemirror/lang-markdown'
-import { python } from '@codemirror/lang-python'
-import { rust } from '@codemirror/lang-rust'
-import { yaml } from '@codemirror/lang-yaml'
 import { bracketMatching, foldGutter, indentOnInput } from '@codemirror/language'
 import { highlightSelectionMatches, search, searchKeymap } from '@codemirror/search'
 import { Compartment, EditorState, RangeSetBuilder, type Extension } from '@codemirror/state'
@@ -44,37 +37,37 @@ import { MarkdownView } from '../acp/MarkdownView'
 import { ExternalChangeCompareDialog } from './ExternalChangeCompareDialog'
 import { applyConflictResolution, detectConflicts } from './conflictUtils'
 
-function langExtensionFor(filePath: string): Extension {
+async function loadLanguageExtension(filePath: string): Promise<Extension> {
   const ext = filePath.split('.').pop()?.toLowerCase() ?? ''
   switch (ext) {
     case 'ts':
     case 'mts':
     case 'cts':
-      return javascript({ typescript: true })
+      return (await import('@codemirror/lang-javascript')).javascript({ typescript: true })
     case 'tsx':
-      return javascript({ typescript: true, jsx: true })
+      return (await import('@codemirror/lang-javascript')).javascript({ typescript: true, jsx: true })
     case 'js':
     case 'mjs':
     case 'cjs':
-      return javascript()
+      return (await import('@codemirror/lang-javascript')).javascript()
     case 'jsx':
-      return javascript({ jsx: true })
+      return (await import('@codemirror/lang-javascript')).javascript({ jsx: true })
     case 'rs':
-      return rust()
+      return (await import('@codemirror/lang-rust')).rust()
     case 'py':
-      return python()
+      return (await import('@codemirror/lang-python')).python()
     case 'json':
     case 'jsonc':
-      return json()
+      return (await import('@codemirror/lang-json')).json()
     case 'css':
     case 'scss':
-      return css()
+      return (await import('@codemirror/lang-css')).css()
     case 'yml':
     case 'yaml':
-      return yaml()
+      return (await import('@codemirror/lang-yaml')).yaml()
     case 'md':
     case 'mdx':
-      return markdown()
+      return (await import('@codemirror/lang-markdown')).markdown()
     default:
       return []
   }
@@ -298,6 +291,7 @@ export function FileEditorPanel({ worktreeId }: Props) {
 
   const editorHostRef = useRef<HTMLDivElement | null>(null)
   const viewRef = useRef<EditorView | null>(null)
+  const langCompRef = useRef(new Compartment())
   const themeCompRef = useRef(new Compartment())
   const blameCompRef = useRef(new Compartment())
   const suppressingSyncRef = useRef(false)
@@ -335,7 +329,7 @@ export function FileEditorPanel({ worktreeId }: Props) {
         bracketMatching(),
         highlightSelectionMatches(),
         search({ top: true }),
-        langExtensionFor(tabPath),
+        langCompRef.current.of([]),
         themeCompRef.current.of(orcaEditorTheme(isDark)),
         blameCompRef.current.of(blameEnabled ? createBlamePlugin(blameMap) : []),
         keymap.of([
@@ -362,7 +356,14 @@ export function FileEditorPanel({ worktreeId }: Props) {
     const view = new EditorView({ state, parent: host })
     viewRef.current = view
 
+    let cancelled = false
+    void loadLanguageExtension(tabPath).then((ext) => {
+      if (cancelled || viewRef.current !== view) return
+      view.dispatch({ effects: langCompRef.current.reconfigure(ext) })
+    })
+
     return () => {
+      cancelled = true
       view.destroy()
       viewRef.current = null
     }

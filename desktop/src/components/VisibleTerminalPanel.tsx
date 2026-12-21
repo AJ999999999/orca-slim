@@ -3,7 +3,7 @@ import { Terminal } from '@xterm/xterm'
 import { FitAddon } from '@xterm/addon-fit'
 import { WebLinksAddon } from '@xterm/addon-web-links'
 import '@xterm/xterm/css/xterm.css'
-import { Plus, TerminalSquare, Trash2, X } from 'lucide-react'
+import { Maximize2, Minimize2, Plus, TerminalSquare, Trash2, X } from 'lucide-react'
 import { useLayoutStore } from '../stores/layoutStore'
 import { useTerminalStore } from '../stores/terminalStore'
 
@@ -26,6 +26,8 @@ function terminalThemeFor(mode: 'dark' | 'light') {
 interface Props {
   worktreeId: string | null
   worktreePath: string | null
+  maximized?: boolean
+  onToggleMaximize?: () => void
   onClose?: () => void
 }
 
@@ -35,7 +37,13 @@ interface Props {
  * Rehydrates once via pty.snapshot and streams live chunks via eventBus('pty.output').
  * Unmounting unsubscribes and disposes xterm cleanly — zero polling, zero hidden WebGL.
  */
-export function VisibleTerminalPanel({ worktreeId, worktreePath, onClose }: Props) {
+export function VisibleTerminalPanel({
+  worktreeId,
+  worktreePath,
+  maximized = false,
+  onToggleMaximize,
+  onClose,
+}: Props) {
   const {
     ptys,
     activePtyId,
@@ -60,6 +68,17 @@ export function VisibleTerminalPanel({ worktreeId, worktreePath, onClose }: Prop
       termRef.current.options.theme = terminalThemeFor(theme)
     }
   }, [theme])
+
+  useEffect(() => {
+    const id = window.requestAnimationFrame(() => {
+      try {
+        fitRef.current?.fit()
+      } catch {
+        // Ignore fit while resizing.
+      }
+    })
+    return () => window.cancelAnimationFrame(id)
+  }, [maximized])
 
   useEffect(() => {
     void refresh()
@@ -198,6 +217,7 @@ export function VisibleTerminalPanel({ worktreeId, worktreePath, onClose }: Prop
         <div className="terminal-actions">
           {activePtyId && (
             <button
+              type="button"
               className="icon-btn danger"
               onClick={() => void killPty(activePtyId)}
               title="Kill active PTY"
@@ -205,8 +225,19 @@ export function VisibleTerminalPanel({ worktreeId, worktreePath, onClose }: Prop
               <Trash2 size={14} />
             </button>
           )}
+          {onToggleMaximize && (
+            <button
+              type="button"
+              className="icon-btn"
+              onClick={onToggleMaximize}
+              title={maximized ? 'Restore split height' : 'Maximize terminal'}
+              aria-label={maximized ? 'Restore split height' : 'Maximize terminal'}
+            >
+              {maximized ? <Minimize2 size={13} /> : <Maximize2 size={13} />}
+            </button>
+          )}
           {onClose && (
-            <button className="icon-btn" onClick={onClose} title="Hide terminal (Ctrl+`)">
+            <button type="button" className="icon-btn" onClick={onClose} title="Hide terminal (Ctrl+`)">
               <X size={14} />
             </button>
           )}

@@ -1,7 +1,9 @@
 import { useEffect, useMemo, useState } from 'react'
-import { Check, Loader2, Play, RefreshCw, Send, X } from 'lucide-react'
+import { Check, CheckCircle2, Loader2, Play, RefreshCw, Send, X } from 'lucide-react'
 import { outboxDecide, outboxList, outboxMarkExecuted } from '../rpc'
+import { useAmbientStore } from '../stores/ambientStore'
 import type { ActionOutboxRecord } from '../types/workbench'
+import { EmptyState } from './ui/EmptyState'
 
 const STATUSES: Array<ActionOutboxRecord['status'] | 'all'> = [
   'pending',
@@ -81,6 +83,7 @@ export function ActionOutboxPanel() {
       })
       setNotice(decision === 'approved' ? 'Approved' : 'Rejected')
       await refresh(statusFilter)
+      void useAmbientStore.getState().refreshLightCounts()
     } catch (err) {
       setError(errText(err))
     } finally {
@@ -101,6 +104,7 @@ export function ActionOutboxPanel() {
       })
       setNotice('Execution receipt stored')
       await refresh(statusFilter)
+      void useAmbientStore.getState().refreshLightCounts()
     } catch (err) {
       setError(errText(err))
     } finally {
@@ -117,17 +121,20 @@ export function ActionOutboxPanel() {
           <span className="badge badge-muted mono">{items.length}</span>
         </div>
         <div className="row-tight">
-          <select
-            value={statusFilter}
-            onChange={(e) => setStatusFilter(e.target.value as ActionOutboxRecord['status'] | 'all')}
-            aria-label="Filter outbox status"
-          >
+          <div className="segmented-control" role="tablist" aria-label="Filter outbox status">
             {STATUSES.map((status) => (
-              <option key={status} value={status}>
+              <button
+                key={status}
+                type="button"
+                role="tab"
+                aria-selected={statusFilter === status}
+                className={`seg-btn ${statusFilter === status ? 'active' : ''}`}
+                onClick={() => setStatusFilter(status)}
+              >
                 {status}
-              </option>
+              </button>
             ))}
-          </select>
+          </div>
           <button
             type="button"
             className="icon-btn"
@@ -175,7 +182,15 @@ export function ActionOutboxPanel() {
 
         <div className="gov-detail">
           {!selected ? (
-            <div className="gov-empty">Select an outbox action to review.</div>
+            <EmptyState
+              icon={<CheckCircle2 size={20} />}
+              title={items.length === 0 ? 'Outbox clear' : 'Select an action'}
+              description={
+                items.length === 0
+                  ? `No ${statusFilter === 'all' ? '' : `${statusFilter} `}staged external actions right now.`
+                  : 'Select a staged outbox action on the left to preview, edit, or approve.'
+              }
+            />
           ) : (
             <>
               <div className="gov-detail-head">

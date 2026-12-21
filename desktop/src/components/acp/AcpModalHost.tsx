@@ -1,8 +1,8 @@
-import { useEffect, useRef } from 'react'
+import { Suspense, useEffect, useRef } from 'react'
 import { registerAcpCommands, useAcpModalStore } from '../../stores/acpModalStore'
+import { LazyHandoffDispatchModal } from '../workbench/lazyChunks'
 import { ApprovalModal } from './ApprovalModal'
 import { ElicitationModal } from './ElicitationModal'
-import { HandoffDispatchModal } from './HandoffDispatchModal'
 
 interface Props {
   projectId: string | null
@@ -68,11 +68,13 @@ export function AcpModalHost({ projectId, worktreeId }: Props) {
 
   if (handoffModalOpen) {
     return (
-      <HandoffDispatchModal
-        projectId={projectId}
-        worktreeId={worktreeId}
-        onClose={closeHandoffModal}
-      />
+      <Suspense fallback={null}>
+        <LazyHandoffDispatchModal
+          projectId={projectId}
+          worktreeId={worktreeId}
+          onClose={closeHandoffModal}
+        />
+      </Suspense>
     )
   }
 

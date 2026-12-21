@@ -1,6 +1,7 @@
 import { create } from 'zustand'
 import { eventBus, TOPIC_WORK_ITEM_CHANGED } from '../events/eventBus'
 import { reviewGetPack, reviewList, verdictSubmit } from '../rpc'
+import { useLayoutStore } from './layoutStore'
 import type {
   DaemonReviewVerdict,
   DecisionGate,
@@ -23,6 +24,7 @@ interface ReviewInboxState {
   packUnavailableReason: string | null
   error: string | null
   clearError: () => void
+  refreshListOnly: () => Promise<void>
   refresh: () => Promise<void>
   selectGate: (gateId: string | null) => Promise<void>
   selectRelativeGate: (delta: -1 | 1) => Promise<void>
@@ -65,6 +67,27 @@ export const useReviewInboxStore = create<ReviewInboxState>((set, get) => ({
   error: null,
 
   clearError: () => set({ error: null }),
+
+  refreshListOnly: async () => {
+    try {
+      const list = await reviewList({ pending_only: true, limit: 100 })
+      const gates = Array.isArray(list)
+        ? [...list].sort((a, b) => b.created_at - a.created_at)
+        : []
+      const prevActive = get().activeGateId
+      const nextActive =
+        prevActive && gates.some((g) => g.id === prevActive) ? prevActive : (gates[0]?.id ?? null)
+      set({
+        gates,
+        activeGateId: nextActive,
+        daemonUnavailable: false,
+      })
+    } catch (err) {
+      if (isMethodUnavailableError(err)) {
+        set({ gates: [], activeGateId: null, daemonUnavailable: true })
+      }
+    }
+  },
 
   refresh: async () => {
     set({ loadingList: true, error: null })
@@ -229,13 +252,17 @@ export const useReviewInboxStore = create<ReviewInboxState>((set, get) => ({
 }))
 
 export function initReviewInboxSync(): () => void {
-  const unsubWorkItem = eventBus.subscribe(TOPIC_WORK_ITEM_CHANGED, () => {
-    void useReviewInboxStore.getState().refresh()
-  })
-  const unsubBridge = eventBus.subscribe('bridge.status', (ev) => {
-    if (ev.state === 'connected') {
+  const syncAppropriate = () => {
+    const { activeWorkspace, triageTab } = useLayoutStore.getState()
+    if (activeWorkspace === 'triage' && triageTab === 'gates') {
       void useReviewInboxStore.getState().refresh()
+    } else {
+      void useReviewInboxStore.getState().refreshListOnly()
     }
+  }
+  const unsubWorkItem = eventBus.subscribe(TOPIC_WORK_ITEM_CHANGED, syncAppropriate)
+  const unsubBridge = eventBus.subscribe('bridge.status', (ev) => {
+    if (ev.state === 'connected') syncAppropriate()
   })
   return () => {
     unsubWorkItem()
