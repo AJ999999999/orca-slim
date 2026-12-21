@@ -374,6 +374,10 @@ pub struct VerifiedFact {
     pub digest: Option<String>,
 }
 
+fn default_evidence_status() -> String {
+    "not_verified".into()
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkHandoffPacket {
     pub work_item_id: String,
@@ -386,6 +390,16 @@ pub struct WorkHandoffPacket {
     pub modified_files: Vec<String>,
     #[serde(default)]
     pub open_questions: Vec<String>,
+    #[serde(default = "default_evidence_status")]
+    pub evidence_status: String,
+    #[serde(default)]
+    pub unchecked_paths: Vec<String>,
+    #[serde(default)]
+    pub excluded_scopes: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub likely_failure_point: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub strongest_counter_argument: Option<String>,
     pub created_at: i64,
 }
 
@@ -765,6 +779,19 @@ pub struct GoldenEvalSummary {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn handoff_packet_defaults_to_not_verified_and_carries_anti_gricean_fields() {
+        let legacy = r#"{"work_item_id":"wi-1","app_id":"app","owner_bot":"app","goal":"g","created_at":1}"#;
+        let packet: WorkHandoffPacket = serde_json::from_str(legacy).unwrap();
+        assert_eq!(packet.evidence_status, "not_verified");
+        assert!(packet.unchecked_paths.is_empty());
+        assert!(packet.excluded_scopes.is_empty());
+        let value = serde_json::to_value(&packet).unwrap();
+        assert_eq!(value["evidence_status"], "not_verified");
+        assert!(value.get("unchecked_paths").is_some());
+        assert!(value.get("excluded_scopes").is_some());
+    }
 
     #[test]
     fn validate_slug_rejects_traversal_and_invalid_chars() {

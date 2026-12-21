@@ -4,33 +4,117 @@
   "title": "WorkHandoffPacket",
   "type": "object",
   "additionalProperties": false,
-  "required": ["work_item_id", "app_id", "owner_bot", "goal", "created_at"],
+  "required": [
+    "work_item_id",
+    "app_id",
+    "owner_bot",
+    "goal",
+    "evidence_status",
+    "unchecked_paths",
+    "excluded_scopes",
+    "created_at"
+  ],
   "properties": {
-    "work_item_id": { "type": "string", "pattern": "^[A-Za-z0-9_-]{1,64}$" },
-    "app_id": { "type": "string", "pattern": "^[A-Za-z0-9_-]{1,64}$" },
-    "owner_bot": { "type": "string", "enum": ["cos", "sre", "cicd", "triage", "app", "etl"] },
-    "goal": { "type": "string", "minLength": 1, "maxLength": 2000 },
+    "work_item_id": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-]{1,64}$"
+    },
+    "app_id": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-]{1,64}$"
+    },
+    "owner_bot": {
+      "type": "string",
+      "enum": [
+        "cos",
+        "sre",
+        "cicd",
+        "triage",
+        "app",
+        "etl"
+      ]
+    },
+    "goal": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 2000
+    },
     "verified_facts": {
       "type": "array",
       "items": {
         "type": "object",
         "additionalProperties": false,
-        "required": ["claim", "source"],
+        "required": [
+          "claim",
+          "source"
+        ],
         "properties": {
-          "claim": { "type": "string", "minLength": 1, "maxLength": 500 },
-          "source": { "type": "string", "minLength": 1, "maxLength": 300 },
-          "digest": { "type": ["string", "null"], "maxLength": 128 }
+          "claim": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 500
+          },
+          "source": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 300
+          },
+          "digest": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "maxLength": 128
+          }
         }
       }
     },
     "modified_files": {
       "type": "array",
-      "items": { "type": "string", "maxLength": 300 }
+      "items": {
+        "type": "string",
+        "maxLength": 300
+      }
     },
     "open_questions": {
       "type": "array",
-      "items": { "type": "string", "maxLength": 500 }
+      "items": {
+        "type": "string",
+        "maxLength": 500
+      }
     },
-    "created_at": { "type": "integer" }
+    "created_at": {
+      "type": "integer"
+    },
+    "evidence_status": {
+      "type": "string",
+      "enum": [
+        "verified",
+        "partial_verified",
+        "not_verified"
+      ]
+    },
+    "unchecked_paths": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "maxLength": 300
+      }
+    },
+    "excluded_scopes": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "maxLength": 300
+      }
+    },
+    "likely_failure_point": {
+      "type": "string",
+      "maxLength": 1000
+    },
+    "strongest_counter_argument": {
+      "type": "string",
+      "maxLength": 1000
+    }
   }
 }
