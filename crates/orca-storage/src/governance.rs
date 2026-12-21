@@ -482,6 +482,26 @@ const OUTBOX_COLS: &str = "id, bot_id, project_id, work_item_id, app_name, targe
     status, edited_by_human, decided_by, decided_at, execution_receipt, created_at, \
     updated_at, executed_at";
 
+const BRIEFING_COLS: &str = "id, date_key, anchor_kind, status, summary_md, precheck_json, \
+    unchecked_paths_json, artifact_path, acknowledged_at, created_at";
+
+fn map_briefing_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<WorkdayBriefingRecord> {
+    let unchecked_raw: String = r.get(6)?;
+    let unchecked_paths = serde_json::from_str::<Vec<String>>(&unchecked_raw).unwrap_or_default();
+    Ok(WorkdayBriefingRecord {
+        id: r.get(0)?,
+        date_key: r.get(1)?,
+        anchor_kind: r.get(2)?,
+        status: r.get(3)?,
+        summary_md: r.get(4)?,
+        precheck_json: r.get(5)?,
+        unchecked_paths,
+        artifact_path: r.get(7)?,
+        acknowledged_at: r.get(8)?,
+        created_at: r.get(9)?,
+    })
+}
+
 fn map_outbox_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ActionOutboxRecord> {
     Ok(ActionOutboxRecord {
         id: r.get(0)?,
@@ -1595,6 +1615,95 @@ impl CoreDb {
             .collect::<Result<Vec<_>, _>>()?;
         Ok(rows)
     }
+
+    pub fn upsert_workday_briefing(
+        &self,
+        rec: &WorkdayBriefingRecord,
+    ) -> StorageResult<WorkdayBriefingRecord> {
+        self.assert_active()?;
+        if !matches!(rec.anchor_kind.as_str(), "boot" | "wrapup" | "dreaming") {
+            return Err(StorageError::Forbidden(format!(
+                "invalid briefing anchor_kind: {}",
+                rec.anchor_kind
+            )));
+        }
+        if !matches!(rec.status.as_str(), "quiet" | "published" | "notified") {
+            return Err(StorageError::Forbidden(format!(
+                "invalid briefing status: {}",
+                rec.status
+            )));
+        }
+        let _: serde_json::Value = serde_json::from_str(&rec.precheck_json)?;
+        let unchecked_json = serde_json::to_string(&rec.unchecked_paths)?;
+        let conn = self.lock_conn();
+        conn.execute(
+            "INSERT INTO workday_briefings
+               (id, date_key, anchor_kind, status, summary_md, precheck_json,
+                unchecked_paths_json, artifact_path, acknowledged_at, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+             ON CONFLICT(date_key, anchor_kind) DO UPDATE SET
+               status = excluded.status,
+               summary_md = excluded.summary_md,
+               precheck_json = excluded.precheck_json,
+               unchecked_paths_json = excluded.unchecked_paths_json,
+               artifact_path = excluded.artifact_path,
+               acknowledged_at = excluded.acknowledged_at,
+               created_at = excluded.created_at",
+            params![
+                rec.id,
+                rec.date_key,
+                rec.anchor_kind,
+                rec.status,
+                rec.summary_md,
+                rec.precheck_json,
+                unchecked_json,
+                rec.artifact_path,
+                rec.acknowledged_at,
+                rec.created_at,
+            ],
+        )?;
+        let sql = format!(
+            "SELECT {BRIEFING_COLS} FROM workday_briefings
+             WHERE date_key = ?1 AND anchor_kind = ?2"
+        );
+        Ok(conn.query_row(
+            &sql,
+            params![rec.date_key, rec.anchor_kind],
+            map_briefing_row,
+        )?)
+    }
+
+    pub fn get_workday_briefing(
+        &self,
+        date_key: &str,
+        anchor_kind: &str,
+    ) -> StorageResult<Option<WorkdayBriefingRecord>> {
+        let conn = self.lock_conn();
+        let sql = format!(
+            "SELECT {BRIEFING_COLS} FROM workday_briefings
+             WHERE date_key = ?1 AND anchor_kind = ?2"
+        );
+        Ok(conn
+            .query_row(&sql, params![date_key, anchor_kind], map_briefing_row)
+            .optional()?)
+    }
+
+    pub fn list_workday_briefings(
+        &self,
+        limit: usize,
+    ) -> StorageResult<Vec<WorkdayBriefingRecord>> {
+        let conn = self.lock_conn();
+        let lim = limit.clamp(1, 500) as i64;
+        let sql = format!(
+            "SELECT {BRIEFING_COLS} FROM workday_briefings
+             ORDER BY date_key DESC, created_at DESC LIMIT ?1"
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt
+            .query_map(params![lim], map_briefing_row)?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
 }
 
 #[cfg(test)]
@@ -2013,6 +2122,44 @@ mod tests {
         assert!(db
             .mark_action_outbox_executed("out-1", "failed", "again", 3001)
             .is_err());
+    }
+
+    #[test]
+    fn workday_briefing_upserts_by_date_and_anchor() {
+        let db = CoreDb::open_in_memory().unwrap();
+        let base = WorkdayBriefingRecord {
+            id: "brief-1".into(),
+            date_key: "2026-12-21".into(),
+            anchor_kind: "boot".into(),
+            status: "published".into(),
+            summary_md: "2 items".into(),
+            precheck_json: r#"{"open_gates":2}"#.into(),
+            unchecked_paths: vec!["ledger_dir_missing".into()],
+            artifact_path: None,
+            acknowledged_at: None,
+            created_at: 1000,
+        };
+        let saved = db.upsert_workday_briefing(&base).unwrap();
+        assert_eq!(saved.id, "brief-1");
+        assert_eq!(saved.unchecked_paths, vec!["ledger_dir_missing".to_string()]);
+
+        let mut updated = base.clone();
+        updated.id = "brief-2".into();
+        updated.status = "quiet".into();
+        updated.summary_md = "[quiet]".into();
+        updated.created_at = 2000;
+        let saved2 = db.upsert_workday_briefing(&updated).unwrap();
+        assert_eq!(saved2.id, "brief-1");
+        assert_eq!(saved2.status, "quiet");
+        assert_eq!(saved2.created_at, 2000);
+
+        let fetched = db.get_workday_briefing("2026-12-21", "boot").unwrap().unwrap();
+        assert_eq!(fetched.summary_md, "[quiet]");
+        assert_eq!(db.list_workday_briefings(10).unwrap().len(), 1);
+
+        let mut bad = base;
+        bad.anchor_kind = "noon".into();
+        assert!(db.upsert_workday_briefing(&bad).is_err());
     }
 
     #[test]

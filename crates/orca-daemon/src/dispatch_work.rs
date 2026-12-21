@@ -5,7 +5,7 @@ use crate::work_engine::{
     run_golden_eval_suite, sha256_hex, write_run_artifact_atomic, MAX_ARTIFACT_JSON_BYTES,
     MAX_REVIEW_PACK_BYTES,
 };
-use chrono::Utc;
+use chrono::{Datelike, Local, Timelike, Utc};
 use orca_context::{
     detect_model_upgrades, is_quota_error, next_fallback_model, sanitize_inline_untrusted,
     save_bot_markdown_file, update_bot_pinned_model, BotRegistry, MAX_BOT_MARKDOWN_LINES,
@@ -13,13 +13,14 @@ use orca_context::{
 };
 use orca_protocol::{
     validate_slug, AppCard, AppKind, BotId, BotSummary, CampaignSummary, CriticReport,
-    GoldenEvalSummary, InsightKind, ModelCatalogEntry, ModelUpgradeProposal, PinnedComment,
-    ReviewVerdict, TrackKind, UpgradePolicy, VerdictDecision, WaveState, WorkItemState, WorkLane,
+    DaemonNotification, GoldenEvalSummary, InsightKind, MailboxEventNotification,
+    ModelCatalogEntry, ModelUpgradeProposal, PinnedComment, ReviewVerdict, TrackKind,
+    UpgradePolicy, VerdictDecision, WaveState, WorkItemState, WorkLane,
 };
 use orca_storage::{
     BotScheduleRecord, EnqueueWorkItemInput, InsightRecord, NewActionOutboxInput,
     NewKnowledgeEntryInput, ProjectStateCardRecord, StorageError, TransitionWorkItemArgs,
-    DEFAULT_WAIVER_TTL_MS,
+    WorkdayBriefingRecord, DEFAULT_WAIVER_TTL_MS,
 };
 use serde_json::{json, Value};
 use std::path::Path;
@@ -103,6 +104,8 @@ pub async fn try_handle_work_with_roots(
         "outbox.mark_executed" => Some(handle_outbox_mark_executed(state, &params)),
         "watchdog.record_run" => Some(handle_watchdog_record_run(state, &params)),
         "watchdog.list_runs" => Some(handle_watchdog_list_runs(state, &params)),
+        "briefing.list" => Some(handle_briefing_list(state, &params)),
+        "briefing.get" => Some(handle_briefing_get(state, &params)),
         _ => None,
     }
 }
@@ -1064,6 +1067,17 @@ fn handle_bot_schedule_upsert(
         .get("local_time_hhmm")
         .and_then(Value::as_str)
         .map(ToOwned::to_owned);
+    if let Some(ref hhmm) = local_time_hhmm {
+        if parse_hhmm(hhmm).is_none() {
+            return Err((-32602, format!("invalid local_time_hhmm (expected HH:MM): {hhmm}")));
+        }
+    }
+    let weekday_mask = params.get("weekday_mask").and_then(Value::as_i64);
+    if let Some(mask) = weekday_mask {
+        if !(0..=127).contains(&mask) {
+            return Err((-32602, format!("invalid weekday_mask (expected 0..=127): {mask}")));
+        }
+    }
     let catchup_on_wake = params
         .get("catchup_on_wake")
         .and_then(Value::as_bool)
@@ -1094,7 +1108,7 @@ fn handle_bot_schedule_upsert(
             schedule_kind,
             interval_mins: Some(interval_mins),
             local_time_hhmm,
-            weekday_mask: None,
+            weekday_mask,
             catchup_on_wake,
             action,
             enabled,
@@ -1143,34 +1157,225 @@ fn handle_bot_schedule_run(
     Ok(json!({ "schedule": entry, "work_item": wi }))
 }
 
+fn parse_hhmm(raw: &str) -> Option<u32> {
+    let (h, m) = raw.trim().split_once(':')?;
+    let h: u32 = h.trim().parse().ok()?;
+    let m: u32 = m.trim().parse().ok()?;
+    if h < 24 && m < 60 {
+        Some(h * 60 + m)
+    } else {
+        None
+    }
+}
+
+fn local_date_key_and_minutes(now_ms: i64) -> (String, u32, u32) {
+    let utc = chrono::DateTime::<Utc>::from_timestamp_millis(now_ms).unwrap_or_else(Utc::now);
+    let local = utc.with_timezone(&Local);
+    (
+        local.format("%Y-%m-%d").to_string(),
+        local.weekday().num_days_from_monday(),
+        local.hour() * 60 + local.minute(),
+    )
+}
+
+fn anchor_schedule_due(item: &BotScheduleRecord, weekday: u32, local_minutes: u32) -> bool {
+    let mask = item
+        .weekday_mask
+        .unwrap_or_else(|| match item.schedule_kind.as_str() {
+            "weekly_dreaming" => 1 << 6,
+            _ => 0b0011111,
+        });
+    if mask & (1i64 << weekday) == 0 {
+        return false;
+    }
+    let Some(hhmm) = item.local_time_hhmm.as_deref() else {
+        return true;
+    };
+    let Some(scheduled) = parse_hhmm(hhmm) else {
+        return true;
+    };
+    if local_minutes < scheduled {
+        return false;
+    }
+    item.catchup_on_wake || local_minutes <= scheduled + 30
+}
+
+fn build_briefing(
+    state: &Arc<DaemonState>,
+    anchor_kind: &str,
+    date_key: &str,
+    now_ms: i64,
+) -> WorkdayBriefingRecord {
+    let pending_gates = state
+        .core_db
+        .list_decision_gates(None, true, 500)
+        .map(|gates| gates.len())
+        .unwrap_or(0);
+    let queued_items = state
+        .core_db
+        .list_work_items(None, Some(WorkItemState::Queued), None, 500)
+        .map(|items| items.len())
+        .unwrap_or(0);
+    let open_waivers = state
+        .core_db
+        .list_waivers(None, Some("open"))
+        .map(|waivers| waivers.len())
+        .unwrap_or(0);
+    let due_followups = state
+        .core_db
+        .list_projects()
+        .map(|projects| {
+            projects
+                .into_iter()
+                .filter(|project| {
+                    state
+                        .core_db
+                        .get_project_state_card(&project.id)
+                        .ok()
+                        .flatten()
+                        .and_then(|card| card.follow_up_date)
+                        .map(|date| date.as_str() <= date_key)
+                        .unwrap_or(false)
+                })
+                .count()
+        })
+        .unwrap_or(0);
+    let mut unchecked_paths = Vec::new();
+    if !state.ledger_dir.is_dir() {
+        unchecked_paths.push("ledger_dir_missing".to_string());
+    }
+    let total = pending_gates + queued_items + open_waivers + due_followups;
+    let status = if total == 0 { "quiet" } else { "published" };
+    let summary_md = if total == 0 {
+        "[quiet] No pending gates, queued work, open waivers, or due follow-ups.".to_string()
+    } else {
+        format!(
+            "## {anchor_kind} briefing ({date_key})\n- Pending decision gates: {pending_gates}\n- Queued work items: {queued_items}\n- Open waivers: {open_waivers}\n- Due follow-ups: {due_followups}"
+        )
+    };
+    let precheck_json = json!({
+        "anchor_kind": anchor_kind,
+        "pending_gates": pending_gates,
+        "queued_work_items": queued_items,
+        "open_waivers": open_waivers,
+        "due_followups": due_followups,
+        "unchecked_paths": unchecked_paths,
+    })
+    .to_string();
+    let rec = WorkdayBriefingRecord {
+        id: format!("brief-{date_key}-{anchor_kind}"),
+        date_key: date_key.to_string(),
+        anchor_kind: anchor_kind.to_string(),
+        status: status.to_string(),
+        summary_md,
+        precheck_json,
+        unchecked_paths,
+        artifact_path: None,
+        acknowledged_at: None,
+        created_at: now_ms,
+    };
+    state.core_db.upsert_workday_briefing(&rec).unwrap_or(rec)
+}
+
 /// Scans persisted bot schedules in `orca-core.db` and enqueues work items for any enabled due schedule.
+/// Workday boot/wrapup/dreaming schedules honor local time, weekday mask, and catch-up; they write a
+/// `workday_briefings` row (or `[quiet]`) before emitting any notification or work item.
 pub fn run_due_bot_schedules(state: &Arc<DaemonState>, now_ms: i64) -> usize {
     let items = load_schedules_vec(state);
     if items.is_empty() {
         return 0;
     }
-
+    let (date_key, weekday, local_minutes) = local_date_key_and_minutes(now_ms);
     let mut enqueued = 0usize;
-    let date_key = Utc::now().format("%Y-%m-%d").to_string();
     for item in items {
         if !item.enabled {
             continue;
         }
-        let interval_mins = item.interval_mins.unwrap_or(60).max(1);
-        let interval_ms = interval_mins.saturating_mul(60_000);
-        let is_due = match item.schedule_kind.as_str() {
-            "workday_boot" | "workday_wrapup" | "weekly_dreaming" => {
-                item.last_date_key.as_deref() != Some(date_key.as_str())
-            }
-            _ => match item.last_run_at {
+        let is_anchor = matches!(
+            item.schedule_kind.as_str(),
+            "workday_boot" | "workday_wrapup" | "weekly_dreaming"
+        );
+        let is_due = if is_anchor {
+            item.last_date_key.as_deref() != Some(date_key.as_str())
+                && anchor_schedule_due(&item, weekday, local_minutes)
+        } else {
+            let interval_mins = item.interval_mins.unwrap_or(60).max(1);
+            let interval_ms = interval_mins.saturating_mul(60_000);
+            match item.last_run_at {
                 None => true,
                 Some(prev) => now_ms.saturating_sub(prev) >= interval_ms,
-            },
+            }
         };
         if !is_due {
             continue;
         }
 
+        if is_anchor {
+            let anchor_kind = match item.schedule_kind.as_str() {
+                "workday_boot" => "boot",
+                "workday_wrapup" => "wrapup",
+                _ => "dreaming",
+            };
+            let briefing = build_briefing(state, anchor_kind, &date_key, now_ms);
+            let _ = state
+                .core_db
+                .mark_bot_schedule_run(&item.id, now_ms, Some(&date_key));
+            state
+                .event_bus
+                .publish(DaemonNotification::MailboxEvent(MailboxEventNotification {
+                    run_id: format!("briefing:{date_key}:{anchor_kind}"),
+                    seq: 0,
+                    from_session_id: None,
+                    to_session_id: None,
+                    kind: if briefing.status == "quiet" {
+                        "briefing.quiet".into()
+                    } else {
+                        "briefing.published".into()
+                    },
+                    body: json!({
+                        "briefing_id": briefing.id,
+                        "date_key": briefing.date_key,
+                        "anchor_kind": briefing.anchor_kind,
+                        "status": briefing.status,
+                        "summary_md": briefing.summary_md,
+                        "unchecked_paths": briefing.unchecked_paths,
+                    }),
+                    created_at: now_ms,
+                }));
+            if briefing.status == "quiet" {
+                continue;
+            }
+            let bot_id = BotId::from_str(&item.bot_id).unwrap_or(BotId::Cos);
+            let wi_id = format!("sched-wi-{}", Uuid::new_v4().simple());
+            if let Ok(wi) = state.core_db.enqueue_work_item(&EnqueueWorkItemInput {
+                id: wi_id,
+                app_id: "fleet".into(),
+                app_kind: AppKind::Service,
+                owner_bot: bot_id,
+                dedupe_key: format!("sched:{}:{}", item.id, date_key),
+                title: format!("[Schedule] {}", item.label),
+                priority: 1,
+                payload: json!({
+                    "schedule_id": item.id,
+                    "schedule_kind": item.schedule_kind,
+                    "action": item.action,
+                    "briefing_id": briefing.id,
+                    "briefing_status": briefing.status,
+                }),
+                now_ms,
+                lane: WorkLane::Ops,
+                campaign_id: None,
+                wave_id: None,
+                track: None,
+            }) {
+                enqueued += 1;
+                emit_work_item_changed(state, &wi, None);
+            }
+            continue;
+        }
+
+        let interval_mins = item.interval_mins.unwrap_or(60).max(1);
+        let interval_ms = interval_mins.saturating_mul(60_000);
         let bot_id = BotId::from_str(&item.bot_id).unwrap_or(BotId::Cos);
         let wi_id = format!("sched-wi-{}", Uuid::new_v4().simple());
         if let Ok(wi) = state.core_db.enqueue_work_item(&EnqueueWorkItemInput {
@@ -1643,6 +1848,31 @@ fn handle_watchdog_list_runs(
         .list_watchdog_runs(limit)
         .map_err(map_storage_err)?;
     serde_json::to_value(runs).map_err(internal)
+}
+
+fn handle_briefing_list(state: &Arc<DaemonState>, params: &Value) -> Result<Value, (i32, String)> {
+    let limit = params.get("limit").and_then(Value::as_u64).unwrap_or(20) as usize;
+    let briefings = state
+        .core_db
+        .list_workday_briefings(limit)
+        .map_err(map_storage_err)?;
+    serde_json::to_value(briefings).map_err(internal)
+}
+
+fn handle_briefing_get(state: &Arc<DaemonState>, params: &Value) -> Result<Value, (i32, String)> {
+    let date_key = req_str(params, "date_key")?;
+    let anchor_kind = req_str(params, "anchor_kind")?;
+    let briefing = state
+        .core_db
+        .get_workday_briefing(&date_key, &anchor_kind)
+        .map_err(map_storage_err)?
+        .ok_or_else(|| {
+            (
+                -32004,
+                format!("briefing not found: {date_key}/{anchor_kind}"),
+            )
+        })?;
+    serde_json::to_value(briefing).map_err(internal)
 }
 
 fn handle_governance_metrics(
@@ -2363,6 +2593,152 @@ mod tests {
 
         // Immediately polling again must not re-enqueue before interval_mins elapses.
         assert_eq!(run_due_bot_schedules(&state, now_ms + 5_000), 0);
+    }
+
+    #[test]
+    fn anchor_schedule_due_honors_time_window_and_catchup() {
+        let mut item = BotScheduleRecord {
+            id: "sched-anchor".into(),
+            bot_id: "cos".into(),
+            label: "Boot".into(),
+            schedule_kind: "workday_boot".into(),
+            interval_mins: None,
+            local_time_hhmm: Some("09:00".into()),
+            weekday_mask: Some(31),
+            catchup_on_wake: false,
+            action: "boot_briefing".into(),
+            enabled: true,
+            last_run_at: None,
+            last_date_key: None,
+            created_at: 1,
+            updated_at: 1,
+        };
+        assert!(!anchor_schedule_due(&item, 0, 8 * 60 + 59));
+        assert!(anchor_schedule_due(&item, 0, 9 * 60));
+        assert!(anchor_schedule_due(&item, 0, 9 * 60 + 30));
+        assert!(!anchor_schedule_due(&item, 0, 9 * 60 + 31));
+        item.catchup_on_wake = true;
+        assert!(anchor_schedule_due(&item, 0, 15 * 60));
+        assert!(!anchor_schedule_due(&item, 5, 9 * 60));
+    }
+
+    #[tokio::test]
+    async fn workday_schedule_records_briefing_before_notify_and_respects_quiet() {
+        use chrono::TimeZone;
+        let dir = tempdir().unwrap();
+        let state = test_state(dir.path());
+        let config_root = dir.path().join("cfg");
+        let runs_root = dir.path().join("runs");
+        let evals_root = dir.path().join("evals");
+
+        let sched = try_handle_work_with_roots(
+            &state,
+            "bot.schedule_upsert",
+            json!({
+                "id": "sched-boot-1",
+                "bot_id": "cos",
+                "label": "Morning boot",
+                "schedule_kind": "workday_boot",
+                "local_time_hhmm": "09:00",
+                "weekday_mask": 31,
+                "catchup_on_wake": true,
+                "action": "boot_briefing",
+                "enabled": true
+            }),
+            &config_root,
+            &runs_root,
+            &evals_root,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(sched["local_time_hhmm"], "09:00");
+        assert_eq!(sched["weekday_mask"], 31);
+
+        let before = Local
+            .with_ymd_and_hms(2026, 12, 21, 8, 59, 0)
+            .single()
+            .unwrap()
+            .timestamp_millis();
+        assert_eq!(run_due_bot_schedules(&state, before), 0);
+
+        let due = Local
+            .with_ymd_and_hms(2026, 12, 21, 9, 1, 0)
+            .single()
+            .unwrap()
+            .timestamp_millis();
+        assert_eq!(run_due_bot_schedules(&state, due), 0);
+        let quiet = state
+            .core_db
+            .get_workday_briefing("2026-12-21", "boot")
+            .unwrap()
+            .unwrap();
+        assert_eq!(quiet.status, "quiet");
+        assert!(quiet.summary_md.starts_with("[quiet]"));
+        assert!(quiet
+            .unchecked_paths
+            .contains(&"ledger_dir_missing".to_string()));
+        assert_eq!(run_due_bot_schedules(&state, due + 60_000), 0);
+
+        let got = try_handle_work_with_roots(
+            &state,
+            "briefing.get",
+            json!({ "date_key": "2026-12-21", "anchor_kind": "boot" }),
+            &config_root,
+            &runs_root,
+            &evals_root,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(got["status"], "quiet");
+
+        state
+            .core_db
+            .insert_waiver(
+                "waiv-1",
+                "p1",
+                None,
+                "fast_lint",
+                "maintenance",
+                due + 7 * 24 * 60 * 60 * 1000,
+                "owner",
+                due,
+            )
+            .unwrap();
+        let next_day = Local
+            .with_ymd_and_hms(2026, 12, 22, 9, 1, 0)
+            .single()
+            .unwrap()
+            .timestamp_millis();
+        assert_eq!(run_due_bot_schedules(&state, next_day), 1);
+        let published = state
+            .core_db
+            .get_workday_briefing("2026-12-22", "boot")
+            .unwrap()
+            .unwrap();
+        assert_eq!(published.status, "published");
+        assert!(published.summary_md.contains("Open waivers: 1"));
+
+        let saturday = Local
+            .with_ymd_and_hms(2026, 12, 26, 9, 1, 0)
+            .single()
+            .unwrap()
+            .timestamp_millis();
+        assert_eq!(run_due_bot_schedules(&state, saturday), 0);
+
+        let listed = try_handle_work_with_roots(
+            &state,
+            "briefing.list",
+            json!({ "limit": 10 }),
+            &config_root,
+            &runs_root,
+            &evals_root,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(listed.as_array().unwrap().len(), 2);
     }
 
     #[tokio::test]
