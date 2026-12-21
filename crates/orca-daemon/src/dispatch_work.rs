@@ -1441,6 +1441,27 @@ fn handle_knowledge_promote(
         .get_knowledge_entry(&id)
         .map_err(map_storage_err)?
         .ok_or_else(|| (-32004, format!("knowledge_entry not found: {id}")))?;
+    if (existing.authority_level == "workaround"
+        || existing.body.trim().to_ascii_lowercase().starts_with("[workaround]"))
+        && (target_trust_tier == "trusted_kernel" || target_scope == "global")
+    {
+        return Err((
+            -32003,
+            "[workaround] entries cannot be pinned or promoted globally".into(),
+        ));
+    }
+    let updated = state
+        .core_db
+        .promote_knowledge_entry(
+            &id,
+            &target_scope,
+            target_scope_id,
+            target_trust_tier,
+            promoted_by,
+            is_human,
+            now_ms,
+        )
+        .map_err(map_storage_err)?;
     if is_human && state.ledger_dir.is_dir() {
         if existing.source_file.as_deref() == Some("lessons.md") {
             if target_trust_tier == "trusted_kernel" {
@@ -1475,18 +1496,6 @@ fn handle_knowledge_promote(
             .map_err(|err| (-32000, err))?;
         }
     }
-    let updated = state
-        .core_db
-        .promote_knowledge_entry(
-            &id,
-            &target_scope,
-            target_scope_id,
-            target_trust_tier,
-            promoted_by,
-            is_human,
-            now_ms,
-        )
-        .map_err(map_storage_err)?;
     let _ = state.index_db.upsert_knowledge_fts(
         &updated.id,
         &updated.scope,
@@ -1517,26 +1526,33 @@ fn handle_knowledge_retire(
         .get("is_human")
         .and_then(Value::as_bool)
         .unwrap_or(false);
+    let superseded_by = params.get("superseded_by").and_then(Value::as_str);
     let now_ms = Utc::now().timestamp_millis();
     let existing = state
         .core_db
         .get_knowledge_entry(&id)
         .map_err(map_storage_err)?
         .ok_or_else(|| (-32004, format!("knowledge_entry not found: {id}")))?;
+    let updated = state
+        .core_db
+        .retire_knowledge_entry(&id, is_human, now_ms)
+        .map_err(map_storage_err)?;
     if is_human && state.ledger_dir.is_dir() {
+        let msg = if let Some(rule) = superseded_by {
+            format!("orca: graduate lesson to {rule}")
+        } else {
+            "orca: retire knowledge entry".into()
+        };
         crate::ledger::retire_ledger_entry_locked(
             &state.ledger_dir,
             &state.self_writes,
             existing.source_file.as_deref(),
             &existing.body,
-            "orca: retire knowledge entry",
+            superseded_by,
+            &msg,
         )
         .map_err(|err| (-32000, err))?;
     }
-    let updated = state
-        .core_db
-        .retire_knowledge_entry(&id, is_human, now_ms)
-        .map_err(map_storage_err)?;
     let _ = state.index_db.upsert_knowledge_fts(
         &updated.id,
         &updated.scope,

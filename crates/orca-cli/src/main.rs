@@ -1,5 +1,6 @@
 mod eval_cmds;
 mod git_cmds;
+mod phase4_cmds;
 mod stream;
 
 use anyhow::{anyhow, Result};
@@ -98,6 +99,11 @@ enum Commands {
     Review {
         #[command(subcommand)]
         action: ReviewAction,
+    },
+    ChaosDrill,
+    CleanupAudit {
+        #[arg(long, default_value = ".")]
+        root: std::path::PathBuf,
     },
 }
 
@@ -304,8 +310,21 @@ async fn main() -> Result<()> {
         return stream::stream_notifications(&endpoint, topics, filters).await;
     }
 
+    if let Commands::ChaosDrill = cli.command {
+        let report = phase4_cmds::run_chaos_drill()?;
+        println!("{}", serde_json::to_string_pretty(&report)?);
+        return Ok(());
+    }
+    if let Commands::CleanupAudit { root } = cli.command {
+        let report = phase4_cmds::run_cleanup_audit(&root)?;
+        println!("{}", serde_json::to_string_pretty(&report)?);
+        return Ok(());
+    }
+
     let (method, params) = match cli.command {
-        Commands::Stream { .. } => unreachable!(),
+        Commands::Stream { .. } | Commands::ChaosDrill | Commands::CleanupAudit { .. } => {
+            unreachable!()
+        }
         Commands::Git { action } => git_action_to_rpc(action),
         Commands::Hooks { action } => hooks_action_to_rpc(action),
         Commands::DiffComment { action } => diff_comment_action_to_rpc(action),

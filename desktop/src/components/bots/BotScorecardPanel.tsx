@@ -10,9 +10,9 @@ import {
   Shield,
   XCircle,
 } from 'lucide-react'
-import { botApplyModelUpgrade, waveList } from '../../rpc'
+import { botApplyModelUpgrade, governanceMetrics, waveList } from '../../rpc'
 import { useBotScorecardStore } from '../../stores/botScorecardStore'
-import type { WaveRecord } from '../../types/workbench'
+import type { GovernanceMetrics, WaveRecord } from '../../types/workbench'
 
 type ScorecardTab = 'bots' | 'apps' | 'campaigns'
 
@@ -45,11 +45,19 @@ export function BotScorecardPanel() {
 
   const [tab, setTab] = useState<ScorecardTab>('bots')
   const [waves, setWaves] = useState<WaveRecord[]>([])
+  const [govMetrics, setGovMetrics] = useState<GovernanceMetrics | null>(null)
   const [upgradingBot, setUpgradingBot] = useState<string | null>(null)
 
   useEffect(() => {
     void refresh()
   }, [refresh])
+
+  useEffect(() => {
+    if (daemonUnavailable) return
+    governanceMetrics()
+      .then((res) => setGovMetrics(res))
+      .catch(() => setGovMetrics(null))
+  }, [daemonUnavailable, loading])
 
   useEffect(() => {
     if (tab !== 'campaigns' || daemonUnavailable) return
@@ -143,6 +151,28 @@ export function BotScorecardPanel() {
           <button type="button" className="icon-btn" onClick={clearError} aria-label="Dismiss error">
             <XCircle size={12} />
           </button>
+        </div>
+      )}
+
+      {govMetrics && (
+        <div
+          className="scorecard-eval-banner"
+          data-testid="governance-metrics-strip"
+          title="Governance friction metrics: ignore / undo / reuse"
+        >
+          <span className="muted-xs">Ignore:</span>
+          <span className="mono">{formatPercent(govMetrics.ignore_rate)}</span>
+          <span className="muted-xs">Undo:</span>
+          <span className="mono">{formatPercent(govMetrics.undo_rate)}</span>
+          <span className="muted-xs">Reuse:</span>
+          <span className="mono">
+            {govMetrics.reused_global_entries}/{govMetrics.active_global_entries}
+          </span>
+          {govMetrics.expired_waivers > 0 && (
+            <span className="badge badge-red">
+              {govMetrics.expired_waivers} expired waiver{govMetrics.expired_waivers === 1 ? '' : 's'}
+            </span>
+          )}
         </div>
       )}
 

@@ -1030,6 +1030,17 @@ async fn run_claimed_work_item_inner(
         },
     ];
     checks.push(crate::eval_toolchain::run_test_tampering_check(&cwd));
+    checks.push(crate::eval_toolchain::run_unsolicited_md_check(
+        &cwd,
+        &state.ledger_dir,
+    ));
+    checks.push(crate::eval_toolchain::run_inline_suppression_check(&cwd));
+    if let Some(check) = crate::eval_toolchain::run_url_only_comment_check(&cwd, &app_tier) {
+        checks.push(check);
+    }
+    if let Some(check) = crate::eval_toolchain::run_instruction_eval_gate(&cwd, &changed_files) {
+        checks.push(check);
+    }
     checks.extend(crate::eval_toolchain::run_deterministic_checks(
         &cwd,
         &changed_files,

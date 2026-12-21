@@ -433,6 +433,254 @@ fn run_tool_check(name: &str, tool: &str, args: &[String], cwd: &Path) -> EvalCh
     run_command_check(name, &bin, args, cwd)
 }
 
+const SUPPRESSION_MARKERS: &[&str] = &[
+    "eslint-disable",
+    "oxlint-disable",
+    "@ts-ignore",
+    "@ts-expect-error",
+    "@ts-nocheck",
+    "# noqa",
+    "# type: ignore",
+    "# pyright: ignore",
+    "# ruff: noqa",
+    "#pragma warning disable",
+    "[suppressmessage(",
+];
+
+fn is_allowed_new_markdown(rel: &str, ledger_dir: &Path) -> bool {
+    let lower = rel.to_ascii_lowercase();
+    let name = lower.rsplit('/').next().unwrap_or(&lower);
+    if lower == "readme.md"
+        || lower == "changelog.md"
+        || lower == "agents.md"
+        || lower == "copilot-instructions.md"
+        || lower == ".copilot/work/state.md"
+        || lower.starts_with("docs/")
+        || lower.starts_with("skills/")
+        || lower.contains("/docs/")
+        || lower.contains("/skills/")
+        || name == "readme.md"
+        || name == "changelog.md"
+    {
+        return true;
+    }
+    let ledger_norm = ledger_dir
+        .to_string_lossy()
+        .replace('\\', "/")
+        .trim_end_matches('/')
+        .to_ascii_lowercase();
+    !ledger_norm.is_empty() && lower.starts_with(&format!("{ledger_norm}/"))
+}
+
+pub fn run_unsolicited_md_check(cwd: &Path, ledger_dir: &Path) -> EvalCheck {
+    let started = Instant::now();
+    let Some(status_map) = changed_status_map(cwd) else {
+        return eval_check(
+            "unsolicited_markdown",
+            true,
+            "not_verified",
+            Some("worktree is not a git repository".into()),
+            started.elapsed().as_millis() as u64,
+        );
+    };
+    let mut blocked: Vec<String> = status_map
+        .into_iter()
+        .filter(|(path, status)| {
+            matches!(*status, 'A' | '?')
+                && path.to_ascii_lowercase().ends_with(".md")
+                && !is_allowed_new_markdown(path, ledger_dir)
+        })
+        .map(|(path, _)| path)
+        .collect();
+    blocked.sort();
+    let detail = if blocked.is_empty() {
+        "no unsolicited new markdown files detected".into()
+    } else {
+        format!("unsolicited new markdown file(s): {}", blocked.join(", "))
+    };
+    eval_check(
+        "unsolicited_markdown",
+        blocked.is_empty(),
+        "verified",
+        Some(detail),
+        started.elapsed().as_millis() as u64,
+    )
+}
+
+fn find_suppression_marker(line: &str) -> Option<&'static str> {
+    let lower = line.to_ascii_lowercase();
+    SUPPRESSION_MARKERS
+        .iter()
+        .copied()
+        .find(|marker| lower.contains(marker))
+}
+
+fn is_source_file_for_guardrails(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    [
+        ".ts", ".tsx", ".js", ".jsx", ".vue", ".mjs", ".cjs", ".py", ".cs", ".rs",
+    ]
+    .iter()
+    .any(|ext| lower.ends_with(ext))
+}
+
+/// Checks only newly added lines (diff against HEAD + new/untracked files) so legacy
+/// suppressions do not block unrelated edits.
+pub fn run_inline_suppression_check(cwd: &Path) -> EvalCheck {
+    let started = Instant::now();
+    let Some(status_map) = changed_status_map(cwd) else {
+        return eval_check(
+            "inline_suppressions",
+            true,
+            "not_verified",
+            Some("worktree is not a git repository".into()),
+            started.elapsed().as_millis() as u64,
+        );
+    };
+    let mut hits = Vec::new();
+    if let Some(diff) = run_git(cwd, &["diff", "-U0", "--no-renames", "HEAD"]) {
+        let mut current_file = String::new();
+        for line in diff.lines() {
+            if let Some(path) = line.strip_prefix("+++ b/") {
+                current_file = normalize_rel(path.trim());
+                continue;
+            }
+            if !is_source_file_for_guardrails(&current_file) {
+                continue;
+            }
+            if let Some(added) = line.strip_prefix('+') {
+                if added.starts_with("++") {
+                    continue;
+                }
+                if let Some(marker) = find_suppression_marker(added) {
+                    hits.push(format!("{current_file} ({marker})"));
+                }
+            }
+        }
+    }
+    for (path, status) in &status_map {
+        if !matches!(*status, 'A' | '?') || !is_source_file_for_guardrails(path) {
+            continue;
+        }
+        if let Ok(content) = std::fs::read_to_string(cwd.join(path)) {
+            for line in content.lines() {
+                if let Some(marker) = find_suppression_marker(line) {
+                    hits.push(format!("{path} ({marker})"));
+                    break;
+                }
+            }
+        }
+    }
+    hits.sort();
+    hits.dedup();
+    let detail = if hits.is_empty() {
+        "no newly added inline lint/type suppressions detected".into()
+    } else {
+        format!("newly added inline suppression(s): {}", hits.join(", "))
+    };
+    eval_check(
+        "inline_suppressions",
+        hits.is_empty(),
+        "verified",
+        Some(detail),
+        started.elapsed().as_millis() as u64,
+    )
+}
+
+/// Opt-in URL-only comment check for Tier-A repos containing `.orca-url-only-comments`.
+pub fn run_url_only_comment_check(cwd: &Path, app_tier: &str) -> Option<EvalCheck> {
+    if !app_tier.eq_ignore_ascii_case("A") || !cwd.join(".orca-url-only-comments").is_file() {
+        return None;
+    }
+    let started = Instant::now();
+    let diff = run_git(cwd, &["diff", "-U0", "--no-renames", "HEAD"])?;
+    let mut current_file = String::new();
+    let mut violations = Vec::new();
+    for line in diff.lines() {
+        if let Some(path) = line.strip_prefix("+++ b/") {
+            current_file = normalize_rel(path.trim());
+            continue;
+        }
+        if !is_source_file_for_guardrails(&current_file) {
+            continue;
+        }
+        let Some(added) = line.strip_prefix('+') else {
+            continue;
+        };
+        if added.starts_with("++") {
+            continue;
+        }
+        let trimmed = added.trim_start();
+        let is_comment = (trimmed.starts_with("//") && !trimmed.starts_with("///"))
+            || (trimmed.starts_with('#') && !trimmed.starts_with("#!"));
+        if is_comment && !trimmed.contains("http://") && !trimmed.contains("https://") {
+            violations.push(current_file.clone());
+        }
+    }
+    violations.sort();
+    violations.dedup();
+    let detail = if violations.is_empty() {
+        "all added comments link an external URL".into()
+    } else {
+        format!(
+            "added non-URL comment(s) in Tier-A opt-in repo: {}",
+            violations.join(", ")
+        )
+    };
+    Some(eval_check(
+        "url_only_comments",
+        violations.is_empty(),
+        "verified",
+        Some(detail),
+        started.elapsed().as_millis() as u64,
+    ))
+}
+
+/// Flags edits to agent instruction/rule/skill files so regression evals run before merge.
+pub fn run_instruction_eval_gate(cwd: &Path, changed: &[String]) -> Option<EvalCheck> {
+    let mut touched: Vec<String> = changed
+        .iter()
+        .filter(|path| {
+            let lower = path.to_ascii_lowercase();
+            let name = lower.rsplit('/').next().unwrap_or(&lower);
+            if matches!(name, "copilot-instructions.md" | "agents.md" | "bot-soul.md")
+                || lower.starts_with("skills/")
+                || lower.contains("/skills/")
+            {
+                return true;
+            }
+            if name == "lessons.md" {
+                return run_git(cwd, &["diff", "-U0", "HEAD", "--", path])
+                    .map(|diff| {
+                        diff.lines().any(|line| {
+                            (line.starts_with('+') || line.starts_with('-'))
+                                && !line.starts_with("+++")
+                                && !line.starts_with("---")
+                                && line.to_ascii_lowercase().contains("pinned")
+                        })
+                    })
+                    .unwrap_or(false);
+            }
+            false
+        })
+        .cloned()
+        .collect();
+    if touched.is_empty() {
+        return None;
+    }
+    touched.sort();
+    Some(eval_check(
+        "instruction_eval_gate",
+        true,
+        "not_verified",
+        Some(format!(
+            "rule/skill edit requires regression eval replay (chaos-drill): {}",
+            touched.join(", ")
+        )),
+        0,
+    ))
+}
+
 pub fn run_deterministic_checks(cwd: &Path, changed: &[String]) -> Vec<EvalCheck> {
     let existing: Vec<String> = changed
         .iter()
@@ -537,6 +785,14 @@ pub fn run_deterministic_checks(cwd: &Path, changed: &[String]) -> Vec<EvalCheck
         ];
         args.extend(iac_files);
         checks.push(run_tool_check("trivy_config", "trivy", &args, cwd));
+    }
+
+    let has_importlinter = cwd.join(".importlinter").is_file()
+        || std::fs::read_to_string(cwd.join("pyproject.toml"))
+            .map(|s| s.contains("[tool.importlinter]"))
+            .unwrap_or(false);
+    if has_importlinter {
+        checks.push(run_tool_check("import_linter", "lint-imports", &[], cwd));
     }
 
     if checks.is_empty() {
@@ -668,5 +924,86 @@ value.should(equal(1));
         assert!(detail.contains("skip"), "detail: {detail}");
         assert!(detail.contains("assertion count dropped"), "detail: {detail}");
         assert!(detail.contains("deleted test file"), "detail: {detail}");
+    }
+
+    #[test]
+    fn unsolicited_md_blocks_notes_and_allows_allowlist() {
+        let dir = tempdir().unwrap();
+        let ledger = dir.path().join("ledger");
+        run_git(dir.path(), &["init"]).unwrap();
+        run_git(dir.path(), &["config", "user.email", "test@example.com"]).unwrap();
+        run_git(dir.path(), &["config", "user.name", "Test"]).unwrap();
+        run_git(dir.path(), &["config", "commit.gpgsign", "false"]).unwrap();
+        std::fs::write(dir.path().join("init.txt"), "ok\n").unwrap();
+        run_git(dir.path(), &["add", "-A"]).unwrap();
+        run_git(dir.path(), &["commit", "-m", "base"]).unwrap();
+
+        std::fs::create_dir_all(dir.path().join("docs")).unwrap();
+        std::fs::write(dir.path().join("docs/adr.md"), "# ADR\n").unwrap();
+        std::fs::write(dir.path().join("README.md"), "# Readme\n").unwrap();
+        let clean = run_unsolicited_md_check(dir.path(), &ledger);
+        assert!(clean.passed, "detail: {:?}", clean.detail);
+
+        std::fs::write(dir.path().join("notes.md"), "# Slop\n").unwrap();
+        let blocked = run_unsolicited_md_check(dir.path(), &ledger);
+        assert!(!blocked.passed);
+        assert!(blocked.detail.unwrap_or_default().contains("notes.md"));
+    }
+
+    #[test]
+    fn inline_suppression_ban_is_diff_only_and_tier_a_url_comment_is_opt_in() {
+        let dir = tempdir().unwrap();
+        run_git(dir.path(), &["init"]).unwrap();
+        run_git(dir.path(), &["config", "user.email", "test@example.com"]).unwrap();
+        run_git(dir.path(), &["config", "user.name", "Test"]).unwrap();
+        run_git(dir.path(), &["config", "commit.gpgsign", "false"]).unwrap();
+        std::fs::write(
+            dir.path().join("legacy.py"),
+            "def old():  # noqa: E501\n    return 1\n",
+        )
+        .unwrap();
+        run_git(dir.path(), &["add", "-A"]).unwrap();
+        run_git(dir.path(), &["commit", "-m", "base"]).unwrap();
+
+        std::fs::write(
+            dir.path().join("legacy.py"),
+            "def old():  # noqa: E501\n    return 2\n",
+        )
+        .unwrap();
+        assert!(run_inline_suppression_check(dir.path()).passed);
+        assert!(run_url_only_comment_check(dir.path(), "A").is_none());
+
+        std::fs::write(dir.path().join(".orca-url-only-comments"), "").unwrap();
+        std::fs::write(
+            dir.path().join("legacy.py"),
+            "def old():  # noqa: E501\n    # plain comment\n    return 2  # type: ignore\n",
+        )
+        .unwrap();
+        let sup = run_inline_suppression_check(dir.path());
+        assert!(!sup.passed);
+        assert!(sup.detail.unwrap_or_default().contains("# type: ignore"));
+
+        let comments = run_url_only_comment_check(dir.path(), "A").unwrap();
+        assert!(!comments.passed);
+    }
+
+    #[test]
+    fn instruction_eval_gate_flags_skill_and_pinned_lesson_edits() {
+        let dir = tempdir().unwrap();
+        run_git(dir.path(), &["init"]).unwrap();
+        run_git(dir.path(), &["config", "user.email", "test@example.com"]).unwrap();
+        run_git(dir.path(), &["config", "user.name", "Test"]).unwrap();
+        run_git(dir.path(), &["config", "commit.gpgsign", "false"]).unwrap();
+        std::fs::write(dir.path().join("lessons.md"), "- a (seen: 1)\n").unwrap();
+        run_git(dir.path(), &["add", "-A"]).unwrap();
+        run_git(dir.path(), &["commit", "-m", "base"]).unwrap();
+
+        assert!(run_instruction_eval_gate(dir.path(), &["src/app.py".into()]).is_none());
+        let skill = run_instruction_eval_gate(dir.path(), &["skills/foo/SKILL.md".into()]).unwrap();
+        assert_eq!(skill.evidence_status, "not_verified");
+
+        std::fs::write(dir.path().join("lessons.md"), "- a (pinned, seen: 2)\n").unwrap();
+        let pinned = run_instruction_eval_gate(dir.path(), &["lessons.md".into()]).unwrap();
+        assert!(pinned.detail.unwrap_or_default().contains("lessons.md"));
     }
 }

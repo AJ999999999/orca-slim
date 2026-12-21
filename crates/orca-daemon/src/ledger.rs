@@ -248,10 +248,12 @@ fn parse_lessons(
         } else {
             "pattern"
         };
-        let status = if lower_text.starts_with("[retired]") {
-            "retired"
+        let is_retired = lower_text.starts_with("[retired]");
+        let status = if is_retired { "retired" } else { "active" };
+        let id_text = if is_retired {
+            text["[retired]".len()..].trim()
         } else {
-            "active"
+            text
         };
         let provenance = serde_json::json!({
             "source_type": "ledger_sync",
@@ -260,7 +262,7 @@ fn parse_lessons(
         })
         .to_string();
         entries.push(NewKnowledgeEntryInput {
-            id: ledger_entry_id(rel, text),
+            id: ledger_entry_id(rel, id_text),
             scope,
             scope_id,
             kind: kind.into(),
@@ -785,6 +787,9 @@ pub fn pin_lesson_locked(
     text: &str,
     commit_message: &str,
 ) -> Result<LedgerWriteReceipt, String> {
+    if text.trim().to_ascii_lowercase().starts_with("[workaround]") {
+        return Err("[workaround] entries cannot be pinned".into());
+    }
     let _lock = LedgerLock::acquire(ledger_dir)?;
     let rel = "lessons.md";
     let target = ledger_dir.join(rel);
@@ -795,6 +800,9 @@ pub fn pin_lesson_locked(
     for line in content.lines() {
         if let Some((line_text, meta)) = lesson_line_parts(line) {
             if line_text == text.trim() {
+                if line_text.to_ascii_lowercase().starts_with("[workaround]") {
+                    return Err("[workaround] entries cannot be pinned".into());
+                }
                 let lower = meta.to_ascii_lowercase();
                 let new_meta = if lower.contains("pinned") {
                     meta.to_string()
@@ -840,11 +848,15 @@ pub fn retire_ledger_entry_locked(
     self_writes: &SelfWriteRegistry,
     source_file: Option<&str>,
     text: &str,
+    superseded_by: Option<&str>,
     commit_message: &str,
 ) -> Result<Option<LedgerWriteReceipt>, String> {
     let Some(source_file) = source_file else {
         return Ok(None);
     };
+    let superseded_clean = superseded_by
+        .map(|s| s.replace(['\r', '\n', ',', ';'], " ").trim().to_string())
+        .filter(|s| !s.is_empty());
     if source_file == "lessons.md" {
         let _lock = LedgerLock::acquire(ledger_dir)?;
         let target = ledger_dir.join("lessons.md");
@@ -855,10 +867,16 @@ pub fn retire_ledger_entry_locked(
         for line in content.lines() {
             if let Some((line_text, meta)) = lesson_line_parts(line) {
                 if line_text == text.trim() {
-                    let meta_parts: Vec<String> = split_meta_parts(meta)
+                    let mut meta_parts: Vec<String> = split_meta_parts(meta)
                         .into_iter()
-                        .filter(|part| !part.eq_ignore_ascii_case("pinned"))
+                        .filter(|part| {
+                            !part.eq_ignore_ascii_case("pinned")
+                                && !part.to_ascii_lowercase().starts_with("superseded_by:")
+                        })
                         .collect();
+                    if let Some(ref sup) = superseded_clean {
+                        meta_parts.push(format!("superseded_by: {sup}"));
+                    }
                     let new_meta = if meta_parts.is_empty() {
                         "seen: 1".to_string()
                     } else {
@@ -891,28 +909,35 @@ pub fn retire_ledger_entry_locked(
             commit_sha,
         }));
     }
-    if !(source_file.starts_with("decisions/")
-        || source_file.starts_with("stacks/")
-        || source_file.starts_with("apps/"))
+    let normalized_source = source_file.replace('\\', "/");
+    if normalized_source.starts_with('/')
+        || Path::new(source_file).is_absolute()
+        || normalized_source
+            .split('/')
+            .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+        || !(normalized_source.starts_with("decisions/")
+            || normalized_source.starts_with("stacks/")
+            || normalized_source.starts_with("apps/"))
     {
         return Ok(None);
     }
     let _lock = LedgerLock::acquire(ledger_dir)?;
-    let target = ledger_dir.join(source_file);
+    let target = ledger_dir.join(&normalized_source);
     let mut content = std::fs::read_to_string(&target)
-        .map_err(|e| format!("read {source_file} failed: {e}"))?;
+        .map_err(|e| format!("read {normalized_source} failed: {e}"))?;
     if content.to_ascii_lowercase().contains("superseded by:") {
         return Ok(None);
     }
     if !content.ends_with('\n') {
         content.push('\n');
     }
-    content.push_str("Superseded by: retired\n");
+    let sup_label = superseded_clean.as_deref().unwrap_or("retired");
+    content.push_str(&format!("Superseded by: {sup_label}\n"));
     write_atomic(&target, &content)?;
-    self_writes.record_write(LEDGER_WRITE_SCOPE, source_file);
-    let commit_sha = commit_ledger_paths(ledger_dir, &[source_file], commit_message)?;
+    self_writes.record_write(LEDGER_WRITE_SCOPE, &normalized_source);
+    let commit_sha = commit_ledger_paths(ledger_dir, &[normalized_source.as_str()], commit_message)?;
     Ok(Some(LedgerWriteReceipt {
-        path: source_file.into(),
+        path: normalized_source,
         commit_sha,
     }))
 }
@@ -1592,5 +1617,71 @@ mod tests {
             assert!(Instant::now() < deadline, "watcher sync timed out");
             std::thread::sleep(Duration::from_millis(100));
         }
+    }
+
+    #[test]
+    fn retire_to_rule_preserves_id_and_rejects_workaround_pin_and_traversal() {
+        let dir = tempdir().unwrap();
+        let ledger = dir.path();
+        std::fs::write(
+            ledger.join("lessons.md"),
+            "# Lessons\n\n- Ban TLS bypass (seen: 2, last: 2026-12-01, verified: pr1)\n- [workaround] Temp timeout (seen: 1, last: 2026-12-01, repos: billing-api)\n",
+        )
+        .unwrap();
+        let self_writes = SelfWriteRegistry::new();
+
+        // Workaround cannot be pinned.
+        let err = pin_lesson_locked(
+            ledger,
+            &self_writes,
+            "[workaround] Temp timeout",
+            "orca: invalid pin",
+        )
+        .unwrap_err();
+        assert!(err.contains("cannot be pinned"), "err: {err}");
+
+        // Path traversal is ignored.
+        let traversal = retire_ledger_entry_locked(
+            ledger,
+            &self_writes,
+            Some("decisions/../../outside.md"),
+            "ignored",
+            None,
+            "orca: invalid retire",
+        )
+        .unwrap();
+        assert!(traversal.is_none());
+
+        // Retiring a lesson to a deterministic rule preserves its kn-ldg-* ID.
+        let core_db = CoreDb::open_in_memory().unwrap();
+        let index_db = IndexDb::open_in_memory().unwrap();
+        sync_ledger(&core_db, &index_db, ledger, 1_000).unwrap();
+        let before = core_db
+            .list_knowledge_entries(None, None, None, 100)
+            .unwrap()
+            .into_iter()
+            .find(|e| e.body == "Ban TLS bypass")
+            .unwrap();
+        core_db
+            .record_knowledge_citation(&before.id, "billing-api", 1_500)
+            .unwrap();
+
+        retire_ledger_entry_locked(
+            ledger,
+            &self_writes,
+            Some("lessons.md"),
+            "Ban TLS bypass",
+            Some("rule:ast-grep/no-tls-bypass"),
+            "orca: graduate lesson",
+        )
+        .unwrap()
+        .unwrap();
+        let content = std::fs::read_to_string(ledger.join("lessons.md")).unwrap();
+        assert!(content.contains("superseded_by: rule:ast-grep/no-tls-bypass"));
+
+        sync_ledger(&core_db, &index_db, ledger, 2_000).unwrap();
+        let after = core_db.get_knowledge_entry(&before.id).unwrap().unwrap();
+        assert_eq!(after.status, "retired");
+        assert_eq!(after.citation_count, 1);
     }
 }

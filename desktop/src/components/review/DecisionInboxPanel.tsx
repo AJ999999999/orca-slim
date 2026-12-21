@@ -398,6 +398,22 @@ export function DecisionInboxPanel() {
                 </div>
 
                 <div className="inbox-verdict-bar">
+                  {activeGate && (
+                    <div className="gov-risk" data-testid="approve-friction-banner">
+                      <strong>30s Approve Check</strong> —{' '}
+                      <span>
+                        Likely failure point:{' '}
+                        {activeGate.summary.risks[0] ||
+                          'Verify external assumptions & unrun checks before approving.'}
+                      </span>
+                      {' · '}
+                      <span>
+                        Strongest counter-argument:{' '}
+                        {activeGate.summary.risks[1] ||
+                          'Check whether a deterministic rule/test would catch this instead.'}
+                      </span>
+                    </div>
+                  )}
                   {noteOpen && (
                     <textarea
                       className="inbox-note-input"

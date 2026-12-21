@@ -99,6 +99,23 @@ export interface LedgerSyncReport {
   warnings: string[]
 }
 
+export interface GovernanceMetrics {
+  briefings_published: number
+  briefings_opened: number
+  briefings_ignored: number
+  ignore_rate: number
+  candidates_created: number
+  candidates_promoted: number
+  candidates_edited: number
+  candidates_rejected: number
+  handoffs_edited: number
+  undo_rate: number
+  active_global_entries: number
+  reused_global_entries: number
+  open_waivers: number
+  expired_waivers: number
+}
+
 export type WorkItemState =
   | 'queued'
   | 'leased'

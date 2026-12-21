@@ -8,6 +8,7 @@ import type {
   DecisionGate,
   DecisionGateSummary,
   EvalReportResult,
+  GovernanceMetrics,
   KnowledgeEntryRecord,
   LedgerSyncReport,
   PinnedComment,
@@ -767,13 +768,19 @@ export const knowledgePromote = (params: {
   is_human: boolean
 }) => daemonRpc<KnowledgeEntryRecord>('knowledge.promote', params)
 
-export const knowledgeRetire = (params: { id: string; is_human: boolean }) =>
-  daemonRpc<KnowledgeEntryRecord>('knowledge.retire', params)
+export const knowledgeRetire = (params: {
+  id: string
+  is_human: boolean
+  superseded_by?: string
+}) => daemonRpc<KnowledgeEntryRecord>('knowledge.retire', params)
 
 export const ledgerSync = () => daemonRpc<LedgerSyncReport>('ledger.sync', {})
 
 export const ledgerExportPhase1 = () =>
   daemonRpc<{ exported: number; ledger_dir: string }>('ledger.export_phase1', {})
+
+export const governanceMetrics = () =>
+  daemonRpc<GovernanceMetrics>('governance.metrics', {})
 
 export async function pickDirectory(opts?: {
   title?: string

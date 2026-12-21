@@ -44,6 +44,7 @@ export function MemoryWorkbenchPanel() {
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [notice, setNotice] = useState<string | null>(null)
+  const [ruleRefs, setRuleRefs] = useState<Record<string, string>>({})
 
   const refresh = async () => {
     setLoading(true)
@@ -92,13 +93,19 @@ export function MemoryWorkbenchPanel() {
     }
   }
 
-  const retire = async (entry: KnowledgeEntryRecord) => {
+  const retire = async (entry: KnowledgeEntryRecord, supersededBy?: string) => {
     setBusy(true)
     setError(null)
     setNotice(null)
     try {
-      await knowledgeRetire({ id: entry.id, is_human: true })
-      setNotice('Entry retired')
+      await knowledgeRetire({
+        id: entry.id,
+        is_human: true,
+        superseded_by: supersededBy,
+      })
+      setNotice(
+        supersededBy ? `Graduated to ${supersededBy} and retired prose` : 'Entry retired',
+      )
       await refresh()
     } catch (err) {
       setError(errText(err))
@@ -204,22 +211,53 @@ export function MemoryWorkbenchPanel() {
                 <div className="row-tight">
                   <button
                     type="button"
-                    disabled={busy}
+                    disabled={busy || entry.authority_level === 'workaround'}
+                    title={
+                      entry.authority_level === 'workaround'
+                        ? '[workaround] entries cannot be promoted globally'
+                        : undefined
+                    }
                     onClick={() => void promote(entry, 'advisory')}
                   >
                     Promote global
                   </button>
                   <button
                     type="button"
-                    disabled={busy}
+                    disabled={busy || entry.authority_level === 'workaround'}
+                    title={
+                      entry.authority_level === 'workaround'
+                        ? '[workaround] entries cannot be pinned'
+                        : undefined
+                    }
                     onClick={() => void promote(entry, 'trusted_kernel')}
                   >
                     <ShieldCheck size={12} /> Pin trusted
                   </button>
                   {entry.status !== 'retired' && (
-                    <button type="button" disabled={busy} onClick={() => void retire(entry)}>
-                      Retire
-                    </button>
+                    <>
+                      <input
+                        placeholder="rule:ast-grep/id"
+                        value={ruleRefs[entry.id] ?? ''}
+                        onChange={(e) =>
+                          setRuleRefs((prev) => ({ ...prev, [entry.id]: e.target.value }))
+                        }
+                        aria-label="Deterministic rule reference"
+                      />
+                      <button
+                        type="button"
+                        disabled={busy || !(ruleRefs[entry.id] ?? '').trim()}
+                        onClick={() => {
+                          const raw = (ruleRefs[entry.id] ?? '').trim()
+                          const ref = raw.startsWith('rule:') ? raw : `rule:${raw}`
+                          void retire(entry, ref)
+                        }}
+                      >
+                        Graduate to rule
+                      </button>
+                      <button type="button" disabled={busy} onClick={() => void retire(entry)}>
+                        Retire
+                      </button>
+                    </>
                   )}
                 </div>
               </div>
