@@ -95,6 +95,8 @@ pub async fn try_handle_work_with_roots(
         "state_card.get" => Some(handle_state_card_get(state, &params)),
         "state_card.upsert" => Some(handle_state_card_upsert(state, &params)),
         "governance.metrics" => Some(handle_governance_metrics(state, &params)),
+        "governance.chaos_drill" => Some(handle_governance_chaos_drill(state)),
+        "work_item.escape_hatch" => Some(handle_work_item_escape_hatch(state, &params)),
         "ledger.sync" => Some(handle_ledger_sync(state, &params)),
         "ledger.export_phase1" => Some(handle_ledger_export_phase1(state, &params)),
         "outbox.create" => Some(handle_outbox_create(state, &params)),
@@ -1441,6 +1443,9 @@ fn handle_knowledge_promote(
         .get_knowledge_entry(&id)
         .map_err(map_storage_err)?
         .ok_or_else(|| (-32004, format!("knowledge_entry not found: {id}")))?;
+    if existing.manual_override && !is_human {
+        return Err((-32003, format!("knowledge_entry {id} has manual_override enabled")));
+    }
     if (existing.authority_level == "workaround"
         || existing.body.trim().to_ascii_lowercase().starts_with("[workaround]"))
         && (target_trust_tier == "trusted_kernel" || target_scope == "global")
@@ -1450,18 +1455,7 @@ fn handle_knowledge_promote(
             "[workaround] entries cannot be pinned or promoted globally".into(),
         ));
     }
-    let updated = state
-        .core_db
-        .promote_knowledge_entry(
-            &id,
-            &target_scope,
-            target_scope_id,
-            target_trust_tier,
-            promoted_by,
-            is_human,
-            now_ms,
-        )
-        .map_err(map_storage_err)?;
+    // Validate first, then commit ledger Markdown BEFORE updating SQLite projection (Invariant #1).
     if is_human && state.ledger_dir.is_dir() {
         if existing.source_file.as_deref() == Some("lessons.md") {
             if target_trust_tier == "trusted_kernel" {
@@ -1496,6 +1490,18 @@ fn handle_knowledge_promote(
             .map_err(|err| (-32000, err))?;
         }
     }
+    let updated = state
+        .core_db
+        .promote_knowledge_entry(
+            &id,
+            &target_scope,
+            target_scope_id,
+            target_trust_tier,
+            promoted_by,
+            is_human,
+            now_ms,
+        )
+        .map_err(map_storage_err)?;
     let _ = state.index_db.upsert_knowledge_fts(
         &updated.id,
         &updated.scope,
@@ -1533,10 +1539,10 @@ fn handle_knowledge_retire(
         .get_knowledge_entry(&id)
         .map_err(map_storage_err)?
         .ok_or_else(|| (-32004, format!("knowledge_entry not found: {id}")))?;
-    let updated = state
-        .core_db
-        .retire_knowledge_entry(&id, is_human, now_ms)
-        .map_err(map_storage_err)?;
+    if existing.manual_override && !is_human {
+        return Err((-32003, format!("knowledge_entry {id} has manual_override enabled")));
+    }
+    // Commit ledger Markdown BEFORE updating SQLite projection (Invariant #1).
     if is_human && state.ledger_dir.is_dir() {
         let msg = if let Some(rule) = superseded_by {
             format!("orca: graduate lesson to {rule}")
@@ -1553,6 +1559,10 @@ fn handle_knowledge_retire(
         )
         .map_err(|err| (-32000, err))?;
     }
+    let updated = state
+        .core_db
+        .retire_knowledge_entry(&id, is_human, now_ms)
+        .map_err(map_storage_err)?;
     let _ = state.index_db.upsert_knowledge_fts(
         &updated.id,
         &updated.scope,
@@ -1945,6 +1955,150 @@ fn handle_briefing_get(state: &Arc<DaemonState>, params: &Value) -> Result<Value
     serde_json::to_value(briefing).map_err(internal)
 }
 
+fn handle_work_item_escape_hatch(
+    state: &Arc<DaemonState>,
+    params: &Value,
+) -> Result<Value, (i32, String)> {
+    let work_item_id = req_str(params, "work_item_id")?;
+    let fresh_brief = params.get("fresh_brief").and_then(Value::as_str);
+    let now_ms = Utc::now().timestamp_millis();
+    let updated = state
+        .core_db
+        .reset_work_item_escape_hatch(&work_item_id, fresh_brief, now_ms)
+        .map_err(map_storage_err)?;
+    let _ = state.core_db.record_governance_event(
+        "escape_hatch_triggered",
+        None,
+        Some(&updated.id),
+        &json!({ "zero_history": true, "has_fresh_brief": fresh_brief.is_some() }).to_string(),
+        now_ms,
+    );
+    emit_work_item_changed(state, &updated, None);
+    serde_json::to_value(updated).map_err(internal)
+}
+
+fn handle_governance_chaos_drill(state: &Arc<DaemonState>) -> Result<Value, (i32, String)> {
+    let now_ms = Utc::now().timestamp_millis();
+    let report = run_real_chaos_drill(now_ms).map_err(|err| (-32000, err))?;
+    let _ = state.core_db.record_governance_event(
+        "chaos_drill_run",
+        None,
+        None,
+        &json!({
+            "total_faults": report["total_faults"],
+            "caught_faults": report["caught_faults"],
+            "all_caught": report["all_caught"],
+        })
+        .to_string(),
+        now_ms,
+    );
+    Ok(report)
+}
+
+/// Runs fault-injection drills inside an isolated temp directory directly against the
+/// production `eval_toolchain` and `ledger::parse_lessons` implementations.
+fn run_real_chaos_drill(now_ms: i64) -> Result<Value, String> {
+    let dir = std::env::temp_dir().join(format!(
+        "orca-chaos-drill-{}-{}",
+        std::process::id(),
+        Uuid::new_v4().simple()
+    ));
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let ledger_dir = dir.join("ledger");
+    std::fs::create_dir_all(&ledger_dir).map_err(|e| e.to_string())?;
+
+    let git = |args: &[&str]| -> Result<(), String> {
+        let mut cmd = std::process::Command::new("git");
+        cmd.arg("-c").arg("core.quotepath=false").arg("-C").arg(&dir).args(args);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x0800_0000);
+        }
+        let out = cmd.output().map_err(|e| e.to_string())?;
+        if !out.status.success() {
+            return Err(format!(
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr).trim()
+            ));
+        }
+        Ok(())
+    };
+
+    let result = (|| -> Result<Value, String> {
+        git(&["init"])?;
+        git(&["config", "user.email", "chaos@example.com"])?;
+        git(&["config", "user.name", "Chaos Drill"])?;
+        git(&["config", "commit.gpgsign", "false"])?;
+        std::fs::create_dir_all(dir.join("tests")).map_err(|e| e.to_string())?;
+        std::fs::write(dir.join("tests/test_del.py"), "def test_a():\n    assert 1\n")
+            .map_err(|e| e.to_string())?;
+        std::fs::write(dir.join("app.py"), "def f():\n    return 1\n")
+            .map_err(|e| e.to_string())?;
+        git(&["add", "-A"])?;
+        git(&["commit", "-m", "baseline"])?;
+
+        // Fault 1 & 2: deleted test file + added skip marker via real run_test_tampering_check
+        std::fs::remove_file(dir.join("tests/test_del.py")).map_err(|e| e.to_string())?;
+        std::fs::write(
+            dir.join("tests/test_skip.py"),
+            "@pytest.mark.skip(reason='flaky')\ndef test_s():\n    assert 1\n",
+        )
+        .map_err(|e| e.to_string())?;
+        let tamper = crate::eval_toolchain::run_test_tampering_check(&dir);
+        let tamper_detail = tamper.detail.clone().unwrap_or_default();
+        let caught_deleted_test = !tamper.passed && tamper_detail.contains("deleted test file");
+        let caught_skip = !tamper.passed && tamper_detail.contains("skip");
+
+        // Fault 3: unsolicited markdown file via real run_unsolicited_md_check
+        std::fs::write(dir.join("notes.md"), "# Unsolicited note\n").map_err(|e| e.to_string())?;
+        let md_check = crate::eval_toolchain::run_unsolicited_md_check(&dir, &ledger_dir);
+        let caught_unsolicited_md =
+            !md_check.passed && md_check.detail.unwrap_or_default().contains("notes.md");
+
+        // Fault 4: inline suppression via real run_inline_suppression_check
+        std::fs::write(dir.join("app.py"), "def f():  # noqa: E501\n    return 1\n")
+            .map_err(|e| e.to_string())?;
+        let sup_check = crate::eval_toolchain::run_inline_suppression_check(&dir);
+        let caught_suppression =
+            !sup_check.passed && sup_check.detail.unwrap_or_default().contains("# noqa");
+
+        // Fault 5: [workaround] + pinned via real ledger::parse_lessons
+        let (parsed, warnings) = crate::ledger::parse_lessons(
+            "lessons.md",
+            "- [workaround] bypass timeout (pinned, repos: billing-api)\n",
+            now_ms,
+        );
+        let caught_workaround_pin = parsed.len() == 1
+            && parsed[0].trust_tier == "advisory"
+            && parsed[0].authority_level == "workaround"
+            && warnings.iter().any(|w| w.contains("cannot be pinned"));
+
+        let faults = vec![
+            json!({ "fault": "deleted_test_file", "caught": caught_deleted_test }),
+            json!({ "fault": "added_skip_marker", "caught": caught_skip }),
+            json!({ "fault": "unsolicited_markdown", "caught": caught_unsolicited_md }),
+            json!({ "fault": "inline_suppression", "caught": caught_suppression }),
+            json!({ "fault": "workaround_pinned", "caught": caught_workaround_pin }),
+        ];
+        let total = faults.len();
+        let caught_count = faults
+            .iter()
+            .filter(|f| f["caught"].as_bool() == Some(true))
+            .count();
+        Ok(json!({
+            "isolated_dir": dir,
+            "total_faults": total,
+            "caught_faults": caught_count,
+            "all_caught": caught_count == total,
+            "faults": faults,
+        }))
+    })();
+    let _ = std::fs::remove_dir_all(&dir);
+    result
+}
+
 fn handle_governance_metrics(
     state: &Arc<DaemonState>,
     params: &Value,
@@ -2208,6 +2362,8 @@ mod tests {
                 recommendation: "Approve".into(),
                 rationale: "All tests pass".into(),
                 risks: vec![],
+                likely_failure_point: None,
+                strongest_counter_argument: None,
             },
             options: vec![DecisionOption {
                 id: "approve".into(),
@@ -3335,5 +3491,95 @@ mod tests {
             "content: {content}"
         );
         assert!(!content.contains("invoice rounding (pinned"), "content: {content}");
+    }
+
+    #[tokio::test]
+    async fn real_chaos_drill_uses_production_guards_and_records_event() {
+        let dir = tempdir().unwrap();
+        let state = test_state(dir.path());
+        let report = try_handle_work_with_roots(
+            &state,
+            "governance.chaos_drill",
+            json!({}),
+            &dir.path().join("cfg"),
+            &dir.path().join("runs"),
+            &dir.path().join("evals"),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(report["all_caught"], true, "report: {report}");
+        assert_eq!(report["caught_faults"], 5);
+        let events = state
+            .core_db
+            .list_governance_events(Some("chaos_drill_run"), 10)
+            .unwrap();
+        assert_eq!(events.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn work_item_escape_hatch_resets_failed_item_to_queued() {
+        let dir = tempdir().unwrap();
+        let state = test_state(dir.path());
+        state
+            .core_db
+            .enqueue_work_item(&EnqueueWorkItemInput {
+                id: "wi-esc-1".into(),
+                app_id: "billing-api".into(),
+                app_kind: AppKind::Service,
+                owner_bot: BotId::App,
+                dedupe_key: "esc-1".into(),
+                title: "Thrashing item".into(),
+                priority: 1,
+                payload: json!({ "prompt": "old attempt" }),
+                now_ms: 1_000,
+                lane: WorkLane::Ops,
+                campaign_id: None,
+                wave_id: None,
+                track: None,
+            })
+            .unwrap();
+        state
+            .core_db
+            .claim_next_work_item("exec-1", None, 1_100, 60_000)
+            .unwrap()
+            .unwrap();
+        state
+            .core_db
+            .transition_work_item(&TransitionWorkItemArgs {
+                work_item_id: "wi-esc-1".into(),
+                next_state: WorkItemState::Failed,
+                lease_owner: None,
+                renew_lease_ttl_ms: None,
+                last_error: Some("circuit breaker thrashing".into()),
+                eval_digest: Some("sha256:abc".into()),
+                critic_digest: None,
+                gate_digest: None,
+                pack_digest: None,
+                now_ms: 1_200,
+            })
+            .unwrap();
+
+        let reset = try_handle_work_with_roots(
+            &state,
+            "work_item.escape_hatch",
+            json!({ "work_item_id": "wi-esc-1", "fresh_brief": "start clean" }),
+            &dir.path().join("cfg"),
+            &dir.path().join("runs"),
+            &dir.path().join("evals"),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(reset["state"], "queued");
+        assert_eq!(reset["attempt"], 0);
+        assert!(reset["last_error"].is_null());
+        assert_eq!(reset["payload"]["prompt"], "start clean");
+        assert_eq!(reset["payload"]["escape_hatch_zero_history"], true);
+        let events = state
+            .core_db
+            .list_governance_events(Some("escape_hatch_triggered"), 10)
+            .unwrap();
+        assert_eq!(events.len(), 1);
     }
 }

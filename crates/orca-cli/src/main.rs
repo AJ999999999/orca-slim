@@ -310,11 +310,6 @@ async fn main() -> Result<()> {
         return stream::stream_notifications(&endpoint, topics, filters).await;
     }
 
-    if let Commands::ChaosDrill = cli.command {
-        let report = phase4_cmds::run_chaos_drill()?;
-        println!("{}", serde_json::to_string_pretty(&report)?);
-        return Ok(());
-    }
     if let Commands::CleanupAudit { root } = cli.command {
         let report = phase4_cmds::run_cleanup_audit(&root)?;
         println!("{}", serde_json::to_string_pretty(&report)?);
@@ -322,9 +317,8 @@ async fn main() -> Result<()> {
     }
 
     let (method, params) = match cli.command {
-        Commands::Stream { .. } | Commands::ChaosDrill | Commands::CleanupAudit { .. } => {
-            unreachable!()
-        }
+        Commands::Stream { .. } | Commands::CleanupAudit { .. } => unreachable!(),
+        Commands::ChaosDrill => ("governance.chaos_drill", json!({})),
         Commands::Git { action } => git_action_to_rpc(action),
         Commands::Hooks { action } => hooks_action_to_rpc(action),
         Commands::DiffComment { action } => diff_comment_action_to_rpc(action),

@@ -447,11 +447,11 @@ const SUPPRESSION_MARKERS: &[&str] = &[
     "[suppressmessage(",
 ];
 
-fn is_allowed_new_markdown(rel: &str, ledger_dir: &Path) -> bool {
+fn is_allowed_new_markdown(cwd: &Path, rel: &str, ledger_dir: &Path) -> bool {
     let lower = rel.to_ascii_lowercase();
     let name = lower.rsplit('/').next().unwrap_or(&lower);
-    if lower == "readme.md"
-        || lower == "changelog.md"
+    if name == "readme.md"
+        || name == "changelog.md"
         || lower == "agents.md"
         || lower == "copilot-instructions.md"
         || lower == ".copilot/work/state.md"
@@ -459,17 +459,20 @@ fn is_allowed_new_markdown(rel: &str, ledger_dir: &Path) -> bool {
         || lower.starts_with("skills/")
         || lower.contains("/docs/")
         || lower.contains("/skills/")
-        || name == "readme.md"
-        || name == "changelog.md"
     {
         return true;
     }
+    let abs_norm = cwd
+        .join(rel)
+        .to_string_lossy()
+        .replace('\\', "/")
+        .to_ascii_lowercase();
     let ledger_norm = ledger_dir
         .to_string_lossy()
         .replace('\\', "/")
         .trim_end_matches('/')
         .to_ascii_lowercase();
-    !ledger_norm.is_empty() && lower.starts_with(&format!("{ledger_norm}/"))
+    !ledger_norm.is_empty() && abs_norm.starts_with(&format!("{ledger_norm}/"))
 }
 
 pub fn run_unsolicited_md_check(cwd: &Path, ledger_dir: &Path) -> EvalCheck {
@@ -488,7 +491,7 @@ pub fn run_unsolicited_md_check(cwd: &Path, ledger_dir: &Path) -> EvalCheck {
         .filter(|(path, status)| {
             matches!(*status, 'A' | '?')
                 && path.to_ascii_lowercase().ends_with(".md")
-                && !is_allowed_new_markdown(path, ledger_dir)
+                && !is_allowed_new_markdown(cwd, path, ledger_dir)
         })
         .map(|(path, _)| path)
         .collect();
@@ -587,34 +590,50 @@ pub fn run_inline_suppression_check(cwd: &Path) -> EvalCheck {
     )
 }
 
+fn line_is_non_url_comment(line: &str) -> bool {
+    let trimmed = line.trim_start();
+    let is_comment = (trimmed.starts_with("//") && !trimmed.starts_with("///"))
+        || (trimmed.starts_with('#') && !trimmed.starts_with("#!"));
+    is_comment && !trimmed.contains("http://") && !trimmed.contains("https://")
+}
+
 /// Opt-in URL-only comment check for Tier-A repos containing `.orca-url-only-comments`.
 pub fn run_url_only_comment_check(cwd: &Path, app_tier: &str) -> Option<EvalCheck> {
     if !app_tier.eq_ignore_ascii_case("A") || !cwd.join(".orca-url-only-comments").is_file() {
         return None;
     }
     let started = Instant::now();
-    let diff = run_git(cwd, &["diff", "-U0", "--no-renames", "HEAD"])?;
-    let mut current_file = String::new();
+    let status_map = changed_status_map(cwd)?;
     let mut violations = Vec::new();
-    for line in diff.lines() {
-        if let Some(path) = line.strip_prefix("+++ b/") {
-            current_file = normalize_rel(path.trim());
+    if let Some(diff) = run_git(cwd, &["diff", "-U0", "--no-renames", "HEAD"]) {
+        let mut current_file = String::new();
+        for line in diff.lines() {
+            if let Some(path) = line.strip_prefix("+++ b/") {
+                current_file = normalize_rel(path.trim());
+                continue;
+            }
+            if !is_source_file_for_guardrails(&current_file) {
+                continue;
+            }
+            let Some(added) = line.strip_prefix('+') else {
+                continue;
+            };
+            if added.starts_with("++") {
+                continue;
+            }
+            if line_is_non_url_comment(added) {
+                violations.push(current_file.clone());
+            }
+        }
+    }
+    for (path, status) in &status_map {
+        if !matches!(*status, 'A' | '?') || !is_source_file_for_guardrails(path) {
             continue;
         }
-        if !is_source_file_for_guardrails(&current_file) {
-            continue;
-        }
-        let Some(added) = line.strip_prefix('+') else {
-            continue;
-        };
-        if added.starts_with("++") {
-            continue;
-        }
-        let trimmed = added.trim_start();
-        let is_comment = (trimmed.starts_with("//") && !trimmed.starts_with("///"))
-            || (trimmed.starts_with('#') && !trimmed.starts_with("#!"));
-        if is_comment && !trimmed.contains("http://") && !trimmed.contains("https://") {
-            violations.push(current_file.clone());
+        if let Ok(content) = std::fs::read_to_string(cwd.join(path)) {
+            if content.lines().any(line_is_non_url_comment) {
+                violations.push(path.clone());
+            }
         }
     }
     violations.sort();
@@ -650,7 +669,7 @@ pub fn run_instruction_eval_gate(cwd: &Path, changed: &[String]) -> Option<EvalC
                 return true;
             }
             if name == "lessons.md" {
-                return run_git(cwd, &["diff", "-U0", "HEAD", "--", path])
+                let diff_has_pinned = run_git(cwd, &["diff", "-U0", "HEAD", "--", path])
                     .map(|diff| {
                         diff.lines().any(|line| {
                             (line.starts_with('+') || line.starts_with('-'))
@@ -658,6 +677,15 @@ pub fn run_instruction_eval_gate(cwd: &Path, changed: &[String]) -> Option<EvalC
                                 && !line.starts_with("---")
                                 && line.to_ascii_lowercase().contains("pinned")
                         })
+                    })
+                    .unwrap_or(false);
+                if diff_has_pinned {
+                    return true;
+                }
+                return std::fs::read_to_string(cwd.join(path))
+                    .map(|s| {
+                        run_git(cwd, &["show", &format!("HEAD:{path}")]).is_none()
+                            && s.to_ascii_lowercase().contains("pinned")
                     })
                     .unwrap_or(false);
             }

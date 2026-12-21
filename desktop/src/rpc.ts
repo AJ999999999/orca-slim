@@ -782,6 +782,11 @@ export const ledgerExportPhase1 = () =>
 export const governanceMetrics = () =>
   daemonRpc<GovernanceMetrics>('governance.metrics', {})
 
+export const workItemEscapeHatch = (params: {
+  work_item_id: string
+  fresh_brief?: string
+}) => daemonRpc<WorkItem>('work_item.escape_hatch', params)
+
 export async function pickDirectory(opts?: {
   title?: string
   defaultPath?: string

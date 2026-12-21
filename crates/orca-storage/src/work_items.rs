@@ -403,6 +403,55 @@ impl CoreDb {
         Ok(Some(claimed))
     }
 
+    pub fn reset_work_item_escape_hatch(
+        &self,
+        work_item_id: &str,
+        fresh_brief: Option<&str>,
+        now_ms: i64,
+    ) -> StorageResult<WorkItem> {
+        self.assert_active()?;
+        let mut conn = self.lock_conn();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let select_sql = format!("SELECT {WORK_ITEM_COLS} FROM work_items WHERE id = ?1");
+        let current: WorkItem = tx
+            .query_row(&select_sql, params![work_item_id], map_work_item)
+            .optional()?
+            .ok_or_else(|| StorageError::NotFound(work_item_id.to_string()))?;
+        if !matches!(current.state, WorkItemState::Failed | WorkItemState::ReviewReady) {
+            return Err(StorageError::Forbidden(format!(
+                "escape hatch requires failed or review_ready work_item, got {}",
+                current.state.as_str()
+            )));
+        }
+        let mut payload = current.payload.clone();
+        if let Some(obj) = payload.as_object_mut() {
+            obj.insert("escape_hatch_zero_history".into(), serde_json::Value::Bool(true));
+            if let Some(brief) = fresh_brief.map(str::trim).filter(|s| !s.is_empty()) {
+                obj.insert("prompt".into(), serde_json::Value::String(brief.to_string()));
+            }
+        }
+        let payload_json = serde_json::to_string(&payload)?;
+        tx.execute(
+            "UPDATE work_items
+               SET state = 'queued',
+                   attempt = 0,
+                   lease_owner = NULL,
+                   lease_expires_at = NULL,
+                   last_error = NULL,
+                   eval_digest = NULL,
+                   critic_digest = NULL,
+                   gate_digest = NULL,
+                   pack_digest = NULL,
+                   payload_json = ?2,
+                   updated_at = ?3
+             WHERE id = ?1",
+            params![work_item_id, payload_json, now_ms],
+        )?;
+        let updated: WorkItem = tx.query_row(&select_sql, params![work_item_id], map_work_item)?;
+        tx.commit()?;
+        Ok(updated)
+    }
+
     pub fn transition_work_item(&self, args: &TransitionWorkItemArgs) -> StorageResult<WorkItem> {
         self.assert_active()?;
         let mut conn = self.lock_conn();

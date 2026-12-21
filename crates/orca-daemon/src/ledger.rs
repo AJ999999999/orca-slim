@@ -151,7 +151,7 @@ fn parse_workaround_repos(text: &str) -> Vec<String> {
     }
 }
 
-fn parse_lessons(
+pub(crate) fn parse_lessons(
     rel: &str,
     content: &str,
     now_ms: i64,
@@ -287,7 +287,10 @@ fn parse_lessons(
             source_hash: Some(sha256_hex(format!("{text}\0{meta_raw}").as_bytes())),
             trigger_traits: effective_traits,
             authority_level: authority.into(),
-            superseded_by: None,
+            superseded_by: meta
+                .get("superseded_by")
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty()),
             invalidates_when: None,
             last_verified_at: last_ms,
         });
@@ -1683,5 +1686,9 @@ mod tests {
         let after = core_db.get_knowledge_entry(&before.id).unwrap().unwrap();
         assert_eq!(after.status, "retired");
         assert_eq!(after.citation_count, 1);
+        assert_eq!(
+            after.superseded_by.as_deref(),
+            Some("rule:ast-grep/no-tls-bypass")
+        );
     }
 }

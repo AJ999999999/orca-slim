@@ -540,6 +540,10 @@ pub struct DecisionSummary {
     pub rationale: String,
     #[serde(default)]
     pub risks: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub likely_failure_point: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub strongest_counter_argument: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

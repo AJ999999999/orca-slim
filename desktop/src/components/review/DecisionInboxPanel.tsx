@@ -14,6 +14,7 @@ import {
 } from 'lucide-react'
 import { useAcpModalStore } from '../../stores/acpModalStore'
 import { useLayoutStore } from '../../stores/layoutStore'
+import { workItemEscapeHatch } from '../../rpc'
 import { useReviewInboxStore } from '../../stores/reviewInboxStore'
 import type {
   ReviewDecision,
@@ -398,22 +399,43 @@ export function DecisionInboxPanel() {
                 </div>
 
                 <div className="inbox-verdict-bar">
-                  {activeGate && (
-                    <div className="gov-risk" data-testid="approve-friction-banner">
-                      <strong>30s Approve Check</strong> —{' '}
-                      <span>
-                        Likely failure point:{' '}
-                        {activeGate.summary.risks[0] ||
-                          'Verify external assumptions & unrun checks before approving.'}
-                      </span>
-                      {' · '}
-                      <span>
-                        Strongest counter-argument:{' '}
-                        {activeGate.summary.risks[1] ||
-                          'Check whether a deterministic rule/test would catch this instead.'}
-                      </span>
-                    </div>
-                  )}
+                  {activeGate &&
+                    (activeGate.summary.likely_failure_point ||
+                      activeGate.summary.strongest_counter_argument) && (
+                      <div className="gov-risk" data-testid="approve-friction-banner">
+                        <strong>30s Approve Check</strong>
+                        {activeGate.summary.likely_failure_point && (
+                          <span>
+                            {' '}— Likely failure point: {activeGate.summary.likely_failure_point}
+                          </span>
+                        )}
+                        {activeGate.summary.strongest_counter_argument && (
+                          <span>
+                            {' '}· Strongest counter-argument:{' '}
+                            {activeGate.summary.strongest_counter_argument}
+                          </span>
+                        )}
+                      </div>
+                    )}
+                  {activeGate &&
+                    activeGate.options.some((opt) => opt.id === 'escape_hatch') && (
+                      <div className="row-tight" style={{ marginBottom: 6 }}>
+                        <button
+                          type="button"
+                          className="primary"
+                          data-testid="circuit-escape-hatch-btn"
+                          disabled={submitting}
+                          onClick={async () => {
+                            await workItemEscapeHatch({
+                              work_item_id: activeGate.work_item_id,
+                            })
+                            await refresh()
+                          }}
+                        >
+                          Escape Hatch (Zero-History Reset)
+                        </button>
+                      </div>
+                    )}
                   {noteOpen && (
                     <textarea
                       className="inbox-note-input"

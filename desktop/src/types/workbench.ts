@@ -168,6 +168,8 @@ export interface DecisionSummary {
   recommendation: string
   rationale: string
   risks: string[]
+  likely_failure_point?: string | null
+  strongest_counter_argument?: string | null
 }
 
 export interface EvidenceRef {

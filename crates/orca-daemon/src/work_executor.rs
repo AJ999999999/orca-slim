@@ -803,6 +803,12 @@ fn escalate_circuit_breaker(
             recommendation: "Escalate to human".into(),
             rationale: trip.detail.clone(),
             risks: vec![trip.detail.clone()],
+            likely_failure_point: Some(trip.detail.clone()),
+            strongest_counter_argument: Some(if is_thrash {
+                "Retry with zero prior history (Escape Hatch) before abandoning the change.".into()
+            } else {
+                "Overriding this circuit breaker bypasses an automated blast-radius/census guard.".into()
+            }),
         },
         options,
         evidence: vec![
@@ -1209,6 +1215,16 @@ async fn run_claimed_work_item_inner(
                     .filter(|c| c.verdict != ClaimVerdict::Pass)
                     .map(|c| c.claim.clone())
                     .collect(),
+                likely_failure_point: critic_report
+                    .claims
+                    .iter()
+                    .find(|c| c.verdict != ClaimVerdict::Pass)
+                    .map(|c| c.claim.clone()),
+                strongest_counter_argument: critic_report
+                    .claims
+                    .iter()
+                    .find(|c| c.verdict != ClaimVerdict::Pass)
+                    .and_then(|c| c.evidence.clone()),
             },
             options: vec![
                 DecisionOption {

@@ -261,16 +261,16 @@ export function AgentChatPanel({ projectId, worktreeId }: Props) {
           <button
             type="button"
             className="acp-btn acp-btn-ghost acp-btn-xs"
-            data-testid="escape-hatch-btn"
+            data-testid="fresh-session-btn"
             disabled={!projectId || !worktreeId}
-            title="2-strike Escape Hatch: start a clean zero-history session"
+            title="Start a clean chat session"
             onClick={() => {
               if (!projectId || !worktreeId) return
               clearError()
               void startSession(projectId, worktreeId, agent)
             }}
           >
-            Escape Hatch (fresh)
+            Fresh session
           </button>
           <button
             type="button"
