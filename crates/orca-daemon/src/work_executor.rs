@@ -1,7 +1,8 @@
+use crate::circuit_breakers::{self, CircuitBreakerContext, CircuitBreakerTrip};
 use crate::dispatch::DaemonState;
 use crate::work_engine::{
-    attempt_transition_to_review_ready, emit_work_item_changed, resolve_config_root,
-    resolve_runs_root, write_run_artifact_atomic,
+    attempt_transition_to_review_ready, emit_work_item_changed, read_run_artifact_bytes,
+    resolve_config_root, resolve_run_dir, resolve_runs_root, write_run_artifact_atomic,
 };
 use chrono::Utc;
 use orca_acp::{AcpEvent, AcpLaunchOptions, AcpTransportSession};
@@ -590,6 +591,199 @@ fn fail_or_requeue(
     }
 }
 
+fn resolve_planned_files(item: &WorkItem) -> Vec<String> {
+    item.payload
+        .get("planned_files")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str())
+                .map(|s| s.replace('\\', "/"))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn resolve_app_tier(state: &DaemonState, project_id: Option<&str>, item: &WorkItem) -> String {
+    if let Some(pid) = project_id {
+        if let Ok(Some(card)) = state.core_db.get_project_state_card(pid) {
+            return card.app_tier.to_ascii_uppercase();
+        }
+    }
+    item.payload
+        .get("app_tier")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_ascii_uppercase())
+        .unwrap_or_else(|| "C".into())
+}
+
+fn overall_evidence_status(checks: &[EvalCheck]) -> String {
+    let verified = checks
+        .iter()
+        .filter(|c| c.evidence_status == "verified")
+        .count();
+    let not_verified = checks
+        .iter()
+        .filter(|c| c.evidence_status == "not_verified")
+        .count();
+    if not_verified == 0 {
+        "verified".into()
+    } else if verified == 0 {
+        "not_verified".into()
+    } else {
+        "partial_verified".into()
+    }
+}
+
+fn normalize_signature(raw: &str) -> String {
+    let lowered = raw.to_ascii_lowercase();
+    let no_digits: String = lowered
+        .chars()
+        .map(|c| if c.is_ascii_digit() { '#' } else { c })
+        .collect();
+    no_digits.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn failure_signature_of_checks(checks: &[EvalCheck]) -> Option<String> {
+    let parts: Vec<String> = checks
+        .iter()
+        .filter(|c| !c.passed)
+        .map(|c| format!("{}:{}", c.name, c.detail.clone().unwrap_or_default()))
+        .collect();
+    if parts.is_empty() {
+        return None;
+    }
+    Some(normalize_signature(&parts.join("|")))
+}
+
+fn normalized_eval_failure_signature(report: &EvalReport) -> Option<String> {
+    if report.passed {
+        return None;
+    }
+    failure_signature_of_checks(&report.checks)
+        .or_else(|| Some(normalize_signature(&report.summary)))
+}
+
+fn read_previous_eval_report(runs_root: &Path, item_id: &str) -> Option<EvalReport> {
+    let bytes = read_run_artifact_bytes(runs_root, item_id, "eval_report.json", 1_048_576).ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+fn escalate_circuit_breaker(
+    state: &Arc<DaemonState>,
+    item: &WorkItem,
+    runs_root: &Path,
+    trip: &CircuitBreakerTrip,
+    eval_digest: &str,
+    changed_files: &[String],
+    app_tier: &str,
+    now_ms: i64,
+) -> Result<WorkItem, String> {
+    let breaker_json = json!({
+        "work_item_id": item.id,
+        "breaker": trip.breaker,
+        "detail": trip.detail,
+        "app_tier": app_tier,
+        "changed_files": changed_files,
+        "created_at": now_ms,
+    });
+    let breaker_bytes = serde_json::to_vec_pretty(&breaker_json).map_err(|e| e.to_string())?;
+    let breaker_digest =
+        write_run_artifact_atomic(runs_root, &item.id, "circuit_breaker.json", &breaker_bytes)
+            .map_err(|(_, msg)| msg)?;
+
+    let is_thrash = trip.breaker == "thrashing";
+    let options = if is_thrash {
+        vec![
+            DecisionOption {
+                id: "escape_hatch".into(),
+                label: "Escape Hatch (zero history)".into(),
+                description: "Reset this work item with zero prior attempt history and a fresh brief."
+                    .into(),
+                recommended: true,
+            },
+            DecisionOption {
+                id: "abort".into(),
+                label: "Abort".into(),
+                description: "Stop this work item and keep the evidence for review.".into(),
+                recommended: false,
+            },
+        ]
+    } else {
+        vec![
+            DecisionOption {
+                id: "override".into(),
+                label: "Override breaker".into(),
+                description: "Allow the change to proceed with human sign-off.".into(),
+                recommended: false,
+            },
+            DecisionOption {
+                id: "abort".into(),
+                label: "Abort".into(),
+                description: "Stop this work item and keep the evidence for review.".into(),
+                recommended: true,
+            },
+        ]
+    };
+
+    let gate_id = format!("gate-{}-circuit", item.id);
+    let gate = DecisionGate {
+        id: gate_id.clone(),
+        work_item_id: item.id.clone(),
+        app_id: item.app_id.clone(),
+        owner_bot: item.owner_bot,
+        title: format!("Circuit breaker tripped: {}", trip.breaker),
+        summary: DecisionSummary {
+            headline: format!("Circuit breaker {} halted {}", trip.breaker, item.title),
+            recommendation: "Escalate to human".into(),
+            rationale: trip.detail.clone(),
+            risks: vec![trip.detail.clone()],
+        },
+        options,
+        evidence: vec![
+            EvidenceRef {
+                id: "circuit_breaker".into(),
+                kind: "circuit_breaker".into(),
+                title: "circuit_breaker.json".into(),
+                path: Some("circuit_breaker.json".into()),
+                digest: Some(breaker_digest),
+            },
+            EvidenceRef {
+                id: "eval".into(),
+                kind: "eval_report".into(),
+                title: "eval_report.json".into(),
+                path: Some("eval_report.json".into()),
+                digest: Some(eval_digest.to_string()),
+            },
+        ],
+        verdict: None,
+        created_at: now_ms,
+        updated_at: now_ms,
+    };
+    state
+        .core_db
+        .upsert_decision_gate(&gate)
+        .map_err(|e| e.to_string())?;
+
+    let failed = state
+        .core_db
+        .transition_work_item(&TransitionWorkItemArgs {
+            work_item_id: item.id.clone(),
+            next_state: WorkItemState::Failed,
+            lease_owner: None,
+            renew_lease_ttl_ms: None,
+            last_error: Some(format!("circuit breaker {}: {}", trip.breaker, trip.detail)),
+            eval_digest: Some(eval_digest.to_string()),
+            critic_digest: None,
+            gate_digest: None,
+            pack_digest: None,
+            now_ms,
+        })
+        .map_err(|e| e.to_string())?;
+    emit_work_item_changed(state, &failed, Some(gate_id));
+    Ok(failed)
+}
+
 /// Executes a single already-claimed (`Leased`) work item through:
 /// `executing` -> `eval_running` -> `critic_review` -> `review_ready` (or requeue/failed).
 /// Guarantees any unexpected error after claiming triggers `fail_or_requeue` so nothing stalls.
@@ -727,38 +921,123 @@ async fn run_claimed_work_item_inner(
     emit_work_item_changed(state, &item, None);
 
     let non_empty = !writer_out.text.trim().is_empty();
+    let changed_files = crate::eval_toolchain::changed_files(&cwd);
+    let app_tier = resolve_app_tier(state, project_id.as_deref(), &item);
+    let planned_files = resolve_planned_files(&item);
+    let run_dir = resolve_run_dir(runs_root, &item.id).map_err(|(_, msg)| msg)?;
+    let static_trip = circuit_breakers::evaluate(&CircuitBreakerContext {
+        run_dir: &run_dir,
+        app_tier: &app_tier,
+        planned_files: &planned_files,
+        changed_files: &changed_files,
+    });
+
+    let mut checks = vec![
+        EvalCheck {
+            name: "writer_turn_completed".into(),
+            passed: true,
+            detail: Some("writer ACP turn completed without transport error".into()),
+            duration_ms: writer_out.duration_ms,
+            evidence_status: "verified".into(),
+        },
+        EvalCheck {
+            name: "non_empty_output".into(),
+            passed: non_empty,
+            detail: if non_empty {
+                Some(format!("{} bytes captured", writer_out.text.len()))
+            } else {
+                Some("writer returned empty output".into())
+            },
+            duration_ms: 0,
+            evidence_status: "verified".into(),
+        },
+    ];
+    checks.push(crate::eval_toolchain::run_test_tampering_check(&cwd));
+    checks.extend(crate::eval_toolchain::run_deterministic_checks(
+        &cwd,
+        &changed_files,
+    ));
+    if let Some(ref trip) = static_trip {
+        checks.push(EvalCheck {
+            name: format!("circuit_breaker_{}", trip.breaker),
+            passed: false,
+            detail: Some(trip.detail.clone()),
+            duration_ms: 0,
+            evidence_status: "verified".into(),
+        });
+    }
+
+    let mut passed = non_empty && checks.iter().all(|c| c.passed);
+    let mut breaker_trip = static_trip;
+    if breaker_trip.is_none() && !passed {
+        if let (Some(previous), Some(current_sig)) = (
+            read_previous_eval_report(runs_root, &item.id),
+            failure_signature_of_checks(&checks),
+        ) {
+            if normalized_eval_failure_signature(&previous).as_deref() == Some(current_sig.as_str())
+            {
+                let detail = format!(
+                    "two consecutive eval failures with identical normalized signature: {current_sig}"
+                );
+                checks.push(EvalCheck {
+                    name: "circuit_breaker_thrashing".into(),
+                    passed: false,
+                    detail: Some(detail.clone()),
+                    duration_ms: 0,
+                    evidence_status: "verified".into(),
+                });
+                passed = false;
+                breaker_trip = Some(CircuitBreakerTrip {
+                    breaker: "thrashing",
+                    detail,
+                });
+            }
+        }
+    }
+
+    let summary = if let Some(ref trip) = breaker_trip {
+        format!("Circuit breaker {} tripped: {}", trip.breaker, trip.detail)
+    } else if passed {
+        format!(
+            "Writer completed in {}ms with non-empty output; deterministic checks passed",
+            writer_out.duration_ms
+        )
+    } else if !non_empty {
+        "Writer returned empty output".into()
+    } else {
+        let failed: Vec<String> = checks
+            .iter()
+            .filter(|c| !c.passed)
+            .map(|c| c.name.clone())
+            .collect();
+        format!("Deterministic checks failed: {}", failed.join(", "))
+    };
+    let evidence_status = overall_evidence_status(&checks);
     let eval_report = EvalReport {
         work_item_id: item.id.clone(),
-        passed: non_empty,
-        checks: vec![
-            EvalCheck {
-                name: "writer_turn_completed".into(),
-                passed: true,
-                detail: Some("writer ACP turn completed without transport error".into()),
-                duration_ms: writer_out.duration_ms,
-            },
-            EvalCheck {
-                name: "non_empty_output".into(),
-                passed: non_empty,
-                detail: if non_empty {
-                    Some(format!("{} bytes captured", writer_out.text.len()))
-                } else {
-                    Some("writer returned empty output".into())
-                },
-                duration_ms: 0,
-            },
-        ],
-        summary: if non_empty {
-            format!("Writer completed in {}ms with non-empty output", writer_out.duration_ms)
-        } else {
-            "Writer returned empty output".into()
-        },
+        passed,
+        checks,
+        summary,
         created_at: eval_ts,
+        evidence_status,
     };
     let eval_bytes = serde_json::to_vec_pretty(&eval_report).map_err(|e| e.to_string())?;
     let eval_digest = write_run_artifact_atomic(runs_root, &item.id, "eval_report.json", &eval_bytes)
         .map_err(|(_, msg)| msg)?;
 
+    if let Some(trip) = breaker_trip {
+        escalate_circuit_breaker(
+            state,
+            &item,
+            runs_root,
+            &trip,
+            &eval_digest,
+            &changed_files,
+            &app_tier,
+            eval_ts,
+        )?;
+        return Err(format!("circuit breaker {}: {}", trip.breaker, trip.detail));
+    }
     if !eval_report.passed {
         return Err(eval_report.summary);
     }
@@ -1022,7 +1301,9 @@ mod tests {
     use orca_mcp::SharedMcpHost;
     use orca_protocol::{AppKind, BotId, ProjectConfig, ProjectRecord, WorkLane};
     use orca_pty::PtyHost;
-    use orca_storage::{CoreDb, EnqueueWorkItemInput, IndexDb, NewKnowledgeEntryInput};
+    use orca_storage::{
+        CoreDb, EnqueueWorkItemInput, IndexDb, NewKnowledgeEntryInput, ProjectStateCardRecord,
+    };
     use orca_workspace::fs_ops::SelfWriteRegistry;
     use std::collections::HashMap;
     use std::sync::Mutex as StdMutex;
@@ -1462,5 +1743,435 @@ review_pipeline:
         let prefix_two = compiled_two.split(marker).next().unwrap();
         assert_eq!(prefix_one, prefix_two);
         assert!(prefix_one.contains("STABLE_KERNEL"));
+    }
+
+    fn git(dir: &Path, args: &[&str]) -> String {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    }
+
+    fn init_git_repo(dir: &Path) {
+        std::fs::create_dir_all(dir).unwrap();
+        git(dir, &["init"]);
+        git(dir, &["config", "user.email", "test@example.com"]);
+        git(dir, &["config", "user.name", "Test"]);
+        git(dir, &["config", "commit.gpgsign", "false"]);
+    }
+
+    fn commit_all(dir: &Path, msg: &str) {
+        git(dir, &["add", "-A"]);
+        git(dir, &["commit", "-m", msg]);
+    }
+
+    struct ScriptedRunner {
+        seen_requests: StdMutex<Vec<AgentTurnRequest>>,
+        writer_reply: String,
+        critic_reply: String,
+        writer_edits: Vec<(String, Option<String>)>,
+    }
+
+    impl WorkAgentRunner for ScriptedRunner {
+        fn run_turn(
+            &self,
+            req: AgentTurnRequest,
+        ) -> Pin<Box<dyn Future<Output = Result<AgentTurnOutput, String>> + Send + '_>> {
+            if !req.is_critic {
+                for (rel, content) in &self.writer_edits {
+                    let target = req.cwd.join(rel);
+                    match content {
+                        Some(text) => {
+                            if let Some(parent) = target.parent() {
+                                let _ = std::fs::create_dir_all(parent);
+                            }
+                            let _ = std::fs::write(&target, text);
+                        }
+                        None => {
+                            let _ = std::fs::remove_file(&target);
+                        }
+                    }
+                }
+            }
+            let reply = if req.is_critic {
+                self.critic_reply.clone()
+            } else {
+                self.writer_reply.clone()
+            };
+            self.seen_requests.lock().unwrap().push(req);
+            Box::pin(async move {
+                Ok(AgentTurnOutput {
+                    text: reply,
+                    duration_ms: 11,
+                })
+            })
+        }
+    }
+
+    fn read_eval_report(runs_root: &Path, item_id: &str) -> EvalReport {
+        let bytes = std::fs::read(runs_root.join(item_id).join("eval_report.json")).unwrap();
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    #[tokio::test]
+    async fn executor_test_tampering_hard_vetoes_critic_before_review() {
+        let dir = tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        init_git_repo(&repo);
+        std::fs::create_dir_all(repo.join("tests")).unwrap();
+        std::fs::write(
+            repo.join("tests/test_calc.py"),
+            "def test_ok():\n    assert 1 == 1\n    assert 2 == 2\n",
+        )
+        .unwrap();
+        commit_all(&repo, "base");
+
+        let config_root = dir.path().join("cfg");
+        let runs_root = dir.path().join("runs");
+        std::fs::create_dir_all(&config_root).unwrap();
+        let state = setup_state(&repo);
+        state
+            .core_db
+            .enqueue_work_item(&EnqueueWorkItemInput {
+                id: "wi-tamper-1".into(),
+                app_id: "billing-api".into(),
+                app_kind: AppKind::Service,
+                owner_bot: BotId::App,
+                dedupe_key: "k-tamper-1".into(),
+                title: "Change invoice rounding".into(),
+                priority: 10,
+                payload: json!({ "prompt": "Fix rounding." }),
+                now_ms: 1000,
+                lane: WorkLane::Ops,
+                campaign_id: None,
+                wave_id: None,
+                track: None,
+            })
+            .unwrap();
+
+        let runner = ScriptedRunner {
+            seen_requests: StdMutex::new(vec![]),
+            writer_reply: "Updated rounding and tests.".into(),
+            critic_reply: r#"{"summary":"ok","wrong_count":0,"doubtful_count":0,"claims":[]}"#.into(),
+            writer_edits: vec![(
+                "tests/test_calc.py".into(),
+                Some(
+                    "import pytest\n\ndef test_ok():\n    assert 1 == 1\n    assert 2 == 2\n\n@pytest.mark.skip(reason='flaky')\ndef test_skip():\n    assert 3 == 3\n"
+                        .into(),
+                ),
+            )],
+        };
+
+        let claimed = state
+            .core_db
+            .claim_next_work_item(EXECUTOR_OWNER_ID, None, EXECUTOR_LEASE_TTL_MS, 1000)
+            .unwrap()
+            .unwrap();
+        let err = execute_claimed_work_item(&state, &runner, &config_root, &runs_root, claimed, 1000)
+            .await
+            .unwrap_err();
+        assert!(err.contains("test_tampering"), "err: {err}");
+
+        let item = state.core_db.get_work_item("wi-tamper-1").unwrap().unwrap();
+        assert_eq!(item.state, WorkItemState::Queued);
+        assert_eq!(item.attempt, 1);
+        assert_eq!(runner.seen_requests.lock().unwrap().len(), 1);
+
+        let eval = read_eval_report(&runs_root, "wi-tamper-1");
+        assert!(!eval.passed);
+        let tamper = eval
+            .checks
+            .iter()
+            .find(|c| c.name == "test_tampering")
+            .unwrap();
+        assert!(!tamper.passed);
+        assert!(tamper.detail.as_deref().unwrap_or("").contains("skip"));
+        assert_eq!(tamper.evidence_status, "verified");
+    }
+
+    #[tokio::test]
+    async fn executor_blast_radius_circuit_breaker_escalates_with_gate() {
+        let dir = tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        init_git_repo(&repo);
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        std::fs::write(repo.join("src/a.py"), "x = 1\n").unwrap();
+        std::fs::write(repo.join("package.json"), "{\"name\":\"demo\"}\n").unwrap();
+        commit_all(&repo, "base");
+
+        let config_root = dir.path().join("cfg");
+        let runs_root = dir.path().join("runs");
+        std::fs::create_dir_all(&config_root).unwrap();
+        let state = setup_state(&repo);
+        state
+            .core_db
+            .enqueue_work_item(&EnqueueWorkItemInput {
+                id: "wi-blast-1".into(),
+                app_id: "billing-api".into(),
+                app_kind: AppKind::Service,
+                owner_bot: BotId::App,
+                dedupe_key: "k-blast-1".into(),
+                title: "Tweak rounding".into(),
+                priority: 10,
+                payload: json!({ "prompt": "Fix rounding.", "planned_files": ["src/a.py"] }),
+                now_ms: 1000,
+                lane: WorkLane::Ops,
+                campaign_id: None,
+                wave_id: None,
+                track: None,
+            })
+            .unwrap();
+
+        let runner = ScriptedRunner {
+            seen_requests: StdMutex::new(vec![]),
+            writer_reply: "Updated rounding and package manifest.".into(),
+            critic_reply: r#"{"summary":"ok","wrong_count":0,"doubtful_count":0,"claims":[]}"#.into(),
+            writer_edits: vec![
+                ("src/a.py".into(), Some("x = 2\n".into())),
+                ("package.json".into(), Some("{\"name\":\"demo\",\"version\":\"1.0.1\"}\n".into())),
+            ],
+        };
+
+        let processed = drain_queued_work_items(&state, &runner, &config_root, &runs_root).await;
+        assert_eq!(processed, 1);
+
+        let item = state.core_db.get_work_item("wi-blast-1").unwrap().unwrap();
+        assert_eq!(item.state, WorkItemState::Failed);
+        assert!(item
+            .last_error
+            .as_deref()
+            .unwrap_or("")
+            .contains("blast_radius"));
+        assert_eq!(runner.seen_requests.lock().unwrap().len(), 1);
+
+        let gates = state.core_db.list_decision_gates(None, true, 50).unwrap();
+        assert_eq!(gates.len(), 1);
+        assert_eq!(gates[0].id, "gate-wi-blast-1-circuit");
+        let gate = state
+            .core_db
+            .get_decision_gate(&gates[0].id)
+            .unwrap()
+            .unwrap();
+        let option_ids: Vec<&str> = gate.options.iter().map(|o| o.id.as_str()).collect();
+        assert!(option_ids.contains(&"override"));
+        assert!(option_ids.contains(&"abort"));
+
+        let breaker: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(runs_root.join("wi-blast-1/circuit_breaker.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(breaker["breaker"], "blast_radius");
+        let eval = read_eval_report(&runs_root, "wi-blast-1");
+        assert!(!eval.passed);
+        assert!(eval
+            .checks
+            .iter()
+            .any(|c| c.name == "circuit_breaker_blast_radius" && !c.passed));
+    }
+
+    #[tokio::test]
+    async fn executor_inventory_spillover_requires_census_and_allows_listed_caller() {
+        let dir = tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        init_git_repo(&repo);
+        std::fs::create_dir_all(repo.join("src/auth")).unwrap();
+        std::fs::write(
+            repo.join("src/auth/service.py"),
+            "def service():\n    return 1\n",
+        )
+        .unwrap();
+        std::fs::write(
+            repo.join("src/auth/caller_a.py"),
+            "from service import service\n\n\ndef caller():\n    return service()\n",
+        )
+        .unwrap();
+        std::fs::write(
+            repo.join("src/auth/caller_b.py"),
+            "from service import service\n\n\ndef caller():\n    return service()\n",
+        )
+        .unwrap();
+        commit_all(&repo, "base");
+
+        let config_root = dir.path().join("cfg");
+        let runs_root = dir.path().join("runs");
+        std::fs::create_dir_all(&config_root).unwrap();
+        let state = setup_state(&repo);
+        state
+            .core_db
+            .upsert_project_state_card(
+                &ProjectStateCardRecord {
+                    project_id: "proj-1".into(),
+                    status: "active".into(),
+                    zone: "ergodic_sandbox".into(),
+                    blocker_waiting_on: None,
+                    next_action: None,
+                    evidence_status: "verified".into(),
+                    follow_up_date: None,
+                    owner_note: None,
+                    owner_note_locked: true,
+                    updated_at: 1,
+                    app_tier: "A".into(),
+                    active_epoch_sha: None,
+                },
+                true,
+            )
+            .unwrap();
+
+        std::fs::create_dir_all(runs_root.join("wi-inv-ok")).unwrap();
+        std::fs::write(
+            runs_root.join("wi-inv-ok/inventory.json"),
+            r#"{"callers":[{"path":"src/auth/caller_b.py"}]}"#,
+        )
+        .unwrap();
+
+        for (id, dedupe) in [("wi-inv-ok", "k-inv-ok"), ("wi-inv-bad", "k-inv-bad")] {
+            state
+                .core_db
+                .enqueue_work_item(&EnqueueWorkItemInput {
+                    id: id.into(),
+                    app_id: "billing-api".into(),
+                    app_kind: AppKind::Service,
+                    owner_bot: BotId::App,
+                    dedupe_key: dedupe.into(),
+                    title: "Adjust auth service".into(),
+                    priority: 10,
+                    payload: json!({ "prompt": "Change auth.", "planned_files": ["src/auth/service.py"] }),
+                    now_ms: 1000,
+                    lane: WorkLane::Ops,
+                    campaign_id: None,
+                    wave_id: None,
+                    track: None,
+                })
+                .unwrap();
+        }
+
+        let runner = ScriptedRunner {
+            seen_requests: StdMutex::new(vec![]),
+            writer_reply: "Updated auth service and caller b.".into(),
+            critic_reply: r#"{"summary":"ok","wrong_count":0,"doubtful_count":0,"claims":[]}"#.into(),
+            writer_edits: vec![
+                (
+                    "src/auth/service.py".into(),
+                    Some("def service():\n    return 2\n".into()),
+                ),
+                (
+                    "src/auth/caller_b.py".into(),
+                    Some("from service import service\n\n\ndef caller():\n    return service() + 1\n".into()),
+                ),
+            ],
+        };
+
+        let processed = drain_queued_work_items(&state, &runner, &config_root, &runs_root).await;
+        assert_eq!(processed, 2);
+
+        let ok = state.core_db.get_work_item("wi-inv-ok").unwrap().unwrap();
+        assert_eq!(ok.state, WorkItemState::ReviewReady);
+        let bad = state.core_db.get_work_item("wi-inv-bad").unwrap().unwrap();
+        assert_eq!(bad.state, WorkItemState::Failed);
+        assert!(bad
+            .last_error
+            .as_deref()
+            .unwrap_or("")
+            .contains("inventory_spillover"));
+        let breaker: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(runs_root.join("wi-inv-bad/circuit_breaker.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(breaker["breaker"], "inventory_spillover");
+    }
+
+    #[tokio::test]
+    async fn executor_two_strike_thrashing_escalates_with_escape_hatch() {
+        let dir = tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        init_git_repo(&repo);
+        std::fs::create_dir_all(repo.join("tests")).unwrap();
+        std::fs::write(
+            repo.join("tests/test_calc.py"),
+            "def test_ok():\n    assert 1 == 1\n    assert 2 == 2\n",
+        )
+        .unwrap();
+        commit_all(&repo, "base");
+
+        let config_root = dir.path().join("cfg");
+        let runs_root = dir.path().join("runs");
+        std::fs::create_dir_all(&config_root).unwrap();
+        let state = setup_state(&repo);
+        state
+            .core_db
+            .enqueue_work_item(&EnqueueWorkItemInput {
+                id: "wi-thrash-1".into(),
+                app_id: "billing-api".into(),
+                app_kind: AppKind::Service,
+                owner_bot: BotId::App,
+                dedupe_key: "k-thrash-1".into(),
+                title: "Change rounding tests".into(),
+                priority: 10,
+                payload: json!({ "prompt": "Fix rounding." }),
+                now_ms: 1000,
+                lane: WorkLane::Ops,
+                campaign_id: None,
+                wave_id: None,
+                track: None,
+            })
+            .unwrap();
+
+        let runner = ScriptedRunner {
+            seen_requests: StdMutex::new(vec![]),
+            writer_reply: "Updated rounding tests.".into(),
+            critic_reply: r#"{"summary":"ok","wrong_count":0,"doubtful_count":0,"claims":[]}"#.into(),
+            writer_edits: vec![(
+                "tests/test_calc.py".into(),
+                Some(
+                    "import pytest\n\ndef test_ok():\n    assert 1 == 1\n    assert 2 == 2\n\n@pytest.mark.skip(reason='flaky')\ndef test_skip():\n    assert 3 == 3\n"
+                        .into(),
+                ),
+            )],
+        };
+
+        let processed = drain_queued_work_items(&state, &runner, &config_root, &runs_root).await;
+        assert_eq!(processed, 2);
+
+        let item = state.core_db.get_work_item("wi-thrash-1").unwrap().unwrap();
+        assert_eq!(item.state, WorkItemState::Failed);
+        assert_eq!(item.attempt, 2);
+        assert!(item.last_error.as_deref().unwrap_or("").contains("thrashing"));
+        assert_eq!(runner.seen_requests.lock().unwrap().len(), 2);
+
+        let gates = state.core_db.list_decision_gates(None, true, 50).unwrap();
+        assert_eq!(gates.len(), 1);
+        assert_eq!(gates[0].id, "gate-wi-thrash-1-circuit");
+        let gate = state
+            .core_db
+            .get_decision_gate(&gates[0].id)
+            .unwrap()
+            .unwrap();
+        let escape = gate
+            .options
+            .iter()
+            .find(|o| o.id == "escape_hatch")
+            .unwrap();
+        assert!(escape.recommended);
+
+        let breaker: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(runs_root.join("wi-thrash-1/circuit_breaker.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(breaker["breaker"], "thrashing");
+        let eval = read_eval_report(&runs_root, "wi-thrash-1");
+        assert!(!eval.passed);
+        assert!(eval
+            .checks
+            .iter()
+            .any(|c| c.name == "circuit_breaker_thrashing" && !c.passed));
     }
 }

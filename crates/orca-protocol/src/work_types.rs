@@ -410,6 +410,8 @@ pub struct EvalCheck {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
     pub duration_ms: u64,
+    #[serde(default = "default_evidence_status")]
+    pub evidence_status: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -420,6 +422,8 @@ pub struct EvalReport {
     pub checks: Vec<EvalCheck>,
     pub summary: String,
     pub created_at: i64,
+    #[serde(default = "default_evidence_status")]
+    pub evidence_status: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -791,6 +795,14 @@ mod tests {
         assert_eq!(value["evidence_status"], "not_verified");
         assert!(value.get("unchecked_paths").is_some());
         assert!(value.get("excluded_scopes").is_some());
+    }
+
+    #[test]
+    fn eval_report_defaults_missing_evidence_status_to_not_verified() {
+        let legacy = r#"{"work_item_id":"wi-1","passed":true,"checks":[{"name":"unit","passed":true,"duration_ms":1}],"summary":"ok","created_at":1}"#;
+        let report: EvalReport = serde_json::from_str(legacy).unwrap();
+        assert_eq!(report.evidence_status, "not_verified");
+        assert_eq!(report.checks[0].evidence_status, "not_verified");
     }
 
     #[test]

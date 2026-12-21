@@ -1,9 +1,11 @@
+mod circuit_breakers;
 mod compaction_loop;
 mod dispatch;
 mod dispatch_fs;
 mod dispatch_git;
 mod dispatch_mcp;
 mod dispatch_work;
+mod eval_toolchain;
 mod events;
 mod scheduler_loop;
 mod server;

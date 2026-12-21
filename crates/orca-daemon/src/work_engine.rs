@@ -712,9 +712,11 @@ mod tests {
                 passed: true,
                 detail: None,
                 duration_ms: 12,
+                evidence_status: "verified".into(),
             }],
             summary: "all ok".into(),
             created_at: 100,
+            evidence_status: "verified".into(),
         };
         write_run_artifact_atomic(
             runs_root,
@@ -783,9 +785,11 @@ mod tests {
                 passed: false,
                 detail: Some("failed".into()),
                 duration_ms: 5,
+                evidence_status: "verified".into(),
             }],
             summary: "failed".into(),
             created_at: 100,
+            evidence_status: "verified".into(),
         };
         write_run_artifact_atomic(
             &runs_root,

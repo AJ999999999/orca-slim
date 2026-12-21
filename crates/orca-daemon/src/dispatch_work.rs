@@ -1655,9 +1655,11 @@ mod tests {
                 passed: true,
                 detail: None,
                 duration_ms: 10,
+                evidence_status: "verified".into(),
             }],
             summary: "ok".into(),
             created_at: 1200,
+            evidence_status: "verified".into(),
         };
         write_run_artifact_atomic(
             runs_root,

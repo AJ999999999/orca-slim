@@ -18,11 +18,19 @@
           "name": { "type": "string", "minLength": 1, "maxLength": 200 },
           "passed": { "type": "boolean" },
           "detail": { "type": ["string", "null"], "maxLength": 1000 },
-          "duration_ms": { "type": "integer", "minimum": 0 }
+          "duration_ms": { "type": "integer", "minimum": 0 },
+          "evidence_status": {
+            "type": "string",
+            "enum": ["verified", "partial_verified", "not_verified"]
+          }
         }
       }
     },
     "summary": { "type": "string", "minLength": 1, "maxLength": 2000 },
-    "created_at": { "type": "integer" }
+    "created_at": { "type": "integer" },
+    "evidence_status": {
+      "type": "string",
+      "enum": ["verified", "partial_verified", "not_verified"]
+    }
   }
 }
