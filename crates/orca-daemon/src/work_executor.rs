@@ -829,6 +829,18 @@ fn escalate_circuit_breaker(
         .core_db
         .upsert_decision_gate(&gate)
         .map_err(|e| e.to_string())?;
+    let _ = state.core_db.record_governance_event(
+        "circuit_breaker_tripped",
+        None,
+        Some(&item.id),
+        &json!({
+            "breaker": trip.breaker,
+            "detail": trip.detail,
+            "app_tier": app_tier,
+        })
+        .to_string(),
+        now_ms,
+    );
 
     let failed = state
         .core_db
@@ -2050,6 +2062,12 @@ review_pipeline:
         )
         .unwrap();
         assert_eq!(breaker["breaker"], "blast_radius");
+        let events = state
+            .core_db
+            .list_governance_events(Some("circuit_breaker_tripped"), 10)
+            .unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].entity_id.as_deref(), Some("wi-blast-1"));
         let eval = read_eval_report(&runs_root, "wi-blast-1");
         assert!(!eval.passed);
         assert!(eval

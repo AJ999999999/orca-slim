@@ -467,6 +467,16 @@ pub struct WatchdogRunRecord {
     pub created_at: i64,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GovernanceEventRecord {
+    pub id: i64,
+    pub event_type: String,
+    pub project_id: Option<String>,
+    pub entity_id: Option<String>,
+    pub meta_json: String,
+    pub created_at: i64,
+}
+
 const OUTBOX_COLS: &str = "id, bot_id, project_id, work_item_id, app_name, target_type, \
     target_ref, title, preview_md, payload_json, evidence_status, likely_failure_point, \
     status, edited_by_human, decided_by, decided_at, execution_receipt, created_at, \
@@ -1493,6 +1503,49 @@ impl CoreDb {
         let updated = tx.query_row(&sql, params![id], map_outbox_row)?;
         tx.commit()?;
         Ok(updated)
+    }
+
+    pub fn list_governance_events(
+        &self,
+        event_type: Option<&str>,
+        limit: usize,
+    ) -> StorageResult<Vec<GovernanceEventRecord>> {
+        let conn = self.lock_conn();
+        let lim = limit.clamp(1, 500) as i64;
+        let mut stmt;
+        let rows: Vec<GovernanceEventRecord> = if let Some(event_type) = event_type {
+            let sql = "SELECT id, event_type, project_id, entity_id, meta_json, created_at
+                       FROM governance_events WHERE event_type = ?1
+                       ORDER BY id DESC LIMIT ?2";
+            stmt = conn.prepare(sql)?;
+            stmt.query_map(params![event_type, lim], |r| {
+                Ok(GovernanceEventRecord {
+                    id: r.get(0)?,
+                    event_type: r.get(1)?,
+                    project_id: r.get(2)?,
+                    entity_id: r.get(3)?,
+                    meta_json: r.get(4)?,
+                    created_at: r.get(5)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?
+        } else {
+            let sql = "SELECT id, event_type, project_id, entity_id, meta_json, created_at
+                       FROM governance_events ORDER BY id DESC LIMIT ?1";
+            stmt = conn.prepare(sql)?;
+            stmt.query_map(params![lim], |r| {
+                Ok(GovernanceEventRecord {
+                    id: r.get(0)?,
+                    event_type: r.get(1)?,
+                    project_id: r.get(2)?,
+                    entity_id: r.get(3)?,
+                    meta_json: r.get(4)?,
+                    created_at: r.get(5)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?
+        };
+        Ok(rows)
     }
 
     pub fn insert_watchdog_run(

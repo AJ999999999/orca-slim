@@ -17,8 +17,9 @@ use orca_protocol::{
     ReviewVerdict, TrackKind, UpgradePolicy, VerdictDecision, WaveState, WorkItemState, WorkLane,
 };
 use orca_storage::{
-    BotScheduleRecord, EnqueueWorkItemInput, InsightRecord, NewKnowledgeEntryInput,
-    ProjectStateCardRecord, StorageError, TransitionWorkItemArgs, DEFAULT_WAIVER_TTL_MS,
+    BotScheduleRecord, EnqueueWorkItemInput, InsightRecord, NewActionOutboxInput,
+    NewKnowledgeEntryInput, ProjectStateCardRecord, StorageError, TransitionWorkItemArgs,
+    DEFAULT_WAIVER_TTL_MS,
 };
 use serde_json::{json, Value};
 use std::path::Path;
@@ -95,6 +96,13 @@ pub async fn try_handle_work_with_roots(
         "governance.metrics" => Some(handle_governance_metrics(state, &params)),
         "ledger.sync" => Some(handle_ledger_sync(state, &params)),
         "ledger.export_phase1" => Some(handle_ledger_export_phase1(state, &params)),
+        "outbox.create" => Some(handle_outbox_create(state, &params)),
+        "outbox.list" => Some(handle_outbox_list(state, &params)),
+        "outbox.get" => Some(handle_outbox_get(state, &params)),
+        "outbox.decide" => Some(handle_outbox_decide(state, &params)),
+        "outbox.mark_executed" => Some(handle_outbox_mark_executed(state, &params)),
+        "watchdog.record_run" => Some(handle_watchdog_record_run(state, &params)),
+        "watchdog.list_runs" => Some(handle_watchdog_list_runs(state, &params)),
         _ => None,
     }
 }
@@ -1473,6 +1481,170 @@ fn handle_ledger_export_phase1(
     Ok(json!({ "exported": exported, "ledger_dir": ledger_dir }))
 }
 
+fn opt_str(params: &Value, key: &str) -> Option<String> {
+    params
+        .get(key)
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned)
+}
+
+fn handle_outbox_create(state: &Arc<DaemonState>, params: &Value) -> Result<Value, (i32, String)> {
+    let bot_id = req_str(params, "bot_id")?;
+    let app_name = req_str(params, "app_name")?;
+    let target_type = req_str(params, "target_type")?;
+    let title = req_str(params, "title")?;
+    let preview_md = req_str(params, "preview_md")?;
+    let payload_json = match params.get("payload_json") {
+        Some(Value::String(raw)) => raw.clone(),
+        Some(value @ Value::Object(_)) => value.to_string(),
+        Some(_) => {
+            return Err((
+                -32602,
+                "payload_json must be a JSON object or JSON object string".into(),
+            ));
+        }
+        None => return Err((-32602, "missing required parameter: payload_json".into())),
+    };
+    let evidence_status = params
+        .get("evidence_status")
+        .and_then(Value::as_str)
+        .unwrap_or("not_verified")
+        .to_string();
+    let id = params
+        .get("id")
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| format!("out-{}", Uuid::new_v4().simple()));
+    let now_ms = Utc::now().timestamp_millis();
+    let rec = state
+        .core_db
+        .insert_action_outbox(&NewActionOutboxInput {
+            id,
+            bot_id,
+            project_id: opt_str(params, "project_id"),
+            work_item_id: opt_str(params, "work_item_id"),
+            app_name,
+            target_type,
+            target_ref: opt_str(params, "target_ref"),
+            title,
+            preview_md,
+            payload_json,
+            evidence_status,
+            likely_failure_point: opt_str(params, "likely_failure_point"),
+            now_ms,
+        })
+        .map_err(map_storage_err)?;
+    serde_json::to_value(rec).map_err(internal)
+}
+
+fn handle_outbox_list(state: &Arc<DaemonState>, params: &Value) -> Result<Value, (i32, String)> {
+    let status = params.get("status").and_then(Value::as_str);
+    if let Some(status) = status {
+        if !matches!(
+            status,
+            "pending" | "approved" | "executed" | "rejected" | "failed"
+        ) {
+            return Err((-32602, format!("invalid outbox status: {status}")));
+        }
+    }
+    let limit = params.get("limit").and_then(Value::as_u64).unwrap_or(100) as usize;
+    let rows = state
+        .core_db
+        .list_action_outbox(status, limit)
+        .map_err(map_storage_err)?;
+    serde_json::to_value(rows).map_err(internal)
+}
+
+fn handle_outbox_get(state: &Arc<DaemonState>, params: &Value) -> Result<Value, (i32, String)> {
+    let id = req_str(params, "id")?;
+    let rec = state
+        .core_db
+        .get_action_outbox(&id)
+        .map_err(map_storage_err)?
+        .ok_or_else(|| (-32004, format!("action_outbox not found: {id}")))?;
+    serde_json::to_value(rec).map_err(internal)
+}
+
+fn handle_outbox_decide(state: &Arc<DaemonState>, params: &Value) -> Result<Value, (i32, String)> {
+    let id = req_str(params, "id")?;
+    let decision = req_str(params, "decision")?;
+    let decided_by = params.get("decided_by").and_then(Value::as_str);
+    let edited_preview_md = params.get("edited_preview_md").and_then(Value::as_str);
+    let now_ms = Utc::now().timestamp_millis();
+    let rec = state
+        .core_db
+        .decide_action_outbox(&id, &decision, decided_by, edited_preview_md, now_ms)
+        .map_err(map_storage_err)?;
+    let edited = edited_preview_md.is_some();
+    if edited {
+        let _ = state.core_db.record_governance_event(
+            "outbox_edited",
+            rec.project_id.as_deref(),
+            Some(&rec.id),
+            &json!({ "decided_by": rec.decided_by }).to_string(),
+            now_ms,
+        );
+    }
+    let event_type = if rec.status == "approved" {
+        "outbox_approved"
+    } else {
+        "outbox_rejected"
+    };
+    let _ = state.core_db.record_governance_event(
+        event_type,
+        rec.project_id.as_deref(),
+        Some(&rec.id),
+        &json!({ "edited": edited, "decided_by": rec.decided_by }).to_string(),
+        now_ms,
+    );
+    serde_json::to_value(rec).map_err(internal)
+}
+
+fn handle_outbox_mark_executed(
+    state: &Arc<DaemonState>,
+    params: &Value,
+) -> Result<Value, (i32, String)> {
+    let id = req_str(params, "id")?;
+    let outcome = req_str(params, "outcome")?;
+    let receipt = req_str(params, "receipt")?;
+    let now_ms = Utc::now().timestamp_millis();
+    let rec = state
+        .core_db
+        .mark_action_outbox_executed(&id, &outcome, &receipt, now_ms)
+        .map_err(map_storage_err)?;
+    serde_json::to_value(rec).map_err(internal)
+}
+
+fn handle_watchdog_record_run(
+    state: &Arc<DaemonState>,
+    params: &Value,
+) -> Result<Value, (i32, String)> {
+    let overall_status = req_str(params, "overall_status")?;
+    let report_json = match params.get("report") {
+        Some(value @ Value::Object(_)) => value.to_string(),
+        Some(Value::String(raw)) => raw.clone(),
+        _ => return Err((-32602, "report must be a JSON object or JSON string".into())),
+    };
+    let now_ms = Utc::now().timestamp_millis();
+    let rec = state
+        .core_db
+        .insert_watchdog_run(&overall_status, &report_json, now_ms)
+        .map_err(map_storage_err)?;
+    serde_json::to_value(rec).map_err(internal)
+}
+
+fn handle_watchdog_list_runs(
+    state: &Arc<DaemonState>,
+    params: &Value,
+) -> Result<Value, (i32, String)> {
+    let limit = params.get("limit").and_then(Value::as_u64).unwrap_or(20) as usize;
+    let runs = state
+        .core_db
+        .list_watchdog_runs(limit)
+        .map_err(map_storage_err)?;
+    serde_json::to_value(runs).map_err(internal)
+}
+
 fn handle_governance_metrics(
     state: &Arc<DaemonState>,
     params: &Value,
@@ -2402,5 +2574,136 @@ mod tests {
         assert!(items
             .iter()
             .any(|item| item["title"] == "Ledger RPC lesson"));
+    }
+
+    #[tokio::test]
+    async fn outbox_rpc_stages_decides_and_records_events() {
+        let dir = tempdir().unwrap();
+        let state = test_state(dir.path());
+        let config_root = dir.path().join("cfg");
+        let runs_root = dir.path().join("runs");
+        let evals_root = dir.path().join("evals");
+
+        let created = try_handle_work_with_roots(
+            &state,
+            "outbox.create",
+            json!({
+                "id": "out-1",
+                "bot_id": "cos",
+                "app_name": "billing-api",
+                "target_type": "mr_note",
+                "target_ref": "!42",
+                "title": "Post MR note",
+                "preview_md": "Preview body",
+                "payload_json": { "body": "hello" },
+                "evidence_status": "partial_verified"
+            }),
+            &config_root,
+            &runs_root,
+            &evals_root,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(created["status"], "pending");
+        assert_eq!(created["edited_by_human"], false);
+
+        let listed = try_handle_work_with_roots(
+            &state,
+            "outbox.list",
+            json!({ "status": "pending" }),
+            &config_root,
+            &runs_root,
+            &evals_root,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(listed.as_array().unwrap().len(), 1);
+
+        let decided = try_handle_work_with_roots(
+            &state,
+            "outbox.decide",
+            json!({
+                "id": "out-1",
+                "decision": "approved",
+                "decided_by": "owner",
+                "edited_preview_md": "Edited body"
+            }),
+            &config_root,
+            &runs_root,
+            &evals_root,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(decided["status"], "approved");
+        assert_eq!(decided["edited_by_human"], true);
+        assert_eq!(decided["preview_md"], "Edited body");
+
+        let edited_events = state
+            .core_db
+            .list_governance_events(Some("outbox_edited"), 10)
+            .unwrap();
+        assert_eq!(edited_events.len(), 1);
+        let approved_events = state
+            .core_db
+            .list_governance_events(Some("outbox_approved"), 10)
+            .unwrap();
+        assert_eq!(approved_events.len(), 1);
+
+        let executed = try_handle_work_with_roots(
+            &state,
+            "outbox.mark_executed",
+            json!({ "id": "out-1", "outcome": "executed", "receipt": "receipt-1" }),
+            &config_root,
+            &runs_root,
+            &evals_root,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(executed["status"], "executed");
+        assert_eq!(executed["execution_receipt"], "receipt-1");
+    }
+
+    #[tokio::test]
+    async fn watchdog_rpc_records_and_lists_runs() {
+        let dir = tempdir().unwrap();
+        let state = test_state(dir.path());
+        let config_root = dir.path().join("cfg");
+        let runs_root = dir.path().join("runs");
+        let evals_root = dir.path().join("evals");
+
+        let recorded = try_handle_work_with_roots(
+            &state,
+            "watchdog.record_run",
+            json!({
+                "overall_status": "alert",
+                "report": { "status": "alert", "issues": ["broken hook"] }
+            }),
+            &config_root,
+            &runs_root,
+            &evals_root,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(recorded["overall_status"], "alert");
+
+        let runs = try_handle_work_with_roots(
+            &state,
+            "watchdog.list_runs",
+            json!({ "limit": 5 }),
+            &config_root,
+            &runs_root,
+            &evals_root,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let runs = runs.as_array().unwrap();
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0]["overall_status"], "alert");
     }
 }
