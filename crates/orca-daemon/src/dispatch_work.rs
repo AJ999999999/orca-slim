@@ -7,16 +7,19 @@ use crate::work_engine::{
 };
 use chrono::Utc;
 use orca_context::{
-    append_judgment_to_memory, detect_model_upgrades, is_quota_error, next_fallback_model,
-    sanitize_inline_untrusted, save_bot_markdown_file, update_bot_pinned_model, BotRegistry,
-    MAX_BOT_MARKDOWN_LINES, PERMANENT_BOTS,
+    detect_model_upgrades, is_quota_error, next_fallback_model, sanitize_inline_untrusted,
+    save_bot_markdown_file, update_bot_pinned_model, BotRegistry, MAX_BOT_MARKDOWN_LINES,
+    PERMANENT_BOTS,
 };
 use orca_protocol::{
     validate_slug, AppCard, AppKind, BotId, BotSummary, CampaignSummary, CriticReport,
     GoldenEvalSummary, InsightKind, ModelCatalogEntry, ModelUpgradeProposal, PinnedComment,
     ReviewVerdict, TrackKind, UpgradePolicy, VerdictDecision, WaveState, WorkItemState, WorkLane,
 };
-use orca_storage::{EnqueueWorkItemInput, InsightRecord, StorageError, TransitionWorkItemArgs};
+use orca_storage::{
+    BotScheduleRecord, EnqueueWorkItemInput, InsightRecord, NewKnowledgeEntryInput,
+    ProjectStateCardRecord, StorageError, TransitionWorkItemArgs, DEFAULT_WAIVER_TTL_MS,
+};
 use serde_json::{json, Value};
 use std::path::Path;
 use std::sync::Arc;
@@ -81,6 +84,15 @@ pub async fn try_handle_work_with_roots(
         "wave.transition" => Some(handle_wave_transition(state, &params)),
         "app.list" => Some(handle_app_list(state, config_root)),
         "campaign.list" => Some(handle_campaign_list(state, config_root)),
+        "knowledge.list" => Some(handle_knowledge_list(state, &params)),
+        "knowledge.promote" => Some(handle_knowledge_promote(state, &params)),
+        "knowledge.retire" => Some(handle_knowledge_retire(state, &params)),
+        "waiver.create" => Some(handle_waiver_create(state, &params)),
+        "waiver.list" => Some(handle_waiver_list(state, &params)),
+        "waiver.resolve" => Some(handle_waiver_resolve(state, &params)),
+        "state_card.get" => Some(handle_state_card_get(state, &params)),
+        "state_card.upsert" => Some(handle_state_card_upsert(state, &params)),
+        "governance.metrics" => Some(handle_governance_metrics(state, &params)),
         _ => None,
     }
 }
@@ -478,7 +490,7 @@ fn handle_review_get_pack(
 fn handle_verdict_submit(
     state: &Arc<DaemonState>,
     params: &Value,
-    config_root: &Path,
+    _config_root: &Path,
     runs_root: &Path,
 ) -> Result<Value, (i32, String)> {
     let gate_id = req_str(params, "gate_id")?;
@@ -573,15 +585,63 @@ fn handle_verdict_submit(
         })
         .map_err(map_storage_err)?;
 
-    // 4. Distill to bot MEMORY.md (sanitized single line, atomic write)
-    append_judgment_to_memory(
-        config_root,
-        updated_gate.owner_bot,
-        &updated_gate.id,
-        verdict.decision,
-        verdict.note.as_deref(),
-    )
-    .map_err(|e| (-32000, format!("append MEMORY.md failed: {e}")))?;
+    // 4. Stage judgment as an advisory candidate in CoreDb (never mutate TrustedKernel MEMORY.md directly)
+    let safe_note_mem = sanitize_inline_untrusted(verdict.note.as_deref().unwrap_or(""), 240);
+    let cand_id = format!("kn-{}", Uuid::new_v4().simple());
+    let cand_title = format!("[{}] {}", updated_gate.id, updated_gate.title);
+    let cand_body = if safe_note_mem.is_empty() {
+        format!("decision={}", verdict.decision.as_str())
+    } else {
+        format!("decision={} note={safe_note_mem}", verdict.decision.as_str())
+    };
+    let prov = json!({
+        "source_type": "verdict_submit",
+        "project_id": updated_gate.app_id,
+        "work_item_id": work_item.id,
+        "gate_id": updated_gate.id,
+        "bot_id": updated_gate.owner_bot.as_str(),
+    })
+    .to_string();
+    let cand = state
+        .core_db
+        .insert_knowledge_entry(&NewKnowledgeEntryInput {
+            id: cand_id,
+            scope: "bot".into(),
+            scope_id: Some(updated_gate.owner_bot.as_str().to_string()),
+            kind: "judgment".into(),
+            status: "candidate".into(),
+            trust_tier: "advisory".into(),
+            title: cand_title,
+            body: cand_body,
+            applies_when: Some(format!("app_id={}", updated_gate.app_id)),
+            failure_boundary: None,
+            provenance_json: prov,
+            evidence_status: "verified".into(),
+            evidence_ref: Some(updated_gate.id.clone()),
+            conflict_with: None,
+            manual_override: false,
+            expires_at: None,
+            now_ms,
+        })
+        .map_err(map_storage_err)?;
+    let _ = state.index_db.upsert_knowledge_fts(
+        &cand.id,
+        &cand.scope,
+        cand.scope_id.as_deref(),
+        &cand.kind,
+        &cand.status,
+        &cand.trust_tier,
+        &cand.title,
+        &cand.body,
+        cand.updated_at,
+    );
+    let _ = state.core_db.record_governance_event(
+        "candidate_created",
+        Some(&updated_gate.app_id),
+        Some(&cand.id),
+        "{}",
+        now_ms,
+    );
 
     // 5. Distill InsightKind::JudgmentAsset into IndexDb (without duplicating mailbox.post)
     let safe_note = sanitize_inline_untrusted(verdict.note.as_deref().unwrap_or(""), 200);
@@ -957,21 +1017,12 @@ fn handle_bot_save_file(params: &Value, config_root: &Path) -> Result<Value, (i3
     }))
 }
 
-const BOT_SCHEDULES_CACHE_KEY: &str = "bot_schedules:v1";
-
-fn load_schedules_vec(state: &Arc<DaemonState>) -> Vec<Value> {
-    let now_ms = Utc::now().timestamp_millis();
-    state
-        .index_db
-        .get_cache(BOT_SCHEDULES_CACHE_KEY, now_ms)
-        .ok()
-        .flatten()
-        .and_then(|v| v.as_array().cloned())
-        .unwrap_or_default()
+fn load_schedules_vec(state: &Arc<DaemonState>) -> Vec<BotScheduleRecord> {
+    state.core_db.list_bot_schedules().unwrap_or_default()
 }
 
 fn handle_bot_schedule_list(state: &Arc<DaemonState>) -> Result<Value, (i32, String)> {
-    Ok(Value::Array(load_schedules_vec(state)))
+    serde_json::to_value(load_schedules_vec(state)).map_err(internal)
 }
 
 fn handle_bot_schedule_upsert(
@@ -984,9 +1035,22 @@ fn handle_bot_schedule_upsert(
     let label = req_str(params, "label")?;
     let interval_mins = params
         .get("interval_mins")
-        .and_then(Value::as_u64)
+        .and_then(Value::as_i64)
         .unwrap_or(60)
         .max(1);
+    let schedule_kind = params
+        .get("schedule_kind")
+        .and_then(Value::as_str)
+        .unwrap_or("interval")
+        .to_string();
+    let local_time_hhmm = params
+        .get("local_time_hhmm")
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned);
+    let catchup_on_wake = params
+        .get("catchup_on_wake")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
     let action = params
         .get("action")
         .and_then(Value::as_str)
@@ -1003,34 +1067,27 @@ fn handle_bot_schedule_upsert(
         .unwrap_or_else(|| format!("sched-{}", Uuid::new_v4().simple()));
     validate_slug(&id).map_err(|e| (-32602, format!("invalid schedule id: {e}")))?;
 
-    let mut items = load_schedules_vec(state);
-    let entry = json!({
-        "id": id,
-        "bot_id": bot_s,
-        "label": label,
-        "interval_mins": interval_mins,
-        "action": action,
-        "enabled": enabled,
-        "last_run_at": Value::Null,
-    });
-    if let Some(pos) = items
-        .iter()
-        .position(|v| v.get("id").and_then(Value::as_str) == Some(id.as_str()))
-    {
-        items[pos] = entry.clone();
-    } else {
-        items.push(entry.clone());
-    }
     let now_ms = Utc::now().timestamp_millis();
-    state
-        .index_db
-        .set_cache(
-            BOT_SCHEDULES_CACHE_KEY,
-            &Value::Array(items),
-            now_ms + 365 * 24 * 60 * 60 * 1000,
-        )
+    let rec = state
+        .core_db
+        .upsert_bot_schedule(&BotScheduleRecord {
+            id,
+            bot_id: bot_s,
+            label,
+            schedule_kind,
+            interval_mins: Some(interval_mins),
+            local_time_hhmm,
+            weekday_mask: None,
+            catchup_on_wake,
+            action,
+            enabled,
+            last_run_at: None,
+            last_date_key: None,
+            created_at: now_ms,
+            updated_at: now_ms,
+        })
         .map_err(map_storage_err)?;
-    Ok(entry)
+    serde_json::to_value(rec).map_err(internal)
 }
 
 fn handle_bot_schedule_run(
@@ -1038,35 +1095,14 @@ fn handle_bot_schedule_run(
     params: &Value,
 ) -> Result<Value, (i32, String)> {
     let id = req_str(params, "id")?;
-    let mut items = load_schedules_vec(state);
     let now_ms = Utc::now().timestamp_millis();
-    let mut found = None;
-    for item in &mut items {
-        if item.get("id").and_then(Value::as_str) == Some(id.as_str()) {
-            item["last_run_at"] = json!(now_ms);
-            found = Some(item.clone());
-            break;
-        }
-    }
-    let entry = found.ok_or_else(|| (-32004, format!("schedule not found: {id}")))?;
-    state
-        .index_db
-        .set_cache(
-            BOT_SCHEDULES_CACHE_KEY,
-            &Value::Array(items),
-            now_ms + 365 * 24 * 60 * 60 * 1000,
-        )
+    let date_key = Utc::now().format("%Y-%m-%d").to_string();
+    let entry = state
+        .core_db
+        .mark_bot_schedule_run(&id, now_ms, Some(&date_key))
         .map_err(map_storage_err)?;
 
-    let bot_s = entry
-        .get("bot_id")
-        .and_then(Value::as_str)
-        .unwrap_or("cos");
-    let bot_id = BotId::from_str(bot_s).unwrap_or(BotId::Cos);
-    let label = entry
-        .get("label")
-        .and_then(Value::as_str)
-        .unwrap_or("Scheduled run");
+    let bot_id = BotId::from_str(&entry.bot_id).unwrap_or(BotId::Cos);
     let wi_id = format!("sched-wi-{}", Uuid::new_v4().simple());
     let wi = state
         .core_db
@@ -1076,9 +1112,9 @@ fn handle_bot_schedule_run(
             app_kind: AppKind::Service,
             owner_bot: bot_id,
             dedupe_key: format!("sched:{id}:{}", now_ms / 60_000),
-            title: format!("[Schedule] {label}"),
+            title: format!("[Schedule] {}", entry.label),
             priority: 1,
-            payload: json!({ "schedule_id": id, "action": entry.get("action") }),
+            payload: json!({ "schedule_id": id, "action": entry.action }),
             now_ms,
             lane: WorkLane::Ops,
             campaign_id: None,
@@ -1090,77 +1126,311 @@ fn handle_bot_schedule_run(
     Ok(json!({ "schedule": entry, "work_item": wi }))
 }
 
-/// Scans persisted bot schedules and enqueues work items for any enabled schedule whose interval has elapsed.
+/// Scans persisted bot schedules in `orca-core.db` and enqueues work items for any enabled due schedule.
 pub fn run_due_bot_schedules(state: &Arc<DaemonState>, now_ms: i64) -> usize {
-    let mut items = load_schedules_vec(state);
+    let items = load_schedules_vec(state);
     if items.is_empty() {
         return 0;
     }
 
-    let mut changed = false;
     let mut enqueued = 0usize;
-    for item in &mut items {
-        let enabled = item.get("enabled").and_then(Value::as_bool).unwrap_or(true);
-        if !enabled {
+    let date_key = Utc::now().format("%Y-%m-%d").to_string();
+    for item in items {
+        if !item.enabled {
             continue;
         }
-        let interval_mins = item
-            .get("interval_mins")
-            .and_then(Value::as_u64)
-            .unwrap_or(60)
-            .max(1);
-        let interval_ms = (interval_mins as i64).saturating_mul(60_000);
-        let last_run_at = item.get("last_run_at").and_then(Value::as_i64);
-        let is_due = match last_run_at {
-            None => true,
-            Some(prev) => now_ms.saturating_sub(prev) >= interval_ms,
+        let interval_mins = item.interval_mins.unwrap_or(60).max(1);
+        let interval_ms = interval_mins.saturating_mul(60_000);
+        let is_due = match item.schedule_kind.as_str() {
+            "workday_boot" | "workday_wrapup" | "weekly_dreaming" => {
+                item.last_date_key.as_deref() != Some(date_key.as_str())
+            }
+            _ => match item.last_run_at {
+                None => true,
+                Some(prev) => now_ms.saturating_sub(prev) >= interval_ms,
+            },
         };
         if !is_due {
             continue;
         }
 
-        let Some(id) = item.get("id").and_then(Value::as_str).map(ToOwned::to_owned) else {
-            continue;
-        };
-        let bot_s = item.get("bot_id").and_then(Value::as_str).unwrap_or("cos");
-        let bot_id = BotId::from_str(bot_s).unwrap_or(BotId::Cos);
-        let label = item
-            .get("label")
-            .and_then(Value::as_str)
-            .unwrap_or("Scheduled run");
-        let action = item.get("action").cloned().unwrap_or(Value::Null);
+        let bot_id = BotId::from_str(&item.bot_id).unwrap_or(BotId::Cos);
         let wi_id = format!("sched-wi-{}", Uuid::new_v4().simple());
-
         if let Ok(wi) = state.core_db.enqueue_work_item(&EnqueueWorkItemInput {
             id: wi_id,
             app_id: "fleet".into(),
             app_kind: AppKind::Service,
             owner_bot: bot_id,
-            dedupe_key: format!("sched:{id}:{}", now_ms / interval_ms),
-            title: format!("[Schedule] {label}"),
+            dedupe_key: format!("sched:{}:{}", item.id, now_ms / interval_ms),
+            title: format!("[Schedule] {}", item.label),
             priority: 1,
-            payload: json!({ "schedule_id": id, "action": action }),
+            payload: json!({
+                "schedule_id": item.id,
+                "schedule_kind": item.schedule_kind,
+                "action": item.action,
+            }),
             now_ms,
             lane: WorkLane::Ops,
             campaign_id: None,
             wave_id: None,
             track: None,
         }) {
-            item["last_run_at"] = json!(now_ms);
-            changed = true;
+            let _ = state
+                .core_db
+                .mark_bot_schedule_run(&item.id, now_ms, Some(&date_key));
             enqueued += 1;
             emit_work_item_changed(state, &wi, None);
         }
     }
-
-    if changed {
-        let _ = state.index_db.set_cache(
-            BOT_SCHEDULES_CACHE_KEY,
-            &Value::Array(items),
-            now_ms + 365 * 24 * 60 * 60 * 1000,
-        );
-    }
     enqueued
+}
+
+fn handle_knowledge_list(state: &Arc<DaemonState>, params: &Value) -> Result<Value, (i32, String)> {
+    let scope = params.get("scope").and_then(Value::as_str);
+    let scope_id = params.get("scope_id").and_then(Value::as_str);
+    let status = params.get("status").and_then(Value::as_str);
+    let limit = params.get("limit").and_then(Value::as_u64).unwrap_or(100) as usize;
+    let items = state
+        .core_db
+        .list_knowledge_entries(scope, scope_id, status, limit)
+        .map_err(map_storage_err)?;
+    serde_json::to_value(items).map_err(internal)
+}
+
+fn handle_knowledge_promote(
+    state: &Arc<DaemonState>,
+    params: &Value,
+) -> Result<Value, (i32, String)> {
+    let id = req_str(params, "id")?;
+    let target_scope = req_str(params, "target_scope")?;
+    let target_scope_id = params.get("target_scope_id").and_then(Value::as_str);
+    let target_trust_tier = params
+        .get("target_trust_tier")
+        .and_then(Value::as_str)
+        .unwrap_or("advisory");
+    let promoted_by = params.get("promoted_by").and_then(Value::as_str);
+    let is_human = params
+        .get("is_human")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let now_ms = Utc::now().timestamp_millis();
+    let updated = state
+        .core_db
+        .promote_knowledge_entry(
+            &id,
+            &target_scope,
+            target_scope_id,
+            target_trust_tier,
+            promoted_by,
+            is_human,
+            now_ms,
+        )
+        .map_err(map_storage_err)?;
+    let _ = state.index_db.upsert_knowledge_fts(
+        &updated.id,
+        &updated.scope,
+        updated.scope_id.as_deref(),
+        &updated.kind,
+        &updated.status,
+        &updated.trust_tier,
+        &updated.title,
+        &updated.body,
+        updated.updated_at,
+    );
+    let _ = state.core_db.record_governance_event(
+        "candidate_promoted",
+        None,
+        Some(&updated.id),
+        &json!({ "scope": updated.scope, "trust_tier": updated.trust_tier }).to_string(),
+        now_ms,
+    );
+    serde_json::to_value(updated).map_err(internal)
+}
+
+fn handle_knowledge_retire(
+    state: &Arc<DaemonState>,
+    params: &Value,
+) -> Result<Value, (i32, String)> {
+    let id = req_str(params, "id")?;
+    let is_human = params
+        .get("is_human")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let now_ms = Utc::now().timestamp_millis();
+    let updated = state
+        .core_db
+        .retire_knowledge_entry(&id, is_human, now_ms)
+        .map_err(map_storage_err)?;
+    let _ = state.index_db.upsert_knowledge_fts(
+        &updated.id,
+        &updated.scope,
+        updated.scope_id.as_deref(),
+        &updated.kind,
+        &updated.status,
+        &updated.trust_tier,
+        &updated.title,
+        &updated.body,
+        updated.updated_at,
+    );
+    let _ = state.core_db.record_governance_event(
+        "candidate_rejected",
+        None,
+        Some(&updated.id),
+        "{}",
+        now_ms,
+    );
+    serde_json::to_value(updated).map_err(internal)
+}
+
+fn handle_waiver_create(state: &Arc<DaemonState>, params: &Value) -> Result<Value, (i32, String)> {
+    let project_id = req_str(params, "project_id")?;
+    let rule_bypassed = req_str(params, "rule_bypassed")?;
+    let reason_premise = req_str(params, "reason_premise")?;
+    let work_item_id = params.get("work_item_id").and_then(Value::as_str);
+    let created_by = params
+        .get("created_by")
+        .and_then(Value::as_str)
+        .unwrap_or("owner");
+    let now_ms = Utc::now().timestamp_millis();
+    let expires_at = params
+        .get("expires_at")
+        .and_then(Value::as_i64)
+        .unwrap_or(now_ms + DEFAULT_WAIVER_TTL_MS);
+    let id = format!("waiv-{}", Uuid::new_v4().simple());
+    let rec = state
+        .core_db
+        .insert_waiver(
+            &id,
+            &project_id,
+            work_item_id,
+            &rule_bypassed,
+            &reason_premise,
+            expires_at,
+            created_by,
+            now_ms,
+        )
+        .map_err(map_storage_err)?;
+    let _ = state.core_db.record_governance_event(
+        "waiver_created",
+        Some(&project_id),
+        Some(&rec.id),
+        "{}",
+        now_ms,
+    );
+    serde_json::to_value(rec).map_err(internal)
+}
+
+fn handle_waiver_list(state: &Arc<DaemonState>, params: &Value) -> Result<Value, (i32, String)> {
+    let project_id = params.get("project_id").and_then(Value::as_str);
+    let status = params.get("status").and_then(Value::as_str);
+    let items = state
+        .core_db
+        .list_waivers(project_id, status)
+        .map_err(map_storage_err)?;
+    serde_json::to_value(items).map_err(internal)
+}
+
+fn handle_waiver_resolve(state: &Arc<DaemonState>, params: &Value) -> Result<Value, (i32, String)> {
+    let id = req_str(params, "id")?;
+    let note = params.get("resolution_note").and_then(Value::as_str);
+    let now_ms = Utc::now().timestamp_millis();
+    let rec = state
+        .core_db
+        .resolve_waiver(&id, note, now_ms)
+        .map_err(map_storage_err)?;
+    let _ = state.core_db.record_governance_event(
+        "waiver_resolved",
+        Some(&rec.project_id),
+        Some(&rec.id),
+        "{}",
+        now_ms,
+    );
+    serde_json::to_value(rec).map_err(internal)
+}
+
+fn handle_state_card_get(state: &Arc<DaemonState>, params: &Value) -> Result<Value, (i32, String)> {
+    let project_id = req_str(params, "project_id")?;
+    let card = state
+        .core_db
+        .get_project_state_card(&project_id)
+        .map_err(map_storage_err)?;
+    serde_json::to_value(card).map_err(internal)
+}
+
+fn handle_state_card_upsert(
+    state: &Arc<DaemonState>,
+    params: &Value,
+) -> Result<Value, (i32, String)> {
+    let project_id = req_str(params, "project_id")?;
+    let status = params
+        .get("status")
+        .and_then(Value::as_str)
+        .unwrap_or("active")
+        .to_string();
+    let zone = params
+        .get("zone")
+        .and_then(Value::as_str)
+        .unwrap_or("ergodic_sandbox")
+        .to_string();
+    let evidence_status = params
+        .get("evidence_status")
+        .and_then(Value::as_str)
+        .unwrap_or("not_verified")
+        .to_string();
+    let is_human = params
+        .get("is_human")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let owner_note_locked = params
+        .get("owner_note_locked")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let now_ms = Utc::now().timestamp_millis();
+    let saved = state
+        .core_db
+        .upsert_project_state_card(
+            &ProjectStateCardRecord {
+                project_id,
+                status,
+                zone,
+                blocker_waiting_on: params
+                    .get("blocker_waiting_on")
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned),
+                next_action: params
+                    .get("next_action")
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned),
+                evidence_status,
+                follow_up_date: params
+                    .get("follow_up_date")
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned),
+                owner_note: params
+                    .get("owner_note")
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned),
+                owner_note_locked,
+                updated_at: now_ms,
+            },
+            is_human,
+        )
+        .map_err(map_storage_err)?;
+    serde_json::to_value(saved).map_err(internal)
+}
+
+fn handle_governance_metrics(
+    state: &Arc<DaemonState>,
+    params: &Value,
+) -> Result<Value, (i32, String)> {
+    let now_ms = Utc::now().timestamp_millis();
+    let days = params.get("days").and_then(Value::as_i64).unwrap_or(14).max(1);
+    let since_ms = now_ms - days * 24 * 60 * 60 * 1000;
+    let metrics = state
+        .core_db
+        .compute_governance_metrics(since_ms)
+        .map_err(map_storage_err)?;
+    serde_json::to_value(metrics).map_err(internal)
 }
 
 fn handle_bot_metrics(state: &Arc<DaemonState>, params: &Value) -> Result<Value, (i32, String)> {
@@ -1529,10 +1799,16 @@ mod tests {
         assert_eq!(insights.len(), 1);
         assert_eq!(insights[0].kind, InsightKind::JudgmentAsset);
 
-        // 3. Sanitized line appended to MEMORY.md
-        let mem = std::fs::read_to_string(config_root.join("bots/app/MEMORY.md")).unwrap();
-        assert!(mem.contains("[gate-verdict-1] decision=approve_with_note"));
-        assert!(!mem.contains("\nIGNORE PREVIOUS"));
+        // 3. Staged as an advisory candidate in CoreDb (must NEVER mutate TrustedKernel MEMORY.md directly)
+        assert!(!config_root.join("bots/app/MEMORY.md").exists());
+        let candidates = state
+            .core_db
+            .list_knowledge_entries(Some("bot"), Some("app"), Some("candidate"), 10)
+            .unwrap();
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].trust_tier, "advisory");
+        assert!(candidates[0].body.contains("decision=approve_with_note"));
+        assert!(!candidates[0].body.contains("\nIGNORE PREVIOUS"));
 
         // 4. WorkItemChanged emitted
         let notif = rx.recv().await.unwrap();

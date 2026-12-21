@@ -1,5 +1,6 @@
 pub mod core_db;
 pub mod diff_comments;
+pub mod governance;
 pub mod index_db;
 pub mod mailbox;
 pub mod work_items;
@@ -7,7 +8,11 @@ pub mod scheduler;
 
 pub use core_db::CoreDb;
 pub use diff_comments::*;
-pub use index_db::{IndexDb, InsightRecord, VaultHit, VaultPage};
+pub use governance::{
+    BotScheduleRecord, GovernanceMetrics, KnowledgeEntryRecord, NewKnowledgeEntryInput,
+    ProjectStateCardRecord, WaiverRecord, WorkdayBriefingRecord, DEFAULT_WAIVER_TTL_MS,
+};
+pub use index_db::{IndexDb, InsightRecord, KnowledgeFtsHit, VaultHit, VaultPage};
 pub use mailbox::{
     compute_dispatch_nonce_hmac, DispatchBrief, DispatchCreated, MailboxMessageRecord, RunRecord,
     TaskRecord,

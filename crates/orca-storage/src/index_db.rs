@@ -87,7 +87,56 @@ CREATE TABLE IF NOT EXISTS ephemeral_cache (
   payload_json TEXT NOT NULL,
   expires_at INTEGER NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS knowledge_index (
+  id TEXT PRIMARY KEY,
+  scope TEXT NOT NULL,
+  scope_id TEXT,
+  kind TEXT NOT NULL,
+  status TEXT NOT NULL,
+  trust_tier TEXT NOT NULL,
+  title TEXT NOT NULL,
+  body TEXT NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS knowledge_fts USING fts5(
+  title,
+  body,
+  content='knowledge_index',
+  content_rowid='rowid',
+  tokenize='unicode61'
+);
+
+CREATE TRIGGER IF NOT EXISTS knowledge_ai AFTER INSERT ON knowledge_index BEGIN
+  INSERT INTO knowledge_fts(rowid, title, body) VALUES (new.rowid, new.title, new.body);
+END;
+
+CREATE TRIGGER IF NOT EXISTS knowledge_ad AFTER DELETE ON knowledge_index BEGIN
+  INSERT INTO knowledge_fts(knowledge_fts, rowid, title, body)
+    VALUES('delete', old.rowid, old.title, old.body);
+END;
+
+CREATE TRIGGER IF NOT EXISTS knowledge_au AFTER UPDATE ON knowledge_index BEGIN
+  INSERT INTO knowledge_fts(knowledge_fts, rowid, title, body)
+    VALUES('delete', old.rowid, old.title, old.body);
+  INSERT INTO knowledge_fts(rowid, title, body)
+    VALUES (new.rowid, new.title, new.body);
+END;
 "#;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct KnowledgeFtsHit {
+    pub id: String,
+    pub scope: String,
+    pub scope_id: Option<String>,
+    pub kind: String,
+    pub status: String,
+    pub trust_tier: String,
+    pub title: String,
+    pub body: String,
+    pub updated_at: i64,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VaultHit {
@@ -704,5 +753,106 @@ mod tests {
         }
         let after_del = db.query_insights(Some("payments"), Some("proj-1"), 1000, 10).unwrap();
         assert!(after_del.is_empty());
+    }
+}
+
+impl IndexDb {
+    #[allow(clippy::too_many_arguments)]
+    pub fn upsert_knowledge_fts(
+        &self,
+        id: &str,
+        scope: &str,
+        scope_id: Option<&str>,
+        kind: &str,
+        status: &str,
+        trust_tier: &str,
+        title: &str,
+        body: &str,
+        updated_at: i64,
+    ) -> StorageResult<()> {
+        let conn = self.conn.lock().expect("index db lock poisoned");
+        conn.execute(
+            "INSERT INTO knowledge_index
+               (id, scope, scope_id, kind, status, trust_tier, title, body, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+             ON CONFLICT(id) DO UPDATE SET
+               scope = excluded.scope,
+               scope_id = excluded.scope_id,
+               kind = excluded.kind,
+               status = excluded.status,
+               trust_tier = excluded.trust_tier,
+               title = excluded.title,
+               body = excluded.body,
+               updated_at = excluded.updated_at",
+            params![id, scope, scope_id, kind, status, trust_tier, title, body, updated_at],
+        )?;
+        Ok(())
+    }
+
+    pub fn search_knowledge_fts(
+        &self,
+        query: &str,
+        active_only: bool,
+        limit: usize,
+    ) -> StorageResult<Vec<KnowledgeFtsHit>> {
+        let conn = self.conn.lock().expect("index db lock poisoned");
+        let lim = limit.clamp(1, 50) as i64;
+        let status_clause = if active_only {
+            "AND k.status = 'active'"
+        } else {
+            ""
+        };
+        let escaped = format!("\"{}\"", query.replace('"', "\"\""));
+        let sql = format!(
+            "SELECT k.id, k.scope, k.scope_id, k.kind, k.status, k.trust_tier, k.title, k.body, k.updated_at
+             FROM knowledge_fts f
+             JOIN knowledge_index k ON k.rowid = f.rowid
+             WHERE knowledge_fts MATCH ?1 {status_clause}
+             ORDER BY rank
+             LIMIT ?2"
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt
+            .query_map(params![escaped, lim], |r| {
+                Ok(KnowledgeFtsHit {
+                    id: r.get(0)?,
+                    scope: r.get(1)?,
+                    scope_id: r.get(2)?,
+                    kind: r.get(3)?,
+                    status: r.get(4)?,
+                    trust_tier: r.get(5)?,
+                    title: r.get(6)?,
+                    body: r.get(7)?,
+                    updated_at: r.get(8)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn rebuild_knowledge_fts_from(&self, entries: &[crate::KnowledgeEntryRecord]) -> StorageResult<()> {
+        let mut conn = self.conn.lock().expect("index db lock poisoned");
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute("DELETE FROM knowledge_index", [])?;
+        for e in entries {
+            tx.execute(
+                "INSERT INTO knowledge_index
+                   (id, scope, scope_id, kind, status, trust_tier, title, body, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                params![
+                    e.id,
+                    e.scope,
+                    e.scope_id,
+                    e.kind,
+                    e.status,
+                    e.trust_tier,
+                    e.title,
+                    e.body,
+                    e.updated_at
+                ],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
     }
 }
