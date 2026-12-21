@@ -107,6 +107,79 @@ CREATE TABLE IF NOT EXISTS governance_events (
 CREATE INDEX IF NOT EXISTS idx_gov_events_type_created ON governance_events(event_type, created_at DESC);
 "#;
 
+const PHASE2_STATE_CARD_COLUMNS: &[(&str, &str)] = &[
+    (
+        "app_tier",
+        "ALTER TABLE project_state_cards ADD COLUMN app_tier TEXT NOT NULL DEFAULT 'C' CHECK(app_tier IN ('A', 'B', 'C'))",
+    ),
+    (
+        "active_epoch_sha",
+        "ALTER TABLE project_state_cards ADD COLUMN active_epoch_sha TEXT",
+    ),
+];
+
+const PHASE2_KNOWLEDGE_COLUMNS: &[(&str, &str)] = &[
+    (
+        "source_file",
+        "ALTER TABLE knowledge_entries ADD COLUMN source_file TEXT",
+    ),
+    (
+        "source_hash",
+        "ALTER TABLE knowledge_entries ADD COLUMN source_hash TEXT",
+    ),
+    (
+        "trigger_traits_json",
+        "ALTER TABLE knowledge_entries ADD COLUMN trigger_traits_json TEXT NOT NULL DEFAULT '[]'",
+    ),
+    (
+        "authority_level",
+        "ALTER TABLE knowledge_entries ADD COLUMN authority_level TEXT NOT NULL DEFAULT 'project_adr' CHECK(authority_level IN ('workaround', 'project_adr', 'stack_rule', 'global_standard'))",
+    ),
+    (
+        "superseded_by",
+        "ALTER TABLE knowledge_entries ADD COLUMN superseded_by TEXT",
+    ),
+    (
+        "invalidates_when",
+        "ALTER TABLE knowledge_entries ADD COLUMN invalidates_when TEXT",
+    ),
+    (
+        "last_verified_at",
+        "ALTER TABLE knowledge_entries ADD COLUMN last_verified_at INTEGER",
+    ),
+];
+
+fn table_columns(conn: &rusqlite::Connection, table: &str) -> StorageResult<std::collections::HashSet<String>> {
+    let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+    let rows = stmt.query_map([], |r| r.get::<_, String>(1))?;
+    let mut cols = std::collections::HashSet::new();
+    for row in rows {
+        cols.insert(row?);
+    }
+    Ok(cols)
+}
+
+/// Idempotently adds the Phase 2 additive columns (`PRAGMA table_info` guarded).
+pub fn migrate_governance_phase2(conn: &rusqlite::Connection) -> StorageResult<()> {
+    let state_cols = table_columns(conn, "project_state_cards")?;
+    for (col, sql) in PHASE2_STATE_CARD_COLUMNS {
+        if !state_cols.contains(*col) {
+            conn.execute_batch(sql)?;
+        }
+    }
+    let knowledge_cols = table_columns(conn, "knowledge_entries")?;
+    for (col, sql) in PHASE2_KNOWLEDGE_COLUMNS {
+        if !knowledge_cols.contains(*col) {
+            conn.execute_batch(sql)?;
+        }
+    }
+    conn.execute_batch(
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_knowledge_source_hash
+         ON knowledge_entries(source_file, source_hash) WHERE source_hash IS NOT NULL;",
+    )?;
+    Ok(())
+}
+
 pub const DEFAULT_WAIVER_TTL_MS: i64 = 7 * 24 * 60 * 60 * 1000;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -133,6 +206,20 @@ pub struct KnowledgeEntryRecord {
     pub updated_at: i64,
     pub promoted_by: Option<String>,
     pub promoted_at: Option<i64>,
+    #[serde(default)]
+    pub source_file: Option<String>,
+    #[serde(default)]
+    pub source_hash: Option<String>,
+    #[serde(default)]
+    pub trigger_traits: Vec<String>,
+    #[serde(default)]
+    pub authority_level: String,
+    #[serde(default)]
+    pub superseded_by: Option<String>,
+    #[serde(default)]
+    pub invalidates_when: Option<String>,
+    #[serde(default)]
+    pub last_verified_at: Option<i64>,
 }
 
 #[derive(Debug, Clone)]
@@ -154,6 +241,13 @@ pub struct NewKnowledgeEntryInput {
     pub manual_override: bool,
     pub expires_at: Option<i64>,
     pub now_ms: i64,
+    pub source_file: Option<String>,
+    pub source_hash: Option<String>,
+    pub trigger_traits: Vec<String>,
+    pub authority_level: String,
+    pub superseded_by: Option<String>,
+    pub invalidates_when: Option<String>,
+    pub last_verified_at: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -216,6 +310,14 @@ pub struct ProjectStateCardRecord {
     pub owner_note: Option<String>,
     pub owner_note_locked: bool,
     pub updated_at: i64,
+    #[serde(default = "default_app_tier")]
+    pub app_tier: String,
+    #[serde(default)]
+    pub active_epoch_sha: Option<String>,
+}
+
+fn default_app_tier() -> String {
+    "C".into()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -239,6 +341,8 @@ pub struct GovernanceMetrics {
 fn map_knowledge_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<KnowledgeEntryRecord> {
     let projects_raw: String = r.get(16)?;
     let distinct_projects = serde_json::from_str::<Vec<String>>(&projects_raw).unwrap_or_default();
+    let traits_raw: String = r.get(24)?;
+    let trigger_traits = serde_json::from_str::<Vec<String>>(&traits_raw).unwrap_or_default();
     Ok(KnowledgeEntryRecord {
         id: r.get(0)?,
         scope: r.get(1)?,
@@ -262,6 +366,13 @@ fn map_knowledge_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<KnowledgeEntryRe
         updated_at: r.get(19)?,
         promoted_by: r.get(20)?,
         promoted_at: r.get(21)?,
+        source_file: r.get(22)?,
+        source_hash: r.get(23)?,
+        trigger_traits,
+        authority_level: r.get(25)?,
+        superseded_by: r.get(26)?,
+        invalidates_when: r.get(27)?,
+        last_verified_at: r.get(28)?,
     })
 }
 
@@ -313,13 +424,20 @@ fn map_state_card_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ProjectStateCar
         owner_note: r.get(7)?,
         owner_note_locked: r.get::<_, i64>(8)? != 0,
         updated_at: r.get(9)?,
+        app_tier: r.get(10)?,
+        active_epoch_sha: r.get(11)?,
     })
 }
 
 const KNOWLEDGE_COLS: &str = "id, scope, scope_id, kind, status, trust_tier, title, body, \
     applies_when, failure_boundary, provenance_json, evidence_status, evidence_ref, \
     conflict_with, manual_override, citation_count, distinct_projects_json, expires_at, \
-    created_at, updated_at, promoted_by, promoted_at";
+    created_at, updated_at, promoted_by, promoted_at, source_file, source_hash, \
+    trigger_traits_json, authority_level, superseded_by, invalidates_when, last_verified_at";
+
+const STATE_CARD_COLS: &str = "project_id, status, zone, blocker_waiting_on, next_action, \
+    evidence_status, follow_up_date, owner_note, owner_note_locked, updated_at, \
+    app_tier, active_epoch_sha";
 
 impl CoreDb {
     pub fn insert_knowledge_entry(
@@ -333,13 +451,17 @@ impl CoreDb {
         } else {
             input.trust_tier.as_str()
         };
+        let traits_json = serde_json::to_string(&input.trigger_traits)?;
         let conn = self.lock_conn();
         conn.execute(
             "INSERT INTO knowledge_entries
                (id, scope, scope_id, kind, status, trust_tier, title, body,
                 applies_when, failure_boundary, provenance_json, evidence_status, evidence_ref,
-                conflict_with, manual_override, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?16)",
+                conflict_with, manual_override, created_at, updated_at,
+                source_file, source_hash, trigger_traits_json, authority_level, superseded_by,
+                invalidates_when, last_verified_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?16,
+                     ?17, ?18, ?19, ?20, ?21, ?22, ?23)",
             params![
                 input.id,
                 input.scope,
@@ -357,6 +479,13 @@ impl CoreDb {
                 input.conflict_with,
                 if input.manual_override { 1 } else { 0 },
                 input.now_ms,
+                input.source_file,
+                input.source_hash,
+                traits_json,
+                input.authority_level,
+                input.superseded_by,
+                input.invalidates_when,
+                input.last_verified_at,
             ],
         )?;
         let sql = format!("SELECT {KNOWLEDGE_COLS} FROM knowledge_entries WHERE id = ?1");
@@ -732,14 +861,9 @@ impl CoreDb {
     ) -> StorageResult<ProjectStateCardRecord> {
         self.assert_active()?;
         let conn = self.lock_conn();
+        let select_sql = format!("SELECT {STATE_CARD_COLS} FROM project_state_cards WHERE project_id = ?1");
         let existing = conn
-            .query_row(
-                "SELECT project_id, status, zone, blocker_waiting_on, next_action,
-                        evidence_status, follow_up_date, owner_note, owner_note_locked, updated_at
-                 FROM project_state_cards WHERE project_id = ?1",
-                params![card.project_id],
-                map_state_card_row,
-            )
+            .query_row(&select_sql, params![card.project_id], map_state_card_row)
             .optional()?;
 
         // Hard invariant: automation can never overwrite a locked owner_note.
@@ -753,8 +877,8 @@ impl CoreDb {
         conn.execute(
             "INSERT INTO project_state_cards
                (project_id, status, zone, blocker_waiting_on, next_action, evidence_status,
-                follow_up_date, owner_note, owner_note_locked, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                follow_up_date, owner_note, owner_note_locked, updated_at, app_tier, active_epoch_sha)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
              ON CONFLICT(project_id) DO UPDATE SET
                status = excluded.status,
                zone = excluded.zone,
@@ -764,7 +888,9 @@ impl CoreDb {
                follow_up_date = excluded.follow_up_date,
                owner_note = excluded.owner_note,
                owner_note_locked = excluded.owner_note_locked,
-               updated_at = excluded.updated_at",
+               updated_at = excluded.updated_at,
+               app_tier = excluded.app_tier,
+               active_epoch_sha = excluded.active_epoch_sha",
             params![
                 card.project_id,
                 card.status,
@@ -776,15 +902,11 @@ impl CoreDb {
                 final_owner_note,
                 if final_locked { 1 } else { 0 },
                 card.updated_at,
+                card.app_tier,
+                card.active_epoch_sha,
             ],
         )?;
-        Ok(conn.query_row(
-            "SELECT project_id, status, zone, blocker_waiting_on, next_action,
-                    evidence_status, follow_up_date, owner_note, owner_note_locked, updated_at
-             FROM project_state_cards WHERE project_id = ?1",
-            params![card.project_id],
-            map_state_card_row,
-        )?)
+        Ok(conn.query_row(&select_sql, params![card.project_id], map_state_card_row)?)
     }
 
     pub fn get_project_state_card(
@@ -792,14 +914,9 @@ impl CoreDb {
         project_id: &str,
     ) -> StorageResult<Option<ProjectStateCardRecord>> {
         let conn = self.lock_conn();
+        let sql = format!("SELECT {STATE_CARD_COLS} FROM project_state_cards WHERE project_id = ?1");
         Ok(conn
-            .query_row(
-                "SELECT project_id, status, zone, blocker_waiting_on, next_action,
-                        evidence_status, follow_up_date, owner_note, owner_note_locked, updated_at
-                 FROM project_state_cards WHERE project_id = ?1",
-                params![project_id],
-                map_state_card_row,
-            )
+            .query_row(&sql, params![project_id], map_state_card_row)
             .optional()?)
     }
 
@@ -921,9 +1038,19 @@ mod tests {
                 manual_override: false,
                 expires_at: None,
                 now_ms: now,
+                source_file: Some("lessons.md".into()),
+                source_hash: Some("hash-1".into()),
+                trigger_traits: vec!["openshift".into()],
+                authority_level: "stack_rule".into(),
+                superseded_by: None,
+                invalidates_when: Some("helm migration completes".into()),
+                last_verified_at: Some(now),
             })
             .unwrap();
         assert_eq!(entry.trust_tier, "advisory");
+        assert_eq!(entry.source_file.as_deref(), Some("lessons.md"));
+        assert_eq!(entry.trigger_traits, vec!["openshift".to_string()]);
+        assert_eq!(entry.authority_level, "stack_rule");
 
         // Automated promotion to global or trusted_kernel must fail.
         assert!(db
@@ -984,6 +1111,8 @@ mod tests {
                     owner_note: Some("Human priority".into()),
                     owner_note_locked: true,
                     updated_at: 1000,
+                    app_tier: "B".into(),
+                    active_epoch_sha: Some("abc123".into()),
                 },
                 true,
             )
@@ -1003,6 +1132,8 @@ mod tests {
                     owner_note: Some("BOT OVERWRITE".into()),
                     owner_note_locked: false,
                     updated_at: 2000,
+                    app_tier: "B".into(),
+                    active_epoch_sha: Some("abc123".into()),
                 },
                 false,
             )
@@ -1010,6 +1141,84 @@ mod tests {
         assert_eq!(after_bot.owner_note.as_deref(), Some("Human priority"));
         assert!(after_bot.owner_note_locked);
         assert_eq!(after_bot.next_action.as_deref(), Some("Wait CI"));
+        assert_eq!(after_bot.app_tier, "B");
+        assert_eq!(after_bot.active_epoch_sha.as_deref(), Some("abc123"));
+    }
+
+    #[test]
+    fn phase2_migration_upgrades_phase1_db_idempotently() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("orca-core.db");
+        {
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            conn.execute_batch(GOVERNANCE_SCHEMA).unwrap();
+        }
+        let db = CoreDb::open(&path).unwrap();
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        let columns = |table: &str| -> std::collections::HashSet<String> {
+            let mut stmt = conn
+                .prepare(&format!("PRAGMA table_info({table})"))
+                .unwrap();
+            stmt.query_map([], |r| r.get::<_, String>(1))
+                .unwrap()
+                .map(|r| r.unwrap())
+                .collect()
+        };
+        let k_cols = columns("knowledge_entries");
+        for col in [
+            "source_file",
+            "source_hash",
+            "trigger_traits_json",
+            "authority_level",
+            "superseded_by",
+            "invalidates_when",
+            "last_verified_at",
+        ] {
+            assert!(k_cols.contains(col), "missing knowledge_entries.{col}");
+        }
+        let s_cols = columns("project_state_cards");
+        for col in ["app_tier", "active_epoch_sha"] {
+            assert!(s_cols.contains(col), "missing project_state_cards.{col}");
+        }
+        drop(conn);
+
+        let now = 1_700_000_000_000;
+        let entry = db
+            .insert_knowledge_entry(&NewKnowledgeEntryInput {
+                id: "kn-phase2".into(),
+                scope: "global".into(),
+                scope_id: None,
+                kind: "pattern".into(),
+                status: "active".into(),
+                trust_tier: "advisory".into(),
+                title: "Phase 2 migrated row".into(),
+                body: "Body".into(),
+                applies_when: None,
+                failure_boundary: None,
+                provenance_json: "{}".into(),
+                evidence_status: "verified".into(),
+                evidence_ref: None,
+                conflict_with: None,
+                manual_override: false,
+                expires_at: None,
+                now_ms: now,
+                source_file: Some("lessons.md".into()),
+                source_hash: Some("hash-phase2".into()),
+                trigger_traits: vec!["dotnet-core".into()],
+                authority_level: "global_standard".into(),
+                superseded_by: None,
+                invalidates_when: None,
+                last_verified_at: Some(now),
+            })
+            .unwrap();
+        assert_eq!(entry.source_hash.as_deref(), Some("hash-phase2"));
+        drop(db);
+
+        let reopened = CoreDb::open(&path).unwrap();
+        let again = reopened.get_knowledge_entry("kn-phase2").unwrap().unwrap();
+        assert_eq!(again.authority_level, "global_standard");
+        assert_eq!(again.trigger_traits, vec!["dotnet-core".to_string()]);
+        assert_eq!(again.last_verified_at, Some(now));
     }
 
     #[test]

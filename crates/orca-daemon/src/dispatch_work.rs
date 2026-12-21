@@ -622,6 +622,13 @@ fn handle_verdict_submit(
             manual_override: false,
             expires_at: None,
             now_ms,
+            source_file: None,
+            source_hash: None,
+            trigger_traits: Vec::new(),
+            authority_level: "project_adr".into(),
+            superseded_by: None,
+            invalidates_when: None,
+            last_verified_at: Some(now_ms),
         })
         .map_err(map_storage_err)?;
     let _ = state.index_db.upsert_knowledge_fts(
@@ -1385,6 +1392,18 @@ fn handle_state_card_upsert(
         .get("owner_note_locked")
         .and_then(Value::as_bool)
         .unwrap_or(true);
+    let app_tier = params
+        .get("app_tier")
+        .and_then(Value::as_str)
+        .unwrap_or("C")
+        .to_ascii_uppercase();
+    if !matches!(app_tier.as_str(), "A" | "B" | "C") {
+        return Err((-32602, format!("invalid app_tier: {app_tier}")));
+    }
+    let active_epoch_sha = params
+        .get("active_epoch_sha")
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned);
     let now_ms = Utc::now().timestamp_millis();
     let saved = state
         .core_db
@@ -1412,6 +1431,8 @@ fn handle_state_card_upsert(
                     .map(ToOwned::to_owned),
                 owner_note_locked,
                 updated_at: now_ms,
+                app_tier,
+                active_epoch_sha,
             },
             is_human,
         )
@@ -2182,5 +2203,73 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(cached[0]["status"], "awaiting_eval");
+    }
+
+    #[tokio::test]
+    async fn state_card_upsert_persists_phase2_tier_and_epoch_fields() {
+        let dir = tempdir().unwrap();
+        let state = test_state(dir.path());
+        let config_root = dir.path().join("cfg");
+        let runs_root = dir.path().join("runs");
+        let evals_root = dir.path().join("evals");
+        state
+            .core_db
+            .upsert_project(&orca_protocol::ProjectRecord {
+                id: "proj-1".into(),
+                name: "Demo".into(),
+                root_path: dir.path().to_string_lossy().into_owned(),
+                config: orca_protocol::ProjectConfig::default(),
+                updated_at: 1000,
+            })
+            .unwrap();
+
+        let saved = try_handle_work_with_roots(
+            &state,
+            "state_card.upsert",
+            json!({
+                "project_id": "proj-1",
+                "status": "active",
+                "zone": "absorbing_prod",
+                "evidence_status": "partial_verified",
+                "app_tier": "b",
+                "active_epoch_sha": "deadbeef",
+                "is_human": true
+            }),
+            &config_root,
+            &runs_root,
+            &evals_root,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(saved["app_tier"], "B");
+        assert_eq!(saved["active_epoch_sha"], "deadbeef");
+
+        let fetched = try_handle_work_with_roots(
+            &state,
+            "state_card.get",
+            json!({ "project_id": "proj-1" }),
+            &config_root,
+            &runs_root,
+            &evals_root,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(fetched["app_tier"], "B");
+        assert_eq!(fetched["active_epoch_sha"], "deadbeef");
+
+        let err = try_handle_work_with_roots(
+            &state,
+            "state_card.upsert",
+            json!({ "project_id": "proj-1", "app_tier": "Z" }),
+            &config_root,
+            &runs_root,
+            &evals_root,
+        )
+        .await
+        .unwrap()
+        .unwrap_err();
+        assert!(err.1.contains("invalid app_tier"));
     }
 }
