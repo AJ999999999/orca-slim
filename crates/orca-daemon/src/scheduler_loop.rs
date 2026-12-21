@@ -1,8 +1,6 @@
 use crate::dispatch::DaemonState;
 use chrono::Utc;
-use orca_context::distill_episode;
 use orca_protocol::{DaemonNotification, MailboxEventNotification, SchedulerStateNotification};
-use orca_storage::InsightRecord;
 use orca_workspace::hooks_runner::{run_trusted_hook, HookRunOptions};
 use orca_workspace::WorkspaceError;
 use serde::{Deserialize, Serialize};
@@ -11,7 +9,6 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
-use uuid::Uuid;
 
 const PRE_REVIEW_TIMEOUT_MS: u64 = 120_000;
 const MAX_GATE_EXCERPT_BYTES: usize = 2048;
@@ -424,25 +421,16 @@ pub async fn run_scheduler_tick(state: &Arc<DaemonState>, now_ms: i64) -> Option
                 "distill_episode" => {
                     if let Some(text) = job.payload.get("text").and_then(serde_json::Value::as_str)
                     {
-                        let mut stored_ok = true;
-                        for item in distill_episode(text) {
-                            let rec = InsightRecord {
-                                id: Uuid::new_v4().to_string(),
-                                project_id: job.project_id.clone(),
-                                worktree_id: job.worktree_id.clone(),
-                                session_id: job.session_id.clone(),
-                                run_id: job.run_id.clone(),
-                                kind: item.kind,
-                                summary: item.summary,
-                                entities: item.entities,
-                                token_cost: item.token_cost,
-                                created_at: now_ms,
-                            };
-                            if state.index_db.insert_insight(&rec).is_err() {
-                                stored_ok = false;
-                            }
-                        }
-                        stored_ok
+                        crate::stc::record_distilled_text(
+                            state,
+                            &job.project_id,
+                            job.worktree_id.as_deref(),
+                            job.session_id.as_deref(),
+                            job.run_id.as_deref(),
+                            text,
+                            now_ms,
+                        );
+                        true
                     } else {
                         true
                     }

@@ -54,7 +54,12 @@ CREATE TABLE IF NOT EXISTS insights_decisions (
   summary TEXT NOT NULL,
   entities_json TEXT NOT NULL DEFAULT '[]',
   token_cost INTEGER NOT NULL DEFAULT 0,
-  created_at INTEGER NOT NULL
+  created_at INTEGER NOT NULL,
+  seen_count INTEGER NOT NULL DEFAULT 1,
+  last_seen_at INTEGER,
+  expires_at INTEGER,
+  salience_gate TEXT,
+  promoted_at INTEGER
 );
 CREATE INDEX IF NOT EXISTS idx_insights_project ON insights_decisions(project_id, created_at DESC);
 
@@ -161,6 +166,18 @@ pub struct InsightRecord {
     pub token_cost: i64,
     pub created_at: i64,
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SynapticTagRecord {
+    pub insight: InsightRecord,
+    pub seen_count: i64,
+    pub last_seen_at: i64,
+    pub expires_at: i64,
+    pub salience_gate: Option<String>,
+    pub promoted_at: Option<i64>,
+}
+
+pub const SYNAPTIC_TAG_TTL_MS: i64 = 30 * 24 * 60 * 60 * 1000;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VaultPage {
@@ -280,6 +297,40 @@ impl IndexDb {
                  PRAGMA user_version = 1;",
             )?;
             tx.commit()?;
+        }
+        let mut cols = std::collections::HashSet::new();
+        {
+            let mut stmt = conn.prepare("PRAGMA table_info(insights_decisions)")?;
+            let rows = stmt.query_map([], |r| r.get::<_, String>(1))?;
+            for row in rows {
+                cols.insert(row?);
+            }
+        }
+        for (col, sql) in [
+            (
+                "seen_count",
+                "ALTER TABLE insights_decisions ADD COLUMN seen_count INTEGER NOT NULL DEFAULT 1",
+            ),
+            (
+                "last_seen_at",
+                "ALTER TABLE insights_decisions ADD COLUMN last_seen_at INTEGER",
+            ),
+            (
+                "expires_at",
+                "ALTER TABLE insights_decisions ADD COLUMN expires_at INTEGER",
+            ),
+            (
+                "salience_gate",
+                "ALTER TABLE insights_decisions ADD COLUMN salience_gate TEXT",
+            ),
+            (
+                "promoted_at",
+                "ALTER TABLE insights_decisions ADD COLUMN promoted_at INTEGER",
+            ),
+        ] {
+            if !cols.contains(col) {
+                conn.execute_batch(sql)?;
+            }
         }
         Ok(())
     }
@@ -586,6 +637,104 @@ impl IndexDb {
         Ok(())
     }
 
+    /// Records a 30-day synaptic tag, deduplicating by `(project_id, kind, summary)`.
+    pub fn record_synaptic_tag(&self, insight: &InsightRecord) -> StorageResult<SynapticTagRecord> {
+        let mut conn = self.conn.lock().expect("index db lock poisoned");
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let expires_at = insight.created_at + SYNAPTIC_TAG_TTL_MS;
+        let existing: Option<String> = tx
+            .query_row(
+                "SELECT id FROM insights_decisions
+                 WHERE project_id = ?1 AND kind = ?2 AND summary = ?3
+                 ORDER BY created_at DESC LIMIT 1",
+                params![insight.project_id, insight.kind.as_str(), insight.summary],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let id = if let Some(id) = existing {
+            tx.execute(
+                "UPDATE insights_decisions
+                   SET seen_count = seen_count + 1,
+                       last_seen_at = ?2,
+                       expires_at = ?3
+                 WHERE id = ?1",
+                params![id, insight.created_at, expires_at],
+            )?;
+            id
+        } else {
+            let entities_json = serde_json::to_string(&insight.entities)?;
+            tx.execute(
+                "INSERT INTO insights_decisions
+                   (id, project_id, worktree_id, session_id, run_id, kind, summary, entities_json,
+                    token_cost, created_at, seen_count, last_seen_at, expires_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 1, ?10, ?11)",
+                params![
+                    insight.id,
+                    insight.project_id,
+                    insight.worktree_id,
+                    insight.session_id,
+                    insight.run_id,
+                    insight.kind.as_str(),
+                    insight.summary,
+                    entities_json,
+                    insight.token_cost,
+                    insight.created_at,
+                    expires_at,
+                ],
+            )?;
+            insight.id.clone()
+        };
+        let tag = tx.query_row(
+            "SELECT id, project_id, worktree_id, session_id, run_id, kind, summary, entities_json,
+                    token_cost, created_at, seen_count, last_seen_at, expires_at, salience_gate,
+                    promoted_at
+             FROM insights_decisions WHERE id = ?1",
+            params![id],
+            map_synaptic_row,
+        )?;
+        tx.commit()?;
+        Ok(tag)
+    }
+
+    pub fn mark_synaptic_promoted(
+        &self,
+        id: &str,
+        gate: &str,
+        now_ms: i64,
+    ) -> StorageResult<bool> {
+        let conn = self.conn.lock().expect("index db lock poisoned");
+        let changed = conn.execute(
+            "UPDATE insights_decisions
+               SET salience_gate = ?2, promoted_at = ?3
+             WHERE id = ?1 AND promoted_at IS NULL",
+            params![id, gate, now_ms],
+        )?;
+        Ok(changed > 0)
+    }
+
+    pub fn prune_expired_synaptic_tags(&self, now_ms: i64) -> StorageResult<usize> {
+        let conn = self.conn.lock().expect("index db lock poisoned");
+        let deleted = conn.execute(
+            "DELETE FROM insights_decisions WHERE expires_at IS NOT NULL AND expires_at < ?1",
+            params![now_ms],
+        )?;
+        Ok(deleted)
+    }
+
+    pub fn get_synaptic_tag(&self, id: &str) -> StorageResult<Option<SynapticTagRecord>> {
+        let conn = self.conn.lock().expect("index db lock poisoned");
+        Ok(conn
+            .query_row(
+                "SELECT id, project_id, worktree_id, session_id, run_id, kind, summary, entities_json,
+                        token_cost, created_at, seen_count, last_seen_at, expires_at, salience_gate,
+                        promoted_at
+                 FROM insights_decisions WHERE id = ?1",
+                params![id],
+                map_synaptic_row,
+            )
+            .optional()?)
+    }
+
     pub fn get_cache(&self, key: &str, now_ms: i64) -> StorageResult<Option<serde_json::Value>> {
         let conn = self.conn.lock().expect("index db lock poisoned");
         let row: Option<(String, i64)> = conn
@@ -756,6 +905,41 @@ mod tests {
     }
 }
 
+fn map_synaptic_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<SynapticTagRecord> {
+    let kind_s: String = r.get(5)?;
+    let kind = InsightKind::from_db(&kind_s).ok_or_else(|| {
+        rusqlite::Error::FromSqlConversionFailure(
+            5,
+            rusqlite::types::Type::Text,
+            Box::new(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("unknown insight kind: {kind_s}"),
+            )),
+        )
+    })?;
+    let entities_json: String = r.get(7)?;
+    let entities: Vec<String> = serde_json::from_str(&entities_json).unwrap_or_default();
+    Ok(SynapticTagRecord {
+        insight: InsightRecord {
+            id: r.get(0)?,
+            project_id: r.get(1)?,
+            worktree_id: r.get(2)?,
+            session_id: r.get(3)?,
+            run_id: r.get(4)?,
+            kind,
+            summary: r.get(6)?,
+            entities,
+            token_cost: r.get(8)?,
+            created_at: r.get(9)?,
+        },
+        seen_count: r.get(10)?,
+        last_seen_at: r.get::<_, Option<i64>>(11)?.unwrap_or(0),
+        expires_at: r.get::<_, Option<i64>>(12)?.unwrap_or(0),
+        salience_gate: r.get(13)?,
+        promoted_at: r.get(14)?,
+    })
+}
+
 impl IndexDb {
     #[allow(clippy::too_many_arguments)]
     pub fn upsert_knowledge_fts(
@@ -889,5 +1073,63 @@ impl IndexDb {
         }
         tx.commit()?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod synaptic_tests {
+    use super::*;
+
+    fn insight(id: &str, summary: &str, created_at: i64) -> InsightRecord {
+        InsightRecord {
+            id: id.into(),
+            project_id: "proj-1".into(),
+            worktree_id: None,
+            session_id: None,
+            run_id: None,
+            kind: InsightKind::Convention,
+            summary: summary.into(),
+            entities: vec!["a".into()],
+            token_cost: 10,
+            created_at,
+        }
+    }
+
+    #[test]
+    fn synaptic_tags_dedupe_extend_expiry_and_prune() {
+        let db = IndexDb::open_in_memory().unwrap();
+        let t0 = 1_000_000;
+        let first = db
+            .record_synaptic_tag(&insight("i1", "always use decimal", t0))
+            .unwrap();
+        assert_eq!(first.seen_count, 1);
+        assert_eq!(first.expires_at, t0 + SYNAPTIC_TAG_TTL_MS);
+        let second = db
+            .record_synaptic_tag(&insight("i2", "always use decimal", t0 + 500))
+            .unwrap();
+        assert_eq!(second.insight.id, "i1");
+        assert_eq!(second.seen_count, 2);
+        assert_eq!(second.expires_at, t0 + 500 + SYNAPTIC_TAG_TTL_MS);
+        assert!(db.mark_synaptic_promoted("i1", "seen>=2", t0 + 600).unwrap());
+        assert!(!db.mark_synaptic_promoted("i1", "seen>=2", t0 + 700).unwrap());
+        let tag = db.get_synaptic_tag("i1").unwrap().unwrap();
+        assert_eq!(tag.salience_gate.as_deref(), Some("seen>=2"));
+        assert_eq!(tag.promoted_at, Some(t0 + 600));
+        assert_eq!(
+            db.query_insights(Some("decimal"), Some("proj-1"), 1000, 10)
+                .unwrap()
+                .len(),
+            1
+        );
+
+        let deleted = db
+            .prune_expired_synaptic_tags(t0 + 500 + SYNAPTIC_TAG_TTL_MS + 1)
+            .unwrap();
+        assert_eq!(deleted, 1);
+        assert!(db.get_synaptic_tag("i1").unwrap().is_none());
+        assert!(db
+            .query_insights(None, Some("proj-1"), 1000, 10)
+            .unwrap()
+            .is_empty());
     }
 }

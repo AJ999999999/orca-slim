@@ -3082,4 +3082,54 @@ mod tests {
         assert_eq!(runs.len(), 1);
         assert_eq!(runs[0]["overall_status"], "alert");
     }
+
+    #[tokio::test]
+    async fn insights_distill_stages_stc_proposal_only_after_salience_gate() {
+        let dir = tempdir().unwrap();
+        let state = test_state(dir.path());
+        let ledger = dir.path().join("ledger");
+        std::fs::create_dir_all(&ledger).unwrap();
+        let params = json!({
+            "project_id": "p1",
+            "text": "rule: always use decimal math for invoice totals"
+        });
+
+        let first = crate::dispatch::handle_rpc(
+            &state,
+            orca_protocol::RpcRequest::new(1, "insights.distill", params.clone()),
+        )
+        .await
+        .result
+        .unwrap();
+        assert_eq!(first.as_array().unwrap().len(), 1);
+        assert!(!ledger.join("proposals.md").exists());
+
+        let second = crate::dispatch::handle_rpc(
+            &state,
+            orca_protocol::RpcRequest::new(2, "insights.distill", params.clone()),
+        )
+        .await
+        .result
+        .unwrap();
+        assert_eq!(second.as_array().unwrap().len(), 1);
+        let content = std::fs::read_to_string(ledger.join("proposals.md")).unwrap();
+        assert!(content.contains("[stc:"), "content: {content}");
+        assert!(content.contains("gate: seen>=2"), "content: {content}");
+        assert!(content.contains("seen: 2"), "content: {content}");
+
+        let _ = crate::dispatch::handle_rpc(
+            &state,
+            orca_protocol::RpcRequest::new(3, "insights.distill", params),
+        )
+        .await
+        .result
+        .unwrap();
+        let content_again = std::fs::read_to_string(ledger.join("proposals.md")).unwrap();
+        assert_eq!(content_again.matches("[stc:").count(), 1);
+        let events = state
+            .core_db
+            .list_governance_events(Some("candidate_created"), 10)
+            .unwrap();
+        assert_eq!(events.len(), 1);
+    }
 }

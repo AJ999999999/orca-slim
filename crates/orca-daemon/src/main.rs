@@ -10,6 +10,7 @@ mod events;
 mod ledger;
 mod scheduler_loop;
 mod server;
+mod stc;
 mod watchers;
 mod work_engine;
 mod work_executor;

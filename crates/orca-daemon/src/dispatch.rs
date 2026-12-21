@@ -9,7 +9,7 @@ use orca_acp::{
     RewindCheckpointService,
 };
 use orca_context::{
-    build_immutable_kernel, compile_prompt_ir, distill_episode, load_skill_index,
+    build_immutable_kernel, compile_prompt_ir, load_skill_index,
     resolve_project_config, CacheTier, PromptBlock, StructuredHandoffPacket, TrustLevel,
 };
 use orca_mcp::SharedMcpHost;
@@ -815,23 +815,16 @@ async fn dispatch_inner(
                 .and_then(Value::as_str)
                 .map(ToOwned::to_owned);
             let now = Utc::now().timestamp_millis();
-            let mut stored = Vec::new();
-            for item in distill_episode(&text) {
-                let rec = InsightRecord {
-                    id: Uuid::new_v4().to_string(),
-                    project_id: project_id.clone(),
-                    worktree_id: worktree_id.clone(),
-                    session_id: session_id.clone(),
-                    run_id: run_id.clone(),
-                    kind: item.kind,
-                    summary: item.summary,
-                    entities: item.entities,
-                    token_cost: item.token_cost,
-                    created_at: now,
-                };
-                state.index_db.insert_insight(&rec).map_err(internal)?;
-                stored.push(rec);
-            }
+            let tags = crate::stc::record_distilled_text(
+                state,
+                &project_id,
+                worktree_id.as_deref(),
+                session_id.as_deref(),
+                run_id.as_deref(),
+                &text,
+                now,
+            );
+            let stored: Vec<InsightRecord> = tags.into_iter().map(|tag| tag.insight).collect();
             Ok(serde_json::to_value(stored).map_err(internal)?)
         }
         "insights.query" => {
