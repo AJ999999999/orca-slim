@@ -1,5 +1,5 @@
 use crate::{CoreDb, StorageError, StorageResult};
-use rusqlite::{params, OptionalExtension};
+use rusqlite::{params, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 
 pub(crate) const GOVERNANCE_SCHEMA: &str = r#"
@@ -97,7 +97,9 @@ CREATE TABLE IF NOT EXISTS governance_events (
     'candidate_created', 'candidate_promoted', 'candidate_edited', 'candidate_rejected',
     'handoff_edited', 'knowledge_cited',
     'waiver_created', 'waiver_expired', 'waiver_resolved',
-    'escape_hatch_triggered', 'chaos_drill_run'
+    'escape_hatch_triggered', 'chaos_drill_run',
+    'watchdog_alert', 'circuit_breaker_tripped',
+    'outbox_approved', 'outbox_edited', 'outbox_rejected'
   )),
   project_id TEXT,
   entity_id TEXT,
@@ -105,6 +107,39 @@ CREATE TABLE IF NOT EXISTS governance_events (
   created_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_gov_events_type_created ON governance_events(event_type, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS action_outbox (
+  id TEXT PRIMARY KEY,
+  bot_id TEXT NOT NULL,
+  project_id TEXT,
+  work_item_id TEXT,
+  app_name TEXT NOT NULL,
+  target_type TEXT NOT NULL CHECK(target_type IN (
+    'jira_reply', 'mr_note', 'mr_create', 'deploy_promote', 'agent_dispatch', 'ledger_write'
+  )),
+  target_ref TEXT,
+  title TEXT NOT NULL,
+  preview_md TEXT NOT NULL,
+  payload_json TEXT NOT NULL,
+  evidence_status TEXT NOT NULL CHECK(evidence_status IN ('verified', 'partial_verified', 'not_verified')),
+  likely_failure_point TEXT,
+  status TEXT NOT NULL CHECK(status IN ('pending', 'approved', 'executed', 'rejected', 'failed')),
+  edited_by_human INTEGER NOT NULL DEFAULT 0,
+  decided_by TEXT,
+  decided_at INTEGER,
+  execution_receipt TEXT,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL,
+  executed_at INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_outbox_status_created ON action_outbox(status, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS watchdog_runs (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  overall_status TEXT NOT NULL CHECK(overall_status IN ('quiet', 'warn', 'alert')),
+  report_json TEXT NOT NULL,
+  created_at INTEGER NOT NULL
+);
 "#;
 
 const PHASE2_STATE_CARD_COLUMNS: &[(&str, &str)] = &[
@@ -177,6 +212,51 @@ pub fn migrate_governance_phase2(conn: &rusqlite::Connection) -> StorageResult<(
         "CREATE UNIQUE INDEX IF NOT EXISTS idx_knowledge_source_hash
          ON knowledge_entries(source_file, source_hash) WHERE source_hash IS NOT NULL;",
     )?;
+    Ok(())
+}
+
+/// Idempotently rebuilds `governance_events` with the Phase 3 CHECK constraint when an
+/// existing database still carries the Phase 1 event list (SQLite cannot ALTER a CHECK).
+pub fn migrate_governance_phase3(conn: &rusqlite::Connection) -> StorageResult<()> {
+    let existing_sql: Option<String> = conn
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'governance_events'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(existing_sql) = existing_sql else {
+        return Ok(());
+    };
+    if existing_sql.contains("'watchdog_alert'") {
+        return Ok(());
+    }
+    let tx = conn.unchecked_transaction()?;
+    tx.execute_batch(
+        "CREATE TABLE governance_events_phase3 (
+           id INTEGER PRIMARY KEY AUTOINCREMENT,
+           event_type TEXT NOT NULL CHECK(event_type IN (
+             'briefing_published', 'briefing_opened', 'briefing_ignored',
+             'candidate_created', 'candidate_promoted', 'candidate_edited', 'candidate_rejected',
+             'handoff_edited', 'knowledge_cited',
+             'waiver_created', 'waiver_expired', 'waiver_resolved',
+             'escape_hatch_triggered', 'chaos_drill_run',
+             'watchdog_alert', 'circuit_breaker_tripped',
+             'outbox_approved', 'outbox_edited', 'outbox_rejected'
+           )),
+           project_id TEXT,
+           entity_id TEXT,
+           meta_json TEXT NOT NULL DEFAULT '{}',
+           created_at INTEGER NOT NULL
+         );
+         INSERT INTO governance_events_phase3 (id, event_type, project_id, entity_id, meta_json, created_at)
+           SELECT id, event_type, project_id, entity_id, meta_json, created_at FROM governance_events;
+         DROP TABLE governance_events;
+         ALTER TABLE governance_events_phase3 RENAME TO governance_events;
+         CREATE INDEX IF NOT EXISTS idx_gov_events_type_created
+           ON governance_events(event_type, created_at DESC);",
+    )?;
+    tx.commit()?;
     Ok(())
 }
 
@@ -336,6 +416,85 @@ pub struct GovernanceMetrics {
     pub reused_global_entries: i64,
     pub open_waivers: i64,
     pub expired_waivers: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ActionOutboxRecord {
+    pub id: String,
+    pub bot_id: String,
+    pub project_id: Option<String>,
+    pub work_item_id: Option<String>,
+    pub app_name: String,
+    pub target_type: String,
+    pub target_ref: Option<String>,
+    pub title: String,
+    pub preview_md: String,
+    pub payload_json: String,
+    pub evidence_status: String,
+    pub likely_failure_point: Option<String>,
+    pub status: String,
+    pub edited_by_human: bool,
+    pub decided_by: Option<String>,
+    pub decided_at: Option<i64>,
+    pub execution_receipt: Option<String>,
+    pub created_at: i64,
+    pub updated_at: i64,
+    pub executed_at: Option<i64>,
+}
+
+#[derive(Debug, Clone)]
+pub struct NewActionOutboxInput {
+    pub id: String,
+    pub bot_id: String,
+    pub project_id: Option<String>,
+    pub work_item_id: Option<String>,
+    pub app_name: String,
+    pub target_type: String,
+    pub target_ref: Option<String>,
+    pub title: String,
+    pub preview_md: String,
+    pub payload_json: String,
+    pub evidence_status: String,
+    pub likely_failure_point: Option<String>,
+    pub now_ms: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WatchdogRunRecord {
+    pub id: i64,
+    pub overall_status: String,
+    pub report_json: String,
+    pub created_at: i64,
+}
+
+const OUTBOX_COLS: &str = "id, bot_id, project_id, work_item_id, app_name, target_type, \
+    target_ref, title, preview_md, payload_json, evidence_status, likely_failure_point, \
+    status, edited_by_human, decided_by, decided_at, execution_receipt, created_at, \
+    updated_at, executed_at";
+
+fn map_outbox_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ActionOutboxRecord> {
+    Ok(ActionOutboxRecord {
+        id: r.get(0)?,
+        bot_id: r.get(1)?,
+        project_id: r.get(2)?,
+        work_item_id: r.get(3)?,
+        app_name: r.get(4)?,
+        target_type: r.get(5)?,
+        target_ref: r.get(6)?,
+        title: r.get(7)?,
+        preview_md: r.get(8)?,
+        payload_json: r.get(9)?,
+        evidence_status: r.get(10)?,
+        likely_failure_point: r.get(11)?,
+        status: r.get(12)?,
+        edited_by_human: r.get::<_, i64>(13)? != 0,
+        decided_by: r.get(14)?,
+        decided_at: r.get(15)?,
+        execution_receipt: r.get(16)?,
+        created_at: r.get(17)?,
+        updated_at: r.get(18)?,
+        executed_at: r.get(19)?,
+    })
 }
 
 fn map_knowledge_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<KnowledgeEntryRecord> {
@@ -1157,6 +1316,232 @@ impl CoreDb {
             expired_waivers,
         })
     }
+
+    pub fn insert_action_outbox(
+        &self,
+        input: &NewActionOutboxInput,
+    ) -> StorageResult<ActionOutboxRecord> {
+        self.assert_active()?;
+        if !matches!(
+            input.target_type.as_str(),
+            "jira_reply" | "mr_note" | "mr_create" | "deploy_promote" | "agent_dispatch" | "ledger_write"
+        ) {
+            return Err(StorageError::Forbidden(format!(
+                "invalid outbox target_type: {}",
+                input.target_type
+            )));
+        }
+        if !matches!(
+            input.evidence_status.as_str(),
+            "verified" | "partial_verified" | "not_verified"
+        ) {
+            return Err(StorageError::Forbidden(format!(
+                "invalid outbox evidence_status: {}",
+                input.evidence_status
+            )));
+        }
+        let payload: serde_json::Value = serde_json::from_str(&input.payload_json)?;
+        if !payload.is_object() {
+            return Err(StorageError::Forbidden(
+                "outbox payload_json must be a JSON object".into(),
+            ));
+        }
+        let conn = self.lock_conn();
+        conn.execute(
+            "INSERT INTO action_outbox
+               (id, bot_id, project_id, work_item_id, app_name, target_type, target_ref, title,
+                preview_md, payload_json, evidence_status, likely_failure_point, status,
+                created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 'pending', ?13, ?13)",
+            params![
+                input.id,
+                input.bot_id,
+                input.project_id,
+                input.work_item_id,
+                input.app_name,
+                input.target_type,
+                input.target_ref,
+                input.title,
+                input.preview_md,
+                input.payload_json,
+                input.evidence_status,
+                input.likely_failure_point,
+                input.now_ms,
+            ],
+        )?;
+        let sql = format!("SELECT {OUTBOX_COLS} FROM action_outbox WHERE id = ?1");
+        Ok(conn.query_row(&sql, params![input.id], map_outbox_row)?)
+    }
+
+    pub fn get_action_outbox(&self, id: &str) -> StorageResult<Option<ActionOutboxRecord>> {
+        let conn = self.lock_conn();
+        let sql = format!("SELECT {OUTBOX_COLS} FROM action_outbox WHERE id = ?1");
+        Ok(conn
+            .query_row(&sql, params![id], map_outbox_row)
+            .optional()?)
+    }
+
+    pub fn list_action_outbox(
+        &self,
+        status: Option<&str>,
+        limit: usize,
+    ) -> StorageResult<Vec<ActionOutboxRecord>> {
+        let conn = self.lock_conn();
+        let lim = limit.clamp(1, 500) as i64;
+        let mut stmt;
+        let rows: Vec<ActionOutboxRecord> = if let Some(status) = status {
+            let sql = format!(
+                "SELECT {OUTBOX_COLS} FROM action_outbox WHERE status = ?1
+                 ORDER BY created_at DESC, id ASC LIMIT ?2"
+            );
+            stmt = conn.prepare(&sql)?;
+            stmt.query_map(params![status, lim], map_outbox_row)?
+                .collect::<Result<Vec<_>, _>>()?
+        } else {
+            let sql = format!(
+                "SELECT {OUTBOX_COLS} FROM action_outbox ORDER BY created_at DESC, id ASC LIMIT ?1"
+            );
+            stmt = conn.prepare(&sql)?;
+            stmt.query_map(params![lim], map_outbox_row)?
+                .collect::<Result<Vec<_>, _>>()?
+        };
+        Ok(rows)
+    }
+
+    pub fn decide_action_outbox(
+        &self,
+        id: &str,
+        decision: &str,
+        decided_by: Option<&str>,
+        edited_preview_md: Option<&str>,
+        now_ms: i64,
+    ) -> StorageResult<ActionOutboxRecord> {
+        self.assert_active()?;
+        if !matches!(decision, "approved" | "rejected") {
+            return Err(StorageError::Forbidden(format!(
+                "invalid outbox decision: {decision}"
+            )));
+        }
+        let mut conn = self.lock_conn();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let sql = format!("SELECT {OUTBOX_COLS} FROM action_outbox WHERE id = ?1");
+        let existing = tx
+            .query_row(&sql, params![id], map_outbox_row)
+            .optional()?
+            .ok_or_else(|| StorageError::NotFound(format!("action_outbox {id}")))?;
+        if existing.status != "pending" {
+            return Err(StorageError::Forbidden(format!(
+                "action_outbox {id} is already {}",
+                existing.status
+            )));
+        }
+        let (preview_md, edited_by_human) = match edited_preview_md {
+            Some(edited) => (edited.to_string(), 1),
+            None => (existing.preview_md, if existing.edited_by_human { 1 } else { 0 }),
+        };
+        tx.execute(
+            "UPDATE action_outbox
+               SET status = ?2,
+                   preview_md = ?3,
+                   edited_by_human = ?4,
+                   decided_by = ?5,
+                   decided_at = ?6,
+                   updated_at = ?6
+             WHERE id = ?1",
+            params![id, decision, preview_md, edited_by_human, decided_by, now_ms],
+        )?;
+        let updated = tx.query_row(&sql, params![id], map_outbox_row)?;
+        tx.commit()?;
+        Ok(updated)
+    }
+
+    pub fn mark_action_outbox_executed(
+        &self,
+        id: &str,
+        outcome: &str,
+        receipt: &str,
+        now_ms: i64,
+    ) -> StorageResult<ActionOutboxRecord> {
+        self.assert_active()?;
+        if !matches!(outcome, "executed" | "failed") {
+            return Err(StorageError::Forbidden(format!(
+                "invalid outbox outcome: {outcome}"
+            )));
+        }
+        let mut conn = self.lock_conn();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let sql = format!("SELECT {OUTBOX_COLS} FROM action_outbox WHERE id = ?1");
+        let existing = tx
+            .query_row(&sql, params![id], map_outbox_row)
+            .optional()?
+            .ok_or_else(|| StorageError::NotFound(format!("action_outbox {id}")))?;
+        if existing.status != "approved" {
+            return Err(StorageError::Forbidden(format!(
+                "action_outbox {id} must be approved before execution, got {}",
+                existing.status
+            )));
+        }
+        tx.execute(
+            "UPDATE action_outbox
+               SET status = ?2,
+                   execution_receipt = ?3,
+                   executed_at = ?4,
+                   updated_at = ?4
+             WHERE id = ?1",
+            params![id, outcome, receipt, now_ms],
+        )?;
+        let updated = tx.query_row(&sql, params![id], map_outbox_row)?;
+        tx.commit()?;
+        Ok(updated)
+    }
+
+    pub fn insert_watchdog_run(
+        &self,
+        overall_status: &str,
+        report_json: &str,
+        now_ms: i64,
+    ) -> StorageResult<WatchdogRunRecord> {
+        self.assert_active()?;
+        if !matches!(overall_status, "quiet" | "warn" | "alert") {
+            return Err(StorageError::Forbidden(format!(
+                "invalid watchdog overall_status: {overall_status}"
+            )));
+        }
+        let _: serde_json::Value = serde_json::from_str(report_json)?;
+        let conn = self.lock_conn();
+        conn.execute(
+            "INSERT INTO watchdog_runs (overall_status, report_json, created_at)
+             VALUES (?1, ?2, ?3)",
+            params![overall_status, report_json, now_ms],
+        )?;
+        let id = conn.last_insert_rowid();
+        Ok(WatchdogRunRecord {
+            id,
+            overall_status: overall_status.to_string(),
+            report_json: report_json.to_string(),
+            created_at: now_ms,
+        })
+    }
+
+    pub fn list_watchdog_runs(&self, limit: usize) -> StorageResult<Vec<WatchdogRunRecord>> {
+        let conn = self.lock_conn();
+        let lim = limit.clamp(1, 500) as i64;
+        let mut stmt = conn.prepare(
+            "SELECT id, overall_status, report_json, created_at
+             FROM watchdog_runs ORDER BY id DESC LIMIT ?1",
+        )?;
+        let rows = stmt
+            .query_map(params![lim], |r| {
+                Ok(WatchdogRunRecord {
+                    id: r.get(0)?,
+                    overall_status: r.get(1)?,
+                    report_json: r.get(2)?,
+                    created_at: r.get(3)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
 }
 
 #[cfg(test)]
@@ -1461,5 +1846,136 @@ mod tests {
         assert_eq!(db.expire_overdue_waivers(now + 10_001).unwrap(), 1);
         let expired = db.list_waivers(Some("proj-1"), Some("expired")).unwrap();
         assert_eq!(expired.len(), 1);
+    }
+
+    #[test]
+    fn phase3_migration_rebuilds_governance_events_and_creates_outbox_tables() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("orca-core.db");
+        {
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE governance_events (
+                   id INTEGER PRIMARY KEY AUTOINCREMENT,
+                   event_type TEXT NOT NULL CHECK(event_type IN (
+                     'briefing_published', 'briefing_opened', 'briefing_ignored',
+                     'candidate_created', 'candidate_promoted', 'candidate_edited', 'candidate_rejected',
+                     'handoff_edited', 'knowledge_cited',
+                     'waiver_created', 'waiver_expired', 'waiver_resolved',
+                     'escape_hatch_triggered', 'chaos_drill_run'
+                   )),
+                   project_id TEXT,
+                   entity_id TEXT,
+                   meta_json TEXT NOT NULL DEFAULT '{}',
+                   created_at INTEGER NOT NULL
+                 );
+                 INSERT INTO governance_events (event_type, meta_json, created_at)
+                   VALUES ('briefing_published', '{}', 1000);",
+            )
+            .unwrap();
+        }
+        let db = CoreDb::open(&path).unwrap();
+        {
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            let count: i64 = conn
+                .query_row("SELECT COUNT(*) FROM governance_events", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(count, 1);
+            for table in ["action_outbox", "watchdog_runs"] {
+                let exists: i64 = conn
+                    .query_row(
+                        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
+                        [table],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                assert_eq!(exists, 1, "missing table {table}");
+            }
+        }
+        db.record_governance_event("watchdog_alert", None, None, "{}", 2000)
+            .unwrap();
+        db.record_governance_event("circuit_breaker_tripped", None, None, "{}", 2001)
+            .unwrap();
+        db.record_governance_event("outbox_approved", None, None, "{}", 2002)
+            .unwrap();
+        assert!(db
+            .record_governance_event("not_a_real_event", None, None, "{}", 2003)
+            .is_err());
+        drop(db);
+        CoreDb::open(&path).unwrap();
+    }
+
+    #[test]
+    fn outbox_lifecycle_validates_and_audits_decisions() {
+        let db = CoreDb::open_in_memory().unwrap();
+        let base = NewActionOutboxInput {
+            id: "out-1".into(),
+            bot_id: "cos".into(),
+            project_id: Some("proj-1".into()),
+            work_item_id: Some("wi-1".into()),
+            app_name: "billing-api".into(),
+            target_type: "mr_note".into(),
+            target_ref: Some("!42".into()),
+            title: "Post MR note".into(),
+            preview_md: "Preview".into(),
+            payload_json: r#"{"body":"hello"}"#.into(),
+            evidence_status: "not_verified".into(),
+            likely_failure_point: Some("MR closed".into()),
+            now_ms: 1000,
+        };
+        let created = db.insert_action_outbox(&base).unwrap();
+        assert_eq!(created.status, "pending");
+        assert!(!created.edited_by_human);
+
+        let mut bad_type = base.clone();
+        bad_type.id = "out-bad-type".into();
+        bad_type.target_type = "shell_exec".into();
+        assert!(db.insert_action_outbox(&bad_type).is_err());
+
+        let mut bad_payload = base.clone();
+        bad_payload.id = "out-bad-payload".into();
+        bad_payload.payload_json = "[1,2]".into();
+        assert!(db.insert_action_outbox(&bad_payload).is_err());
+
+        let pending = db.list_action_outbox(Some("pending"), 10).unwrap();
+        assert_eq!(pending.len(), 1);
+
+        let approved = db
+            .decide_action_outbox("out-1", "approved", Some("owner"), Some("Edited preview"), 2000)
+            .unwrap();
+        assert_eq!(approved.status, "approved");
+        assert!(approved.edited_by_human);
+        assert_eq!(approved.preview_md, "Edited preview");
+        assert_eq!(approved.decided_by.as_deref(), Some("owner"));
+        assert!(db
+            .decide_action_outbox("out-1", "rejected", Some("owner"), None, 2001)
+            .is_err());
+
+        db.mark_action_outbox_executed("out-1", "executed", "receipt-1", 3000)
+            .unwrap();
+        let executed = db.get_action_outbox("out-1").unwrap().unwrap();
+        assert_eq!(executed.status, "executed");
+        assert_eq!(executed.execution_receipt.as_deref(), Some("receipt-1"));
+        assert_eq!(executed.executed_at, Some(3000));
+        assert!(db
+            .mark_action_outbox_executed("out-1", "failed", "again", 3001)
+            .is_err());
+    }
+
+    #[test]
+    fn watchdog_runs_persist_and_list_newest_first() {
+        let db = CoreDb::open_in_memory().unwrap();
+        db.insert_watchdog_run("quiet", r#"{"status":"ok"}"#, 1000)
+            .unwrap();
+        db.insert_watchdog_run("warn", r#"{"status":"warn"}"#, 2000)
+            .unwrap();
+        db.insert_watchdog_run("alert", r#"{"status":"alert"}"#, 3000)
+            .unwrap();
+        assert!(db.insert_watchdog_run("loud", "{}", 4000).is_err());
+        assert!(db.insert_watchdog_run("quiet", "not json", 4000).is_err());
+        let runs = db.list_watchdog_runs(2).unwrap();
+        assert_eq!(runs.len(), 2);
+        assert_eq!(runs[0].overall_status, "alert");
+        assert_eq!(runs[1].overall_status, "warn");
     }
 }

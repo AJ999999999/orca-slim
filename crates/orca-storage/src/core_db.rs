@@ -162,6 +162,7 @@ impl CoreDb {
         conn.execute_batch(crate::work_items::WORK_ITEMS_SCHEMA)?;
         conn.execute_batch(crate::governance::GOVERNANCE_SCHEMA)?;
         crate::governance::migrate_governance_phase2(&conn)?;
+        crate::governance::migrate_governance_phase3(&conn)?;
         crate::work_items::migrate_work_items_ontology(&conn)?;
         crate::scheduler::migrate_scheduler_schema(conn)?;
         Ok(())

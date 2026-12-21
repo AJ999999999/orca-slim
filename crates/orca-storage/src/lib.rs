@@ -9,8 +9,9 @@ pub mod scheduler;
 pub use core_db::CoreDb;
 pub use diff_comments::*;
 pub use governance::{
-    BotScheduleRecord, GovernanceMetrics, KnowledgeEntryRecord, NewKnowledgeEntryInput,
-    ProjectStateCardRecord, WaiverRecord, WorkdayBriefingRecord, DEFAULT_WAIVER_TTL_MS,
+    ActionOutboxRecord, BotScheduleRecord, GovernanceMetrics, KnowledgeEntryRecord,
+    NewActionOutboxInput, NewKnowledgeEntryInput, ProjectStateCardRecord, WaiverRecord,
+    WatchdogRunRecord, WorkdayBriefingRecord, DEFAULT_WAIVER_TTL_MS,
 };
 pub use index_db::{IndexDb, InsightRecord, KnowledgeFtsHit, VaultHit, VaultPage};
 pub use mailbox::{
