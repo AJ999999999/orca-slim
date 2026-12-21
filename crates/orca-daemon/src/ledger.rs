@@ -766,6 +766,157 @@ pub fn append_proposal_locked(
     })
 }
 
+fn lesson_line_parts(line: &str) -> Option<(&str, &str)> {
+    let trimmed = line.trim();
+    if !trimmed.starts_with("- ") {
+        return None;
+    }
+    let body = trimmed[2..].trim();
+    if !body.ends_with(')') {
+        return None;
+    }
+    let open = body.rfind('(')?;
+    Some((body[..open].trim(), &body[open + 1..body.len() - 1]))
+}
+
+pub fn pin_lesson_locked(
+    ledger_dir: &Path,
+    self_writes: &SelfWriteRegistry,
+    text: &str,
+    commit_message: &str,
+) -> Result<LedgerWriteReceipt, String> {
+    let _lock = LedgerLock::acquire(ledger_dir)?;
+    let rel = "lessons.md";
+    let target = ledger_dir.join(rel);
+    let mut content =
+        std::fs::read_to_string(&target).unwrap_or_else(|_| "# Lessons\n\n".to_string());
+    let mut changed = false;
+    let mut out_lines = Vec::new();
+    for line in content.lines() {
+        if let Some((line_text, meta)) = lesson_line_parts(line) {
+            if line_text == text.trim() {
+                let lower = meta.to_ascii_lowercase();
+                let new_meta = if lower.contains("pinned") {
+                    meta.to_string()
+                } else if meta.trim().is_empty() {
+                    "pinned".to_string()
+                } else {
+                    format!("pinned, {}", meta.trim())
+                };
+                out_lines.push(format!("- {} ({})", line_text, new_meta));
+                changed = true;
+                continue;
+            }
+        }
+        out_lines.push(line.to_string());
+    }
+    if changed {
+        let mut new_content = out_lines.join("\n");
+        if content.ends_with('\n') {
+            new_content.push('\n');
+        }
+        write_atomic(&target, &new_content)?;
+    } else {
+        if !content.ends_with('\n') {
+            content.push('\n');
+        }
+        content.push_str(&format!(
+            "- {} (pinned, seen: 1, last: {}, verified: owner)\n",
+            text.trim().replace(['\r', '\n'], " "),
+            Utc::now().format("%Y-%m-%d")
+        ));
+        write_atomic(&target, &content)?;
+    }
+    self_writes.record_write(LEDGER_WRITE_SCOPE, rel);
+    let commit_sha = commit_ledger_paths(ledger_dir, &[rel], commit_message)?;
+    Ok(LedgerWriteReceipt {
+        path: rel.into(),
+        commit_sha,
+    })
+}
+
+pub fn retire_ledger_entry_locked(
+    ledger_dir: &Path,
+    self_writes: &SelfWriteRegistry,
+    source_file: Option<&str>,
+    text: &str,
+    commit_message: &str,
+) -> Result<Option<LedgerWriteReceipt>, String> {
+    let Some(source_file) = source_file else {
+        return Ok(None);
+    };
+    if source_file == "lessons.md" {
+        let _lock = LedgerLock::acquire(ledger_dir)?;
+        let target = ledger_dir.join("lessons.md");
+        let content = std::fs::read_to_string(&target)
+            .map_err(|e| format!("read lessons.md failed: {e}"))?;
+        let mut changed = false;
+        let mut out = Vec::new();
+        for line in content.lines() {
+            if let Some((line_text, meta)) = lesson_line_parts(line) {
+                if line_text == text.trim() {
+                    let meta_parts: Vec<String> = split_meta_parts(meta)
+                        .into_iter()
+                        .filter(|part| !part.eq_ignore_ascii_case("pinned"))
+                        .collect();
+                    let new_meta = if meta_parts.is_empty() {
+                        "seen: 1".to_string()
+                    } else {
+                        meta_parts.join(", ")
+                    };
+                    let retired_text = if line_text.to_ascii_lowercase().starts_with("[retired]") {
+                        line_text.to_string()
+                    } else {
+                        format!("[retired] {}", line_text)
+                    };
+                    out.push(format!("- {} ({})", retired_text, new_meta));
+                    changed = true;
+                    continue;
+                }
+            }
+            out.push(line.to_string());
+        }
+        if !changed {
+            return Ok(None);
+        }
+        let mut new_content = out.join("\n");
+        if content.ends_with('\n') {
+            new_content.push('\n');
+        }
+        write_atomic(&target, &new_content)?;
+        self_writes.record_write(LEDGER_WRITE_SCOPE, "lessons.md");
+        let commit_sha = commit_ledger_paths(ledger_dir, &["lessons.md"], commit_message)?;
+        return Ok(Some(LedgerWriteReceipt {
+            path: "lessons.md".into(),
+            commit_sha,
+        }));
+    }
+    if !(source_file.starts_with("decisions/")
+        || source_file.starts_with("stacks/")
+        || source_file.starts_with("apps/"))
+    {
+        return Ok(None);
+    }
+    let _lock = LedgerLock::acquire(ledger_dir)?;
+    let target = ledger_dir.join(source_file);
+    let mut content = std::fs::read_to_string(&target)
+        .map_err(|e| format!("read {source_file} failed: {e}"))?;
+    if content.to_ascii_lowercase().contains("superseded by:") {
+        return Ok(None);
+    }
+    if !content.ends_with('\n') {
+        content.push('\n');
+    }
+    content.push_str("Superseded by: retired\n");
+    write_atomic(&target, &content)?;
+    self_writes.record_write(LEDGER_WRITE_SCOPE, source_file);
+    let commit_sha = commit_ledger_paths(ledger_dir, &[source_file], commit_message)?;
+    Ok(Some(LedgerWriteReceipt {
+        path: source_file.into(),
+        commit_sha,
+    }))
+}
+
 pub fn export_phase1_entries_to_proposals(
     core_db: &CoreDb,
     ledger_dir: &Path,

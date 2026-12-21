@@ -1,4 +1,5 @@
 import type {
+  ActionOutboxRecord,
   AppCard,
   BotId,
   BotMetrics,
@@ -7,10 +8,14 @@ import type {
   DecisionGate,
   DecisionGateSummary,
   EvalReportResult,
+  KnowledgeEntryRecord,
+  LedgerSyncReport,
   PinnedComment,
   ReviewDecision,
+  WatchdogRunRecord,
   WorkItem,
   WorkItemState,
+  WorkdayBriefingRecord,
 } from './types/workbench'
 
 export interface DaemonHealth {
@@ -705,6 +710,70 @@ export const botScheduleUpsert = (params: {
 
 export const botScheduleRun = (id: string) =>
   daemonRpc<{ schedule: BotScheduleEntry; work_item: WorkItem }>('bot.schedule_run', { id })
+
+export const outboxList = (params: { status?: string; limit?: number } = {}) =>
+  daemonRpc<ActionOutboxRecord[]>('outbox.list', params)
+
+export const outboxGet = (id: string) => daemonRpc<ActionOutboxRecord>('outbox.get', { id })
+
+export const outboxCreate = (params: {
+  bot_id: string
+  app_name: string
+  target_type: ActionOutboxRecord['target_type']
+  title: string
+  preview_md: string
+  payload_json: Record<string, unknown>
+  evidence_status?: ActionOutboxRecord['evidence_status']
+  target_ref?: string
+  likely_failure_point?: string
+  project_id?: string
+  work_item_id?: string
+}) => daemonRpc<ActionOutboxRecord>('outbox.create', params)
+
+export const outboxDecide = (params: {
+  id: string
+  decision: 'approved' | 'rejected'
+  decided_by?: string
+  edited_preview_md?: string
+}) => daemonRpc<ActionOutboxRecord>('outbox.decide', params)
+
+export const outboxMarkExecuted = (params: {
+  id: string
+  outcome: 'executed' | 'failed'
+  receipt: string
+}) => daemonRpc<ActionOutboxRecord>('outbox.mark_executed', params)
+
+export const briefingList = (limit = 20) =>
+  daemonRpc<WorkdayBriefingRecord[]>('briefing.list', { limit })
+
+export const watchdogListRuns = (limit = 20) =>
+  daemonRpc<WatchdogRunRecord[]>('watchdog.list_runs', { limit })
+
+export const knowledgeList = (
+  params: {
+    scope?: string
+    scope_id?: string
+    status?: string
+    limit?: number
+  } = {},
+) => daemonRpc<KnowledgeEntryRecord[]>('knowledge.list', params)
+
+export const knowledgePromote = (params: {
+  id: string
+  target_scope: 'bot' | 'app' | 'global'
+  target_scope_id?: string
+  target_trust_tier?: 'trusted_kernel' | 'advisory'
+  promoted_by?: string
+  is_human: boolean
+}) => daemonRpc<KnowledgeEntryRecord>('knowledge.promote', params)
+
+export const knowledgeRetire = (params: { id: string; is_human: boolean }) =>
+  daemonRpc<KnowledgeEntryRecord>('knowledge.retire', params)
+
+export const ledgerSync = () => daemonRpc<LedgerSyncReport>('ledger.sync', {})
+
+export const ledgerExportPhase1 = () =>
+  daemonRpc<{ exported: number; ledger_dir: string }>('ledger.export_phase1', {})
 
 export async function pickDirectory(opts?: {
   title?: string

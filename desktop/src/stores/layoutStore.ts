@@ -47,7 +47,9 @@ function loadPersistedLayout(): PersistedLayout {
         parsed.rightPaneTab === 'editor' ||
         parsed.rightPaneTab === 'inbox' ||
         parsed.rightPaneTab === 'scorecard' ||
-        parsed.rightPaneTab === 'review'
+        parsed.rightPaneTab === 'review' ||
+        parsed.rightPaneTab === 'outbox' ||
+        parsed.rightPaneTab === 'memory'
           ? parsed.rightPaneTab
           : defaults.rightPaneTab,
       inboxExpanded: typeof parsed.inboxExpanded === 'boolean' ? parsed.inboxExpanded : defaults.inboxExpanded,

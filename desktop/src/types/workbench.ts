@@ -1,6 +1,103 @@
 import type { McpServerConfig } from '../rpc'
 
-export type RightPaneTab = 'editor' | 'diff' | 'vault' | 'inbox' | 'scorecard' | 'review'
+export type RightPaneTab =
+  | 'editor'
+  | 'diff'
+  | 'vault'
+  | 'inbox'
+  | 'scorecard'
+  | 'review'
+  | 'outbox'
+  | 'memory'
+
+export interface ActionOutboxRecord {
+  id: string
+  bot_id: string
+  project_id?: string | null
+  work_item_id?: string | null
+  app_name: string
+  target_type:
+    | 'jira_reply'
+    | 'mr_note'
+    | 'mr_create'
+    | 'deploy_promote'
+    | 'agent_dispatch'
+    | 'ledger_write'
+  target_ref?: string | null
+  title: string
+  preview_md: string
+  payload_json: string
+  evidence_status: 'verified' | 'partial_verified' | 'not_verified'
+  likely_failure_point?: string | null
+  status: 'pending' | 'approved' | 'executed' | 'rejected' | 'failed'
+  edited_by_human: boolean
+  decided_by?: string | null
+  decided_at?: number | null
+  execution_receipt?: string | null
+  created_at: number
+  updated_at: number
+  executed_at?: number | null
+}
+
+export interface WorkdayBriefingRecord {
+  id: string
+  date_key: string
+  anchor_kind: 'boot' | 'wrapup' | 'dreaming'
+  status: 'quiet' | 'published' | 'notified'
+  summary_md: string
+  precheck_json: string
+  unchecked_paths: string[]
+  artifact_path?: string | null
+  acknowledged_at?: number | null
+  created_at: number
+}
+
+export interface WatchdogRunRecord {
+  id: number
+  overall_status: 'quiet' | 'warn' | 'alert'
+  report_json: string
+  created_at: number
+}
+
+export interface KnowledgeEntryRecord {
+  id: string
+  scope: 'bot' | 'app' | 'global'
+  scope_id?: string | null
+  kind: 'pattern' | 'anti_pattern' | 'ruling' | 'judgment'
+  status: 'candidate' | 'active' | 'retired'
+  trust_tier: 'trusted_kernel' | 'advisory'
+  title: string
+  body: string
+  applies_when?: string | null
+  failure_boundary?: string | null
+  provenance_json: string
+  evidence_status: 'verified' | 'partial_verified' | 'not_verified'
+  evidence_ref?: string | null
+  conflict_with?: string | null
+  manual_override: boolean
+  citation_count: number
+  distinct_projects: string[]
+  expires_at?: number | null
+  created_at: number
+  updated_at: number
+  promoted_by?: string | null
+  promoted_at?: number | null
+  source_file?: string | null
+  source_hash?: string | null
+  trigger_traits: string[]
+  authority_level: 'workaround' | 'project_adr' | 'stack_rule' | 'global_standard' | string
+  superseded_by?: string | null
+  invalidates_when?: string | null
+  last_verified_at?: number | null
+}
+
+export interface LedgerSyncReport {
+  files_scanned: number
+  entries_upserted: number
+  entries_deleted: number
+  entries_skipped_manual_override: number
+  warnings: string[]
+}
 
 export type WorkItemState =
   | 'queued'

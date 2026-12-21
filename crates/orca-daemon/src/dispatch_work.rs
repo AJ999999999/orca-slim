@@ -1436,6 +1436,45 @@ fn handle_knowledge_promote(
         .and_then(Value::as_bool)
         .unwrap_or(false);
     let now_ms = Utc::now().timestamp_millis();
+    let existing = state
+        .core_db
+        .get_knowledge_entry(&id)
+        .map_err(map_storage_err)?
+        .ok_or_else(|| (-32004, format!("knowledge_entry not found: {id}")))?;
+    if is_human && state.ledger_dir.is_dir() {
+        if existing.source_file.as_deref() == Some("lessons.md") {
+            if target_trust_tier == "trusted_kernel" {
+                crate::ledger::pin_lesson_locked(
+                    &state.ledger_dir,
+                    &state.self_writes,
+                    &existing.body,
+                    "orca: pin lesson from memory workbench",
+                )
+                .map_err(|err| (-32000, err))?;
+            }
+        } else if target_scope == "global" || target_trust_tier == "trusted_kernel" {
+            let actor = promoted_by.unwrap_or("owner");
+            let today = Utc::now().format("%Y-%m-%d").to_string();
+            let meta = if target_trust_tier == "trusted_kernel" {
+                format!("pinned, seen: 1, last: {today}, verified: {actor}")
+            } else {
+                format!("seen: 1, last: {today}, verified: {actor}")
+            };
+            let text = if existing.body.trim().is_empty() {
+                existing.title.clone()
+            } else {
+                format!("{}: {}", existing.title, existing.body)
+            };
+            crate::ledger::append_lesson_locked(
+                &state.ledger_dir,
+                &state.self_writes,
+                &text,
+                &meta,
+                "orca: promote knowledge entry",
+            )
+            .map_err(|err| (-32000, err))?;
+        }
+    }
     let updated = state
         .core_db
         .promote_knowledge_entry(
@@ -1479,6 +1518,21 @@ fn handle_knowledge_retire(
         .and_then(Value::as_bool)
         .unwrap_or(false);
     let now_ms = Utc::now().timestamp_millis();
+    let existing = state
+        .core_db
+        .get_knowledge_entry(&id)
+        .map_err(map_storage_err)?
+        .ok_or_else(|| (-32004, format!("knowledge_entry not found: {id}")))?;
+    if is_human && state.ledger_dir.is_dir() {
+        crate::ledger::retire_ledger_entry_locked(
+            &state.ledger_dir,
+            &state.self_writes,
+            existing.source_file.as_deref(),
+            &existing.body,
+            "orca: retire knowledge entry",
+        )
+        .map_err(|err| (-32000, err))?;
+    }
     let updated = state
         .core_db
         .retire_knowledge_entry(&id, is_human, now_ms)
@@ -3131,5 +3185,139 @@ mod tests {
             .list_governance_events(Some("candidate_created"), 10)
             .unwrap();
         assert_eq!(events.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn knowledge_pin_and_retire_write_back_to_ledger_markdown() {
+        let dir = tempdir().unwrap();
+        let state = test_state(dir.path());
+        let ledger = dir.path().join("ledger");
+        std::fs::create_dir_all(&ledger).unwrap();
+        std::fs::write(
+            ledger.join("lessons.md"),
+            "# Lessons\n\n- Use HALF_EVEN for invoice rounding (seen: 1, last: 2026-12-01, verified: PR#1)\n",
+        )
+        .unwrap();
+        let config_root = dir.path().join("cfg");
+        let runs_root = dir.path().join("runs");
+        let evals_root = dir.path().join("evals");
+
+        let make_input = |id: &str, title: &str, body: &str, source_file: Option<&str>| {
+            NewKnowledgeEntryInput {
+                id: id.into(),
+                scope: "global".into(),
+                scope_id: None,
+                kind: "pattern".into(),
+                status: "active".into(),
+                trust_tier: "advisory".into(),
+                title: title.into(),
+                body: body.into(),
+                applies_when: None,
+                failure_boundary: None,
+                provenance_json: "{}".into(),
+                evidence_status: "verified".into(),
+                evidence_ref: None,
+                conflict_with: None,
+                manual_override: false,
+                expires_at: None,
+                now_ms: 1000,
+                source_file: source_file.map(ToOwned::to_owned),
+                source_hash: source_file.map(|_| "hash-1".to_string()),
+                trigger_traits: vec![],
+                authority_level: "global_standard".into(),
+                superseded_by: None,
+                invalidates_when: None,
+                last_verified_at: None,
+            }
+        };
+        state
+            .core_db
+            .insert_knowledge_entry(&make_input(
+                "kn-ledger-pin",
+                "Use HALF_EVEN for invoice rounding",
+                "Use HALF_EVEN for invoice rounding",
+                Some("lessons.md"),
+            ))
+            .unwrap();
+        state
+            .core_db
+            .insert_knowledge_entry(&make_input(
+                "kn-new-rule",
+                "New rule",
+                "Prefer decimal",
+                None,
+            ))
+            .unwrap();
+
+        let promoted = try_handle_work_with_roots(
+            &state,
+            "knowledge.promote",
+            json!({
+                "id": "kn-ledger-pin",
+                "target_scope": "global",
+                "target_trust_tier": "trusted_kernel",
+                "promoted_by": "owner",
+                "is_human": true
+            }),
+            &config_root,
+            &runs_root,
+            &evals_root,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(promoted["trust_tier"], "trusted_kernel");
+        let content = std::fs::read_to_string(ledger.join("lessons.md")).unwrap();
+        assert!(
+            content.contains(
+                "- Use HALF_EVEN for invoice rounding (pinned, seen: 1, last: 2026-12-01, verified: PR#1)"
+            ),
+            "content: {content}"
+        );
+
+        let _ = try_handle_work_with_roots(
+            &state,
+            "knowledge.promote",
+            json!({
+                "id": "kn-new-rule",
+                "target_scope": "global",
+                "target_trust_tier": "trusted_kernel",
+                "promoted_by": "owner",
+                "is_human": true
+            }),
+            &config_root,
+            &runs_root,
+            &evals_root,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let content = std::fs::read_to_string(ledger.join("lessons.md")).unwrap();
+        assert!(
+            content.contains("- New rule: Prefer decimal (pinned, seen: 1,"),
+            "content: {content}"
+        );
+        assert!(content.contains("verified: owner"), "content: {content}");
+
+        let retired = try_handle_work_with_roots(
+            &state,
+            "knowledge.retire",
+            json!({ "id": "kn-ledger-pin", "is_human": true }),
+            &config_root,
+            &runs_root,
+            &evals_root,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(retired["status"], "retired");
+        let content = std::fs::read_to_string(ledger.join("lessons.md")).unwrap();
+        assert!(
+            content.contains(
+                "- [retired] Use HALF_EVEN for invoice rounding (seen: 1, last: 2026-12-01, verified: PR#1)"
+            ),
+            "content: {content}"
+        );
+        assert!(!content.contains("invoice rounding (pinned"), "content: {content}");
     }
 }

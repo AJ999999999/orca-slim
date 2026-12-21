@@ -1,6 +1,6 @@
 import type { ReactNode } from 'react'
 import { Group, Panel, Separator, useDefaultLayout } from 'react-resizable-panels'
-import { Bot, Database, FileCode2, GitCompare, Inbox, ListChecks, X } from 'lucide-react'
+import { BookOpen, Bot, Database, FileCode2, GitCompare, Inbox, ListChecks, Send, X } from 'lucide-react'
 import { useLayoutStore } from '../../stores/layoutStore'
 import { Sidebar } from './Sidebar'
 import { Topbar } from './Topbar'
@@ -12,6 +12,8 @@ import { DecisionInboxPanel } from '../review/DecisionInboxPanel'
 import { ReviewQueuePanel } from '../ReviewQueuePanel'
 import { BotScorecardPanel } from '../bots/BotScorecardPanel'
 import { BotHomeChatPanel } from '../bots/BotHomeChatPanel'
+import { ActionOutboxPanel } from '../ActionOutboxPanel'
+import { MemoryWorkbenchPanel } from '../MemoryWorkbenchPanel'
 import { PanelErrorBoundary } from './PanelErrorBoundary'
 
 interface Props {
@@ -216,6 +218,24 @@ export function WorkbenchLayout({
                                 <ListChecks size={13} />
                                 Review
                               </button>
+                              <button
+                                role="tab"
+                                aria-selected={rightPaneTab === 'outbox'}
+                                className={`pane-tab ${rightPaneTab === 'outbox' ? 'active' : ''}`}
+                                onClick={() => setRightPaneTab('outbox')}
+                              >
+                                <Send size={13} />
+                                Outbox
+                              </button>
+                              <button
+                                role="tab"
+                                aria-selected={rightPaneTab === 'memory'}
+                                className={`pane-tab ${rightPaneTab === 'memory' ? 'active' : ''}`}
+                                onClick={() => setRightPaneTab('memory')}
+                              >
+                                <BookOpen size={13} />
+                                Memory
+                              </button>
                             </div>
                             <button
                               className="icon-btn"
@@ -239,6 +259,10 @@ export function WorkbenchLayout({
                                 <BotScorecardPanel />
                               ) : rightPaneTab === 'review' ? (
                                 <ReviewQueuePanel />
+                              ) : rightPaneTab === 'outbox' ? (
+                                <ActionOutboxPanel />
+                              ) : rightPaneTab === 'memory' ? (
+                                <MemoryWorkbenchPanel />
                               ) : (
                                 <VaultInsightsPanel activeProjectId={activeProjectId} />
                               )}
