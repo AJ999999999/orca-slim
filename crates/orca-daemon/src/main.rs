@@ -5,6 +5,7 @@ mod dispatch_fs;
 mod dispatch_git;
 mod dispatch_mcp;
 mod dispatch_work;
+mod dream_court;
 mod eval_toolchain;
 mod events;
 mod ledger;

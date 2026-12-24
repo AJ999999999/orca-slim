@@ -13,7 +13,7 @@ use orca_context::{
 };
 use orca_protocol::{
     validate_slug, AppCard, AppKind, BotId, BotSummary, CampaignSummary, CriticReport,
-    DaemonNotification, GoldenEvalSummary, InsightKind, MailboxEventNotification,
+    DaemonNotification, GoldenEvalSummary, InsightKind, MailboxEventNotification, MaterialFact,
     ModelCatalogEntry, ModelUpgradeProposal, PinnedComment, ReviewVerdict, TrackKind,
     UpgradePolicy, VerdictDecision, WaveState, WorkItemState, WorkLane,
 };
@@ -644,6 +644,17 @@ fn handle_verdict_submit(
             superseded_by: None,
             invalidates_when: None,
             last_verified_at: Some(now_ms),
+            material_facts: vec![MaterialFact::new(
+                format!(
+                    "Decision on [{}] {}: {}",
+                    updated_gate.id,
+                    updated_gate.title,
+                    verdict.decision.as_str()
+                ),
+                safe_note_mem.clone(),
+                format!("decision_gate:{}", updated_gate.id),
+            )],
+            narrowing_clauses: Vec::new(),
         })
         .map_err(map_storage_err)?;
     let _ = state.index_db.upsert_knowledge_fts(
@@ -3127,6 +3138,8 @@ mod tests {
                 superseded_by: None,
                 invalidates_when: None,
                 last_verified_at: None,
+                material_facts: Vec::new(),
+                narrowing_clauses: Vec::new(),
             })
             .unwrap();
 
@@ -3400,6 +3413,8 @@ mod tests {
                 superseded_by: None,
                 invalidates_when: None,
                 last_verified_at: None,
+                material_facts: Vec::new(),
+                narrowing_clauses: Vec::new(),
             }
         };
         state

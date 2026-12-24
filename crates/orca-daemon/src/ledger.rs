@@ -293,6 +293,8 @@ pub(crate) fn parse_lessons(
                 .filter(|s| !s.is_empty()),
             invalidates_when: None,
             last_verified_at: last_ms,
+            material_facts: Vec::new(),
+            narrowing_clauses: Vec::new(),
         });
     }
     (entries, warnings)
@@ -390,6 +392,8 @@ fn parse_markdown_entry(
         superseded_by,
         invalidates_when,
         last_verified_at: None,
+        material_facts: Vec::new(),
+        narrowing_clauses: Vec::new(),
     }
 }
 
@@ -1389,6 +1393,8 @@ mod tests {
             superseded_by: None,
             invalidates_when: None,
             last_verified_at: None,
+            material_facts: Vec::new(),
+            narrowing_clauses: Vec::new(),
         };
         core_db.insert_knowledge_entry(&input).unwrap();
         core_db
@@ -1497,6 +1503,8 @@ mod tests {
             superseded_by: None,
             invalidates_when: None,
             last_verified_at: original.last_verified_at,
+            material_facts: Vec::new(),
+            narrowing_clauses: Vec::new(),
         };
         core_db.insert_knowledge_entry(&locked).unwrap();
 

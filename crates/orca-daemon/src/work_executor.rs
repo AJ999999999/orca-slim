@@ -16,7 +16,7 @@ use orca_protocol::{
     DecisionOption, DecisionSummary, EvalCheck, EvalReport, EvidenceRef, ModelPolicy,
     PermissionMode, WorkItem, WorkItemState,
 };
-use orca_storage::{KnowledgeFtsHit, TransitionWorkItemArgs};
+use orca_storage::{KnowledgeEntryRecord, KnowledgeFtsHit, TransitionWorkItemArgs};
 use serde::Deserialize;
 use serde_json::json;
 use std::collections::BTreeMap;
@@ -297,6 +297,37 @@ fn knowledge_hit_in_scope(hit: &KnowledgeFtsHit, item: &WorkItem) -> bool {
 
 /// Retrieves scoped active knowledge for the writer and appends it as `TurnDelta` blocks
 /// (never in the stable prefix) so prompt-cache hashes stay stable across varying top-N hits.
+/// Renders one knowledge entry for injection.
+///
+/// Skeleton-first: when typed `material_facts` exist, only claims + verbatim quotes +
+/// evidence refs are injected; the prose `body` (rationale / obiter dicta) is never
+/// injected. Entries that predate the skeleton fall back to a truncated body so
+/// existing ledgers keep working.
+fn render_knowledge_entry_line(entry: &KnowledgeEntryRecord) -> String {
+    let header = format!(
+        "- [{}|{}] {}",
+        entry.id,
+        entry.kind,
+        sanitize_inline_untrusted(&entry.title, 160)
+    );
+    if entry.material_facts.is_empty() {
+        return format!(
+            "{header}: {}",
+            sanitize_inline_untrusted(&entry.body, 600)
+        );
+    }
+    let mut out = vec![header];
+    for fact in &entry.material_facts {
+        out.push(format!(
+            "  fact: {} | quote: \"{}\" | evidence: {}",
+            sanitize_inline_untrusted(&fact.claim, 240),
+            sanitize_inline_untrusted(&fact.quote, 300),
+            sanitize_inline_untrusted(&fact.evidence_ref, 120)
+        ));
+    }
+    out.join("\n")
+}
+
 fn build_knowledge_turn_delta_blocks(
     state: &DaemonState,
     item: &WorkItem,
@@ -311,6 +342,12 @@ fn build_knowledge_turn_delta_blocks(
         "{} {} {} {}",
         item.title,
         prompt,
+        item.app_id,
+        item.owner_bot.as_str()
+    );
+    // Narrowing clauses are matched against explicit key=value context markers.
+    let context = format!(
+        "{query} app_id={} bot_id={}",
         item.app_id,
         item.owner_bot.as_str()
     );
@@ -344,13 +381,15 @@ fn build_knowledge_turn_delta_blocks(
         if entry.authority_level == "workaround" && !app_scoped {
             continue;
         }
-        let line = format!(
-            "- [{}|{}] {}: {}",
-            entry.id,
-            entry.kind,
-            sanitize_inline_untrusted(&entry.title, 160),
-            sanitize_inline_untrusted(&entry.body, 600)
-        );
+        // Narrowing filter: a clause matching the current work context disables the entry.
+        if entry
+            .narrowing_clauses
+            .iter()
+            .any(|clause| clause.matches_context(&context))
+        {
+            continue;
+        }
+        let line = render_knowledge_entry_line(&entry);
         if entry.trust_tier == "trusted_kernel" {
             trusted.push(line);
         } else {
@@ -1849,6 +1888,8 @@ review_pipeline:
                 superseded_by: None,
                 invalidates_when: None,
                 last_verified_at: None,
+                material_facts: Vec::new(),
+                narrowing_clauses: Vec::new(),
             })
             .unwrap();
         state
@@ -2449,5 +2490,101 @@ review_pipeline:
             .checks
             .iter()
             .any(|c| c.name == "circuit_breaker_thrashing" && !c.passed));
+    }
+
+    #[tokio::test]
+    async fn executor_injects_skeleton_facts_only_and_filters_narrowed_entries() {
+        use orca_protocol::{MaterialFact, NarrowingClause};
+
+        let dir = tempdir().unwrap();
+        let config_root = dir.path().join("cfg");
+        let runs_root = dir.path().join("runs");
+        std::fs::create_dir_all(&config_root).unwrap();
+        let state = setup_state(dir.path());
+
+        // Entry with a typed skeleton: body holds obiter dicta that must NOT be injected.
+        seed_knowledge(
+            &state,
+            "kn-skel",
+            "global",
+            None,
+            "Invoice rounding rule",
+            "OBITER_DICTA_SHOULD_NOT_APPEAR invoice rounding background prose",
+            None,
+        );
+        state
+            .core_db
+            .set_knowledge_skeleton(
+                "kn-skel",
+                &[MaterialFact::new(
+                    "Use HALF_EVEN for invoice rounding",
+                    "Use HALF_EVEN for invoice rounding",
+                    "adr-12",
+                )],
+                &[],
+                1100,
+            )
+            .unwrap();
+
+        // Entry whose narrowing clause matches this work item's app -> must be filtered out.
+        seed_knowledge(
+            &state,
+            "kn-narrowed",
+            "global",
+            None,
+            "Invoice rounding narrowed",
+            "invoice rounding NARROWED_CLAIM_SHOULD_NOT_APPEAR",
+            None,
+        );
+        state
+            .core_db
+            .set_knowledge_skeleton(
+                "kn-narrowed",
+                &[MaterialFact::new(
+                    "NARROWED_CLAIM_SHOULD_NOT_APPEAR",
+                    "NARROWED_CLAIM_SHOULD_NOT_APPEAR",
+                    "adr-13",
+                )],
+                &[NarrowingClause::new("app_id=billing-api", Some("adr-13".into()))],
+                1100,
+            )
+            .unwrap();
+
+        state
+            .core_db
+            .enqueue_work_item(&EnqueueWorkItemInput {
+                id: "wi-skel-1".into(),
+                app_id: "billing-api".into(),
+                app_kind: AppKind::Service,
+                owner_bot: BotId::App,
+                dedupe_key: "k-skel-1".into(),
+                title: "Fix invoice rounding".into(),
+                priority: 10,
+                payload: json!({ "prompt": "Check invoice rounding behavior." }),
+                now_ms: 1000,
+                lane: WorkLane::Ops,
+                campaign_id: None,
+                wave_id: None,
+                track: None,
+            })
+            .unwrap();
+
+        let runner = Arc::new(FakeRunner {
+            seen_requests: StdMutex::new(vec![]),
+            writer_reply: "Applied HALF_EVEN rounding.".into(),
+            critic_reply: r#"{"summary":"ok","wrong_count":0,"doubtful_count":0,"claims":[]}"#.into(),
+        });
+        assert_eq!(
+            drain_queued_work_items(&state, runner.clone() as Arc<dyn WorkAgentRunner>, &config_root, &runs_root).await,
+            1
+        );
+
+        let seen = runner.seen_requests.lock().unwrap();
+        let instructions = &seen[0].instructions_text;
+        assert!(instructions.contains("Use HALF_EVEN for invoice rounding"));
+        assert!(instructions.contains("quote: \"Use HALF_EVEN for invoice rounding\""));
+        assert!(instructions.contains("evidence: adr-12"));
+        assert!(!instructions.contains("OBITER_DICTA_SHOULD_NOT_APPEAR"));
+        assert!(!instructions.contains("NARROWED_CLAIM_SHOULD_NOT_APPEAR"));
     }
 }

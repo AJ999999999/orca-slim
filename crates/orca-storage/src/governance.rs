@@ -1,5 +1,6 @@
 use crate::{CoreDb, StorageError, StorageResult};
 use rusqlite::{params, OptionalExtension, TransactionBehavior};
+use orca_protocol::{MaterialFact, NarrowingClause};
 use serde::{Deserialize, Serialize};
 
 pub(crate) const GOVERNANCE_SCHEMA: &str = r#"
@@ -50,6 +51,25 @@ CREATE INDEX IF NOT EXISTS idx_knowledge_citations_knowledge
   ON knowledge_citations(knowledge_id, event);
 CREATE INDEX IF NOT EXISTS idx_knowledge_citations_work_item
   ON knowledge_citations(work_item_id, event);
+
+CREATE TABLE IF NOT EXISTS dreaming_trials (
+  id TEXT PRIMARY KEY,
+  knowledge_id TEXT NOT NULL,
+  app_id TEXT,
+  status TEXT NOT NULL CHECK(status IN ('open', 'promoted', 'rejected', 'inconclusive', 'escalated')),
+  ply INTEGER NOT NULL DEFAULT 0 CHECK(ply BETWEEN 0 AND 3),
+  hypothesis_json TEXT NOT NULL,
+  attack_json TEXT,
+  defense_json TEXT,
+  verdict_json TEXT,
+  quote_gate_ok INTEGER NOT NULL DEFAULT 0,
+  minority_exception INTEGER NOT NULL DEFAULT 0,
+  regression_ref TEXT,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_dreaming_trials_knowledge ON dreaming_trials(knowledge_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_dreaming_trials_status ON dreaming_trials(status, updated_at DESC);
 
 CREATE TABLE IF NOT EXISTS waivers (
   id TEXT PRIMARY KEY,
@@ -380,9 +400,9 @@ pub struct KnowledgeEntryRecord {
     #[serde(default)]
     pub last_verified_at: Option<i64>,
     #[serde(default)]
-    pub material_facts: Vec<serde_json::Value>,
+    pub material_facts: Vec<MaterialFact>,
     #[serde(default)]
-    pub narrowing_clauses: Vec<serde_json::Value>,
+    pub narrowing_clauses: Vec<NarrowingClause>,
     #[serde(default)]
     pub survived_challenge: i64,
     #[serde(default)]
@@ -393,6 +413,24 @@ pub struct KnowledgeEntryRecord {
     pub helped_count: i64,
     #[serde(default)]
     pub harmed_count: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DreamingTrialRecord {
+    pub id: String,
+    pub knowledge_id: String,
+    pub app_id: Option<String>,
+    pub status: String,
+    pub ply: i64,
+    pub hypothesis_json: String,
+    pub attack_json: Option<String>,
+    pub defense_json: Option<String>,
+    pub verdict_json: Option<String>,
+    pub quote_gate_ok: bool,
+    pub minority_exception: bool,
+    pub regression_ref: Option<String>,
+    pub created_at: i64,
+    pub updated_at: i64,
 }
 
 #[derive(Debug, Clone)]
@@ -421,6 +459,8 @@ pub struct NewKnowledgeEntryInput {
     pub superseded_by: Option<String>,
     pub invalidates_when: Option<String>,
     pub last_verified_at: Option<i64>,
+    pub material_facts: Vec<MaterialFact>,
+    pub narrowing_clauses: Vec<NarrowingClause>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -655,15 +695,34 @@ fn map_knowledge_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<KnowledgeEntryRe
         superseded_by: r.get(26)?,
         invalidates_when: r.get(27)?,
         last_verified_at: r.get(28)?,
-        material_facts: serde_json::from_str::<Vec<serde_json::Value>>(&r.get::<_, String>(29)?)
+        material_facts: serde_json::from_str::<Vec<MaterialFact>>(&r.get::<_, String>(29)?)
             .unwrap_or_default(),
-        narrowing_clauses: serde_json::from_str::<Vec<serde_json::Value>>(&r.get::<_, String>(30)?)
+        narrowing_clauses: serde_json::from_str::<Vec<NarrowingClause>>(&r.get::<_, String>(30)?)
             .unwrap_or_default(),
         survived_challenge: r.get(31)?,
         impression_count: r.get(32)?,
         used_count: r.get(33)?,
         helped_count: r.get(34)?,
         harmed_count: r.get(35)?,
+    })
+}
+
+fn map_dreaming_trial_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<DreamingTrialRecord> {
+    Ok(DreamingTrialRecord {
+        id: r.get(0)?,
+        knowledge_id: r.get(1)?,
+        app_id: r.get(2)?,
+        status: r.get(3)?,
+        ply: r.get(4)?,
+        hypothesis_json: r.get(5)?,
+        attack_json: r.get(6)?,
+        defense_json: r.get(7)?,
+        verdict_json: r.get(8)?,
+        quote_gate_ok: r.get::<_, i64>(9)? != 0,
+        minority_exception: r.get::<_, i64>(10)? != 0,
+        regression_ref: r.get(11)?,
+        created_at: r.get(12)?,
+        updated_at: r.get(13)?,
     })
 }
 
@@ -752,9 +811,9 @@ impl CoreDb {
                 applies_when, failure_boundary, provenance_json, evidence_status, evidence_ref,
                 conflict_with, manual_override, expires_at, created_at, updated_at,
                 source_file, source_hash, trigger_traits_json, authority_level, superseded_by,
-                invalidates_when, last_verified_at)
+                invalidates_when, last_verified_at, material_facts_json, narrowing_clauses_json)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?17,
-                     ?18, ?19, ?20, ?21, ?22, ?23, ?24)",
+                     ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26)",
             params![
                 input.id,
                 input.scope,
@@ -780,6 +839,8 @@ impl CoreDb {
                 input.superseded_by,
                 input.invalidates_when,
                 input.last_verified_at,
+                serde_json::to_string(&input.material_facts)?,
+                serde_json::to_string(&input.narrowing_clauses)?,
             ],
         )?;
         let sql = format!("SELECT {KNOWLEDGE_COLS} FROM knowledge_entries WHERE id = ?1");
@@ -831,7 +892,9 @@ impl CoreDb {
                        authority_level = ?20,
                        superseded_by = ?21,
                        invalidates_when = ?22,
-                       last_verified_at = ?23
+                       last_verified_at = ?23,
+                       material_facts_json = ?24,
+                       narrowing_clauses_json = ?25
                  WHERE id = ?1",
                 params![
                     input.id,
@@ -857,6 +920,8 @@ impl CoreDb {
                     input.superseded_by,
                     input.invalidates_when,
                     input.last_verified_at,
+                    serde_json::to_string(&input.material_facts)?,
+                    serde_json::to_string(&input.narrowing_clauses)?,
                 ],
             )?;
         } else {
@@ -931,6 +996,161 @@ impl CoreDb {
         let rows = stmt
             .query_map(params![source_file], map_knowledge_row)?
             .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// Persists the typed skeleton (material facts + narrowing clauses) on an existing entry.
+    /// The prose `body` is left untouched; injection reads the skeleton, not the body.
+    pub fn set_knowledge_skeleton(
+        &self,
+        id: &str,
+        material_facts: &[MaterialFact],
+        narrowing_clauses: &[NarrowingClause],
+        now_ms: i64,
+    ) -> StorageResult<KnowledgeEntryRecord> {
+        self.assert_active()?;
+        let conn = self.lock_conn();
+        let changed = conn.execute(
+            "UPDATE knowledge_entries
+               SET material_facts_json = ?2, narrowing_clauses_json = ?3, updated_at = ?4
+             WHERE id = ?1",
+            params![
+                id,
+                serde_json::to_string(material_facts)?,
+                serde_json::to_string(narrowing_clauses)?,
+                now_ms
+            ],
+        )?;
+        if changed == 0 {
+            return Err(StorageError::NotFound(format!("knowledge_entry {id}")));
+        }
+        let sql = format!("SELECT {KNOWLEDGE_COLS} FROM knowledge_entries WHERE id = ?1");
+        Ok(conn.query_row(&sql, params![id], map_knowledge_row)?)
+    }
+
+    const DREAMING_TRIAL_COLS: &'static str = "id, knowledge_id, app_id, status, ply, \
+        hypothesis_json, attack_json, defense_json, verdict_json, quote_gate_ok, \
+        minority_exception, regression_ref, created_at, updated_at";
+
+    pub fn insert_dreaming_trial(
+        &self,
+        rec: &DreamingTrialRecord,
+    ) -> StorageResult<DreamingTrialRecord> {
+        self.assert_active()?;
+        let conn = self.lock_conn();
+        conn.execute(
+            "INSERT INTO dreaming_trials
+               (id, knowledge_id, app_id, status, ply, hypothesis_json, attack_json,
+                defense_json, verdict_json, quote_gate_ok, minority_exception,
+                regression_ref, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+            params![
+                rec.id,
+                rec.knowledge_id,
+                rec.app_id,
+                rec.status,
+                rec.ply,
+                rec.hypothesis_json,
+                rec.attack_json,
+                rec.defense_json,
+                rec.verdict_json,
+                if rec.quote_gate_ok { 1 } else { 0 },
+                if rec.minority_exception { 1 } else { 0 },
+                rec.regression_ref,
+                rec.created_at,
+                rec.updated_at,
+            ],
+        )?;
+        Ok(conn.query_row(
+            &format!(
+                "SELECT {} FROM dreaming_trials WHERE id = ?1",
+                Self::DREAMING_TRIAL_COLS
+            ),
+            params![rec.id],
+            map_dreaming_trial_row,
+        )?)
+    }
+
+    /// Writes the full ply state of a trial in one statement (the court is the only writer).
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_dreaming_trial(
+        &self,
+        id: &str,
+        status: &str,
+        ply: i64,
+        attack_json: Option<&str>,
+        defense_json: Option<&str>,
+        verdict_json: Option<&str>,
+        quote_gate_ok: bool,
+        minority_exception: bool,
+        regression_ref: Option<&str>,
+        now_ms: i64,
+    ) -> StorageResult<DreamingTrialRecord> {
+        self.assert_active()?;
+        let conn = self.lock_conn();
+        let changed = conn.execute(
+            "UPDATE dreaming_trials
+               SET status = ?2, ply = ?3, attack_json = ?4, defense_json = ?5,
+                   verdict_json = ?6, quote_gate_ok = ?7, minority_exception = ?8,
+                   regression_ref = ?9, updated_at = ?10
+             WHERE id = ?1",
+            params![
+                id,
+                status,
+                ply,
+                attack_json,
+                defense_json,
+                verdict_json,
+                if quote_gate_ok { 1 } else { 0 },
+                if minority_exception { 1 } else { 0 },
+                regression_ref,
+                now_ms,
+            ],
+        )?;
+        if changed == 0 {
+            return Err(StorageError::NotFound(format!("dreaming_trial {id}")));
+        }
+        Ok(conn.query_row(
+            &format!(
+                "SELECT {} FROM dreaming_trials WHERE id = ?1",
+                Self::DREAMING_TRIAL_COLS
+            ),
+            params![id],
+            map_dreaming_trial_row,
+        )?)
+    }
+
+    pub fn get_dreaming_trial(&self, id: &str) -> StorageResult<Option<DreamingTrialRecord>> {
+        let conn = self.lock_conn();
+        Ok(conn
+            .query_row(
+                &format!(
+                    "SELECT {} FROM dreaming_trials WHERE id = ?1",
+                    Self::DREAMING_TRIAL_COLS
+                ),
+                params![id],
+                map_dreaming_trial_row,
+            )
+            .optional()?)
+    }
+
+    pub fn list_dreaming_trials(
+        &self,
+        status: Option<&str>,
+        knowledge_id: Option<&str>,
+        limit: u32,
+    ) -> StorageResult<Vec<DreamingTrialRecord>> {
+        let conn = self.lock_conn();
+        let sql = format!(
+            "SELECT {} FROM dreaming_trials
+             WHERE (?1 IS NULL OR status = ?1) AND (?2 IS NULL OR knowledge_id = ?2)
+             ORDER BY created_at DESC, id DESC LIMIT ?3",
+            Self::DREAMING_TRIAL_COLS
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt
+            .query_map(params![status, knowledge_id, limit], map_dreaming_trial_row)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows)
     }
 
@@ -1941,6 +2161,8 @@ mod tests {
                 superseded_by: None,
                 invalidates_when: Some("helm migration completes".into()),
                 last_verified_at: Some(now),
+                material_facts: Vec::new(),
+                narrowing_clauses: Vec::new(),
             })
             .unwrap();
         assert_eq!(entry.trust_tier, "advisory");
@@ -2070,6 +2292,8 @@ mod tests {
             superseded_by: None,
             invalidates_when: None,
             last_verified_at: None,
+            material_facts: Vec::new(),
+            narrowing_clauses: Vec::new(),
         })
         .unwrap();
 
@@ -2192,6 +2416,8 @@ mod tests {
                 superseded_by: None,
                 invalidates_when: None,
                 last_verified_at: Some(now),
+                material_facts: Vec::new(),
+                narrowing_clauses: Vec::new(),
             })
             .unwrap();
         assert_eq!(entry.source_hash.as_deref(), Some("hash-phase2"));
@@ -2233,6 +2459,8 @@ mod tests {
             superseded_by: None,
             invalidates_when: None,
             last_verified_at: Some(now),
+            material_facts: Vec::new(),
+            narrowing_clauses: Vec::new(),
         };
         db.upsert_ledger_knowledge_entry(&base, false).unwrap();
         db.record_knowledge_citation("kn-ldg-test", "billing-api", now + 1)
