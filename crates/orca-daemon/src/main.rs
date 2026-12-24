@@ -1,3 +1,4 @@
+mod autonomy;
 mod circuit_breakers;
 mod compaction_loop;
 mod dispatch;

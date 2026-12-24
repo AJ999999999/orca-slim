@@ -82,6 +82,8 @@ pub async fn try_handle_work_with_roots(
         "bot.schedule_list" => Some(handle_bot_schedule_list(state)),
         "bot.schedule_upsert" => Some(handle_bot_schedule_upsert(state, &params)),
         "bot.schedule_run" => Some(handle_bot_schedule_run(state, &params)),
+        "bot.autonomy_evaluate" => Some(handle_bot_autonomy_evaluate(state, config_root)),
+        "bot.autonomy_grants" => Some(handle_bot_autonomy_grants(state, &params)),
         "wave.upsert" => Some(handle_wave_upsert(state, &params)),
         "wave.list" => Some(handle_wave_list(state, &params)),
         "wave.transition" => Some(handle_wave_transition(state, &params)),
@@ -1381,6 +1383,23 @@ pub fn run_due_bot_schedules(state: &Arc<DaemonState>, now_ms: i64) -> usize {
                 _ => "dreaming",
             };
             if anchor_kind == "dreaming" {
+                let cfg_root = crate::work_engine::resolve_config_root();
+                match orca_context::BotRegistry::load(&cfg_root) {
+                    Ok(registry) => match crate::autonomy::evaluate(&state.core_db, &registry, now_ms) {
+                        Ok(report)
+                            if !report.granted.is_empty() || !report.revoked.is_empty() =>
+                        {
+                            warn!(
+                                "autonomy evaluation: granted={} revoked={}",
+                                report.granted.len(),
+                                report.revoked.len()
+                            );
+                        }
+                        Ok(_) => {}
+                        Err(err) => warn!("autonomy evaluation failed: {err}"),
+                    },
+                    Err(err) => warn!("autonomy evaluation skipped: bot registry load failed: {err}"),
+                }
                 match crate::memory_lifecycle::evaluate(&state.core_db, now_ms) {
                     Ok(report)
                         if !report.promoted.is_empty()
@@ -1677,6 +1696,34 @@ fn handle_knowledge_retire(
         now_ms,
     );
     serde_json::to_value(updated).map_err(internal)
+}
+
+fn handle_bot_autonomy_evaluate(
+    state: &Arc<DaemonState>,
+    config_root: &Path,
+) -> Result<Value, (i32, String)> {
+    let registry = orca_context::BotRegistry::load(config_root)
+        .map_err(|e| (-32000, format!("bot registry load failed: {e}")))?;
+    let now_ms = Utc::now().timestamp_millis();
+    let report = crate::autonomy::evaluate(&state.core_db, &registry, now_ms)
+        .map_err(map_storage_err)?;
+    serde_json::to_value(report).map_err(internal)
+}
+
+fn handle_bot_autonomy_grants(
+    state: &Arc<DaemonState>,
+    params: &Value,
+) -> Result<Value, (i32, String)> {
+    let bot_id = params.get("bot_id").and_then(Value::as_str);
+    let active_only = params
+        .get("active_only")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let grants = state
+        .core_db
+        .list_autonomy_grants(bot_id, active_only)
+        .map_err(map_storage_err)?;
+    Ok(json!({ "grants": grants }))
 }
 
 fn handle_knowledge_lifecycle_evaluate(

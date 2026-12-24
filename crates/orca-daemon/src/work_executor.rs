@@ -1043,9 +1043,13 @@ async fn run_claimed_work_item_inner(
     let writer_agent = resolve_agent_kind(&item);
     let (critic_agent, critic_model, critic_require_pin) =
         resolve_critic_policy(bot_def, writer_agent, writer_model.clone(), writer_require_pin);
-    let writer_permission = contract
-        .map(|c| c.envelope.permission_ceiling)
-        .unwrap_or_else(|| resolve_permission_mode(bot_def, false));
+    let writer_permission = crate::autonomy::resolve_writer_permission(
+        &state.core_db,
+        contract,
+        bot_def,
+        &item.app_id,
+        now_ms,
+    );
     let critic_permission = resolve_permission_mode(bot_def, true);
     let contract_version = contract.map(|c| i64::from(c.contract_version));
 
@@ -2822,5 +2826,67 @@ review_pipeline:
             .list_knowledge_citations_for_work_item("wi-used-1")
             .unwrap();
         assert!(citations.iter().any(|(id, ev)| id == "kn-used-1" && ev == "used"));
+    }
+
+    #[tokio::test]
+    async fn executor_gates_auto_permission_behind_autonomy_grant_for_policy_contracts() {
+        let dir = tempdir().unwrap();
+        let config_root = dir.path().join("cfg");
+        let runs_root = dir.path().join("runs");
+        std::fs::create_dir_all(config_root.join("bots/app")).unwrap();
+        std::fs::write(config_root.join("bots/app/bot.yaml"), "id: app\nname: App\n").unwrap();
+        std::fs::write(
+            config_root.join("bots/app/contract.yaml"),
+            "id: app\ndisplay_name: App Engineer\nenvelope:\n  permission_ceiling: auto\nautonomy_policy:\n  min_clean_streak: 1\n",
+        )
+        .unwrap();
+        let state = setup_state(dir.path());
+
+        let enqueue = |id: &str, dedupe: &str| EnqueueWorkItemInput {
+            id: id.into(),
+            app_id: "billing-api".into(),
+            app_kind: AppKind::Service,
+            owner_bot: BotId::App,
+            dedupe_key: dedupe.into(),
+            title: "Fix invoice rounding".into(),
+            priority: 10,
+            payload: json!({ "prompt": format!("Check invoice rounding behavior for {dedupe}.") }),
+            now_ms: 1000,
+            lane: WorkLane::Ops,
+            campaign_id: None,
+            wave_id: None,
+            track: None,
+        };
+        let runner = Arc::new(FakeRunner {
+            seen_requests: StdMutex::new(vec![]),
+            writer_reply: "Applied HALF_EVEN rounding.".into(),
+            critic_reply: r#"{"summary":"ok","wrong_count":0,"doubtful_count":0,"claims":[]}"#.into(),
+        });
+
+        // No grant yet: policy contract caps Auto behind a grant, so writer runs Ask.
+        state.core_db.enqueue_work_item(&enqueue("wi-auto-1", "k-auto-1")).unwrap();
+        let processed = drain_queued_work_items(&state, runner.clone() as Arc<dyn WorkAgentRunner>, &config_root, &runs_root).await;
+        let dbg_item = state.core_db.get_work_item("wi-auto-1").unwrap().unwrap();
+        assert_eq!(processed, 1, "state={:?} err={:?}", dbg_item.state, dbg_item.last_error);
+        {
+            let seen = runner.seen_requests.lock().unwrap();
+            assert_eq!(seen[0].permission_mode, PermissionMode::Ask);
+            assert_eq!(seen[1].permission_mode, PermissionMode::Ask);
+        }
+
+        // Active grant for this app -> writer runs Auto, critic still Ask.
+        state
+            .core_db
+            .grant_autonomy("app", "billing-api", "auto", "{}", "test", None, 1500)
+            .unwrap();
+        state.core_db.enqueue_work_item(&enqueue("wi-auto-2", "k-auto-2")).unwrap();
+        assert_eq!(
+            drain_queued_work_items(&state, runner.clone() as Arc<dyn WorkAgentRunner>, &config_root, &runs_root).await,
+            1
+        );
+        let seen = runner.seen_requests.lock().unwrap();
+        assert_eq!(seen.len(), 4);
+        assert_eq!(seen[2].permission_mode, PermissionMode::Auto);
+        assert_eq!(seen[3].permission_mode, PermissionMode::Ask);
     }
 }

@@ -1595,6 +1595,22 @@ mod tests {
     }
 }
 
+impl CoreDb {
+    /// Distinct apps where the bot has completed (decided/distilled) work.
+    pub fn list_bot_decided_apps(&self, bot_id: &str) -> StorageResult<Vec<String>> {
+        let conn = self.lock_conn();
+        let mut stmt = conn.prepare(
+            "SELECT DISTINCT app_id FROM work_items
+             WHERE owner_bot = ?1 AND state IN ('decided', 'distilled')
+             ORDER BY app_id ASC",
+        )?;
+        let rows = stmt
+            .query_map(params![bot_id], |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+}
+
 /// One content-addressed, critic-verified result: writer output + critic report.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct ResultCacheEntry {

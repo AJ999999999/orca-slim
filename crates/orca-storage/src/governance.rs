@@ -71,6 +71,23 @@ CREATE TABLE IF NOT EXISTS dreaming_trials (
 CREATE INDEX IF NOT EXISTS idx_dreaming_trials_knowledge ON dreaming_trials(knowledge_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_dreaming_trials_status ON dreaming_trials(status, updated_at DESC);
 
+CREATE TABLE IF NOT EXISTS autonomy_grants (
+  id TEXT PRIMARY KEY,
+  bot_id TEXT NOT NULL,
+  app_id TEXT NOT NULL,
+  max_permission TEXT NOT NULL CHECK(max_permission IN ('ask', 'accept-edits', 'auto')),
+  status TEXT NOT NULL CHECK(status IN ('active', 'revoked', 'expired')),
+  evidence_json TEXT NOT NULL DEFAULT '{}',
+  granted_by TEXT NOT NULL,
+  granted_at INTEGER NOT NULL,
+  expires_at INTEGER,
+  revoked_at INTEGER,
+  revoked_reason TEXT
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_autonomy_grants_active
+  ON autonomy_grants(bot_id, app_id) WHERE status = 'active';
+CREATE INDEX IF NOT EXISTS idx_autonomy_grants_bot ON autonomy_grants(bot_id, granted_at DESC);
+
 CREATE TABLE IF NOT EXISTS waivers (
   id TEXT PRIMARY KEY,
   project_id TEXT NOT NULL,
@@ -416,6 +433,21 @@ pub struct KnowledgeEntryRecord {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AutonomyGrantRecord {
+    pub id: String,
+    pub bot_id: String,
+    pub app_id: String,
+    pub max_permission: String,
+    pub status: String,
+    pub evidence_json: String,
+    pub granted_by: String,
+    pub granted_at: i64,
+    pub expires_at: Option<i64>,
+    pub revoked_at: Option<i64>,
+    pub revoked_reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DreamingTrialRecord {
     pub id: String,
     pub knowledge_id: String,
@@ -704,6 +736,22 @@ fn map_knowledge_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<KnowledgeEntryRe
         used_count: r.get(33)?,
         helped_count: r.get(34)?,
         harmed_count: r.get(35)?,
+    })
+}
+
+fn map_autonomy_grant_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<AutonomyGrantRecord> {
+    Ok(AutonomyGrantRecord {
+        id: r.get(0)?,
+        bot_id: r.get(1)?,
+        app_id: r.get(2)?,
+        max_permission: r.get(3)?,
+        status: r.get(4)?,
+        evidence_json: r.get(5)?,
+        granted_by: r.get(6)?,
+        granted_at: r.get(7)?,
+        expires_at: r.get(8)?,
+        revoked_at: r.get(9)?,
+        revoked_reason: r.get(10)?,
     })
 }
 
@@ -1047,6 +1095,116 @@ impl CoreDb {
         }
         let sql = format!("SELECT {KNOWLEDGE_COLS} FROM knowledge_entries WHERE id = ?1");
         Ok(conn.query_row(&sql, params![id], map_knowledge_row)?)
+    }
+
+    const AUTONOMY_GRANT_COLS: &'static str = "id, bot_id, app_id, max_permission, status, \
+        evidence_json, granted_by, granted_at, expires_at, revoked_at, revoked_reason";
+
+    /// Grants autonomy for (bot, app). Idempotent: an existing active grant is returned as-is.
+    /// Returns `(record, newly_created)`.
+    pub fn grant_autonomy(
+        &self,
+        bot_id: &str,
+        app_id: &str,
+        max_permission: &str,
+        evidence_json: &str,
+        granted_by: &str,
+        expires_at: Option<i64>,
+        now_ms: i64,
+    ) -> StorageResult<(AutonomyGrantRecord, bool)> {
+        self.assert_active()?;
+        let conn = self.lock_conn();
+        let sql = format!(
+            "SELECT {} FROM autonomy_grants WHERE bot_id = ?1 AND app_id = ?2 AND status = 'active'",
+            Self::AUTONOMY_GRANT_COLS
+        );
+        if let Some(existing) = conn
+            .query_row(&sql, params![bot_id, app_id], map_autonomy_grant_row)
+            .optional()?
+        {
+            return Ok((existing, false));
+        }
+        let id = format!("ag-{}", uuid::Uuid::new_v4().simple());
+        conn.execute(
+            "INSERT INTO autonomy_grants
+               (id, bot_id, app_id, max_permission, status, evidence_json, granted_by,
+                granted_at, expires_at)
+             VALUES (?1, ?2, ?3, ?4, 'active', ?5, ?6, ?7, ?8)",
+            params![
+                id,
+                bot_id,
+                app_id,
+                max_permission,
+                evidence_json,
+                granted_by,
+                now_ms,
+                expires_at
+            ],
+        )?;
+        let rec = conn.query_row(
+            &format!(
+                "SELECT {} FROM autonomy_grants WHERE id = ?1",
+                Self::AUTONOMY_GRANT_COLS
+            ),
+            params![id],
+            map_autonomy_grant_row,
+        )?;
+        Ok((rec, true))
+    }
+
+    /// Revokes every active grant for a bot; returns how many were revoked.
+    pub fn revoke_autonomy_grants(
+        &self,
+        bot_id: &str,
+        reason: &str,
+        now_ms: i64,
+    ) -> StorageResult<usize> {
+        self.assert_active()?;
+        let conn = self.lock_conn();
+        let changed = conn.execute(
+            "UPDATE autonomy_grants
+               SET status = 'revoked', revoked_at = ?2, revoked_reason = ?3
+             WHERE bot_id = ?1 AND status = 'active'",
+            params![bot_id, now_ms, reason],
+        )?;
+        Ok(changed)
+    }
+
+    pub fn list_autonomy_grants(
+        &self,
+        bot_id: Option<&str>,
+        active_only: bool,
+    ) -> StorageResult<Vec<AutonomyGrantRecord>> {
+        let conn = self.lock_conn();
+        let sql = format!(
+            "SELECT {} FROM autonomy_grants
+             WHERE (?1 IS NULL OR bot_id = ?1) AND (?2 = 0 OR status = 'active')
+             ORDER BY granted_at DESC, id DESC",
+            Self::AUTONOMY_GRANT_COLS
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt
+            .query_map(params![bot_id, if active_only { 1 } else { 0 }], map_autonomy_grant_row)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    /// True iff an unexpired active grant exists for (bot, app).
+    pub fn has_active_autonomy_grant(
+        &self,
+        bot_id: &str,
+        app_id: &str,
+        now_ms: i64,
+    ) -> StorageResult<bool> {
+        let conn = self.lock_conn();
+        let count: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM autonomy_grants
+             WHERE bot_id = ?1 AND app_id = ?2 AND status = 'active'
+               AND (expires_at IS NULL OR expires_at > ?3)",
+            params![bot_id, app_id, now_ms],
+            |r| r.get(0),
+        )?;
+        Ok(count > 0)
     }
 
     const DREAMING_TRIAL_COLS: &'static str = "id, knowledge_id, app_id, status, ply, \
