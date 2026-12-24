@@ -1,3 +1,4 @@
+#![allow(dead_code)] // state-machine constructors are consumed by the Stage 3 weekly dreaming loop
 //! Adversarial offline "dreaming" court (HYPO-derived 3-ply protocol).
 //!
 //! A trial puts one contested knowledge entry on the stand and runs three plies:
@@ -397,6 +398,21 @@ impl DreamingTrial {
                 .and_then(|raw| serde_json::from_str(raw).ok()),
         })
     }
+}
+
+/// Counts trials by status for briefing surfaces (`(open, escalated, promoted, rejected)`).
+pub fn trial_status_counts(db: &CoreDb) -> (usize, usize, usize, usize) {
+    let count = |status: &str| {
+        db.list_dreaming_trials(Some(status), None, 1000)
+            .map(|rows| rows.len())
+            .unwrap_or(0)
+    };
+    (
+        count("open"),
+        count("escalated"),
+        count("promoted"),
+        count("rejected"),
+    )
 }
 
 /// Persists the full trial state. Inserts on first save, updates afterwards.

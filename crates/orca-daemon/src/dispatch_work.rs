@@ -1257,14 +1257,26 @@ fn build_briefing(
     if !state.ledger_dir.is_dir() {
         unchecked_paths.push("ledger_dir_missing".to_string());
     }
-    let total = pending_gates + queued_items + open_waivers + due_followups;
+    let (dream_open, dream_escalated, dream_promoted, dream_rejected) =
+        if anchor_kind == "dreaming" {
+            crate::dream_court::trial_status_counts(&state.core_db)
+        } else {
+            (0, 0, 0, 0)
+        };
+    let total = pending_gates + queued_items + open_waivers + due_followups + dream_escalated;
     let status = if total == 0 { "quiet" } else { "published" };
     let summary_md = if total == 0 {
         "[quiet] No pending gates, queued work, open waivers, or due follow-ups.".to_string()
     } else {
-        format!(
+        let mut md = format!(
             "## {anchor_kind} briefing ({date_key})\n- Pending decision gates: {pending_gates}\n- Queued work items: {queued_items}\n- Open waivers: {open_waivers}\n- Due follow-ups: {due_followups}"
-        )
+        );
+        if anchor_kind == "dreaming" {
+            md.push_str(&format!(
+                "\n- Dream trials: open={dream_open} escalated={dream_escalated} promoted={dream_promoted} rejected={dream_rejected}"
+            ));
+        }
+        md
     };
     let precheck_json = json!({
         "anchor_kind": anchor_kind,
@@ -1272,6 +1284,12 @@ fn build_briefing(
         "queued_work_items": queued_items,
         "open_waivers": open_waivers,
         "due_followups": due_followups,
+        "dream_trials": {
+            "open": dream_open,
+            "escalated": dream_escalated,
+            "promoted": dream_promoted,
+            "rejected": dream_rejected,
+        },
         "unchecked_paths": unchecked_paths,
     })
     .to_string();
