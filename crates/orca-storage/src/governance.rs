@@ -1028,6 +1028,27 @@ impl CoreDb {
         Ok(conn.query_row(&sql, params![id], map_knowledge_row)?)
     }
 
+    /// Increments `survived_challenge` after a knowledge entry survives a dream-court trial.
+    pub fn mark_knowledge_survived_challenge(
+        &self,
+        id: &str,
+        now_ms: i64,
+    ) -> StorageResult<KnowledgeEntryRecord> {
+        self.assert_active()?;
+        let conn = self.lock_conn();
+        let changed = conn.execute(
+            "UPDATE knowledge_entries
+               SET survived_challenge = survived_challenge + 1, updated_at = ?2
+             WHERE id = ?1",
+            params![id, now_ms],
+        )?;
+        if changed == 0 {
+            return Err(StorageError::NotFound(format!("knowledge_entry {id}")));
+        }
+        let sql = format!("SELECT {KNOWLEDGE_COLS} FROM knowledge_entries WHERE id = ?1");
+        Ok(conn.query_row(&sql, params![id], map_knowledge_row)?)
+    }
+
     const DREAMING_TRIAL_COLS: &'static str = "id, knowledge_id, app_id, status, ply, \
         hypothesis_json, attack_json, defense_json, verdict_json, quote_gate_ok, \
         minority_exception, regression_ref, created_at, updated_at";

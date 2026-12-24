@@ -23,6 +23,7 @@ use orca_storage::{
     WorkdayBriefingRecord, DEFAULT_WAIVER_TTL_MS,
 };
 use serde_json::{json, Value};
+use tracing::warn;
 use std::path::Path;
 use std::sync::Arc;
 use uuid::Uuid;
@@ -89,6 +90,10 @@ pub async fn try_handle_work_with_roots(
         "knowledge.list" => Some(handle_knowledge_list(state, &params)),
         "knowledge.promote" => Some(handle_knowledge_promote(state, &params)),
         "knowledge.retire" => Some(handle_knowledge_retire(state, &params)),
+        "knowledge.trial_list" => Some(handle_knowledge_trial_list(state, &params)),
+        "knowledge.trial_attack" => Some(handle_knowledge_trial_attack(state, &params)),
+        "knowledge.trial_defense" => Some(handle_knowledge_trial_defense(state, &params)),
+        "knowledge.trial_rule" => Some(handle_knowledge_trial_rule(state, &params)),
         "waiver.create" => Some(handle_waiver_create(state, &params)),
         "waiver.list" => Some(handle_waiver_list(state, &params)),
         "waiver.resolve" => Some(handle_waiver_resolve(state, &params)),
@@ -1347,6 +1352,22 @@ pub fn run_due_bot_schedules(state: &Arc<DaemonState>, now_ms: i64) -> usize {
                 "workday_wrapup" => "wrapup",
                 _ => "dreaming",
             };
+            if anchor_kind == "dreaming" {
+                match crate::dream_court::run_weekly_dreaming(&state.core_db, &date_key, now_ms) {
+                    Ok(report)
+                        if report.opened > 0
+                            || report.escalated > 0
+                            || report.skipped > 0 =>
+                    {
+                        warn!(
+                            "weekly dreaming pass: opened={} escalated={} skipped={}",
+                            report.opened, report.escalated, report.skipped
+                        );
+                    }
+                    Ok(_) => {}
+                    Err(err) => warn!("weekly dreaming pass failed: {err}"),
+                }
+            }
             let briefing = build_briefing(state, anchor_kind, &date_key, now_ms);
             let _ = state
                 .core_db
@@ -1611,6 +1632,183 @@ fn handle_knowledge_retire(
         now_ms,
     );
     serde_json::to_value(updated).map_err(internal)
+}
+
+fn load_trial_for_update(
+    state: &Arc<DaemonState>,
+    params: &Value,
+) -> Result<(orca_storage::DreamingTrialRecord, crate::dream_court::DreamingTrial), (i32, String)> {
+    let trial_id = req_str(params, "trial_id")?;
+    let rec = state
+        .core_db
+        .get_dreaming_trial(&trial_id)
+        .map_err(map_storage_err)?
+        .ok_or_else(|| (-32004, format!("dreaming_trial not found: {trial_id}")))?;
+    let trial = crate::dream_court::DreamingTrial::from_record(&rec)
+        .ok_or_else(|| (-32000, format!("dreaming_trial {trial_id} is corrupt")))?;
+    Ok((rec, trial))
+}
+
+fn handle_knowledge_trial_list(
+    state: &Arc<DaemonState>,
+    params: &Value,
+) -> Result<Value, (i32, String)> {
+    let status = params.get("status").and_then(Value::as_str);
+    let knowledge_id = params.get("knowledge_id").and_then(Value::as_str);
+    let limit = params.get("limit").and_then(Value::as_u64).unwrap_or(100) as u32;
+    let rows = state
+        .core_db
+        .list_dreaming_trials(status, knowledge_id, limit)
+        .map_err(map_storage_err)?;
+    Ok(json!({ "trials": rows }))
+}
+
+fn handle_knowledge_trial_attack(
+    state: &Arc<DaemonState>,
+    params: &Value,
+) -> Result<Value, (i32, String)> {
+    let (_, mut trial) = load_trial_for_update(state, params)?;
+    let attack = crate::dream_court::AttackPly {
+        counterexample_claim: req_str(params, "counterexample_claim")?,
+        quote: req_str(params, "quote")?,
+        evidence: req_str(params, "evidence")?,
+        context: opt_str(params, "context").unwrap_or_default(),
+    };
+    let landed = trial
+        .submit_attack(attack)
+        .map_err(|err| (-32003, err.to_string()))?
+        .is_some();
+    let now_ms = Utc::now().timestamp_millis();
+    let rec = crate::dream_court::save_trial(&state.core_db, &trial, now_ms)
+        .map_err(map_storage_err)?;
+    Ok(json!({ "trial": rec, "landed": landed }))
+}
+
+fn handle_knowledge_trial_defense(
+    state: &Arc<DaemonState>,
+    params: &Value,
+) -> Result<Value, (i32, String)> {
+    let (_, mut trial) = load_trial_for_update(state, params)?;
+    let kind = match req_str(params, "kind")?.as_str() {
+        "narrow" => crate::dream_court::DefenseKind::Narrow,
+        "rebut" => crate::dream_court::DefenseKind::Rebut,
+        other => return Err((-32602, format!("invalid defense kind: {other}"))),
+    };
+    let defense = crate::dream_court::DefensePly {
+        kind,
+        quote: req_str(params, "quote")?,
+        evidence: req_str(params, "evidence")?,
+        narrowing_condition: opt_str(params, "narrowing_condition"),
+    };
+    trial
+        .submit_defense(defense)
+        .map_err(|err| (-32003, err.to_string()))?;
+    let now_ms = Utc::now().timestamp_millis();
+    let rec = crate::dream_court::save_trial(&state.core_db, &trial, now_ms)
+        .map_err(map_storage_err)?;
+    Ok(json!({ "trial": rec }))
+}
+
+fn handle_knowledge_trial_rule(
+    state: &Arc<DaemonState>,
+    params: &Value,
+) -> Result<Value, (i32, String)> {
+    let (_, mut trial) = load_trial_for_update(state, params)?;
+    let verdict = trial
+        .rule()
+        .map_err(|err| (-32003, err.to_string()))?;
+    let now_ms = Utc::now().timestamp_millis();
+    let saved = crate::dream_court::save_trial(&state.core_db, &trial, now_ms)
+        .map_err(map_storage_err)?;
+    let mut outbox_id: Option<String> = None;
+    if let Some(entry) = state
+        .core_db
+        .get_knowledge_entry(&trial.knowledge_id)
+        .map_err(map_storage_err)?
+    {
+        use crate::dream_court::CourtOutcome;
+        match verdict.outcome {
+            CourtOutcome::Promote => {
+                state
+                    .core_db
+                    .mark_knowledge_survived_challenge(&entry.id, now_ms)
+                    .map_err(map_storage_err)?;
+            }
+            CourtOutcome::PromoteNarrowed => {
+                if let Some(clause) = &verdict.narrowing {
+                    let mut clauses = entry.narrowing_clauses.clone();
+                    if !clauses.iter().any(|c| c.condition == clause.condition) {
+                        clauses.push(clause.clone());
+                    }
+                    state
+                        .core_db
+                        .set_knowledge_skeleton(&entry.id, &entry.material_facts, &clauses, now_ms)
+                        .map_err(map_storage_err)?;
+                }
+                state
+                    .core_db
+                    .mark_knowledge_survived_challenge(&entry.id, now_ms)
+                    .map_err(map_storage_err)?;
+            }
+            CourtOutcome::Reject => {
+                let _ = state.core_db.record_knowledge_event(
+                    &entry.id,
+                    None,
+                    None,
+                    "harmed",
+                    Some(&saved.id),
+                    entry.scope_id.as_deref(),
+                    now_ms,
+                );
+                if verdict.minority_exception {
+                    let regression_ref = verdict.regression_ref.clone().unwrap_or_default();
+                    let id = format!("out-{}", Uuid::new_v4().simple());
+                    let claim = entry
+                        .material_facts
+                        .first()
+                        .map(|f| f.claim.clone())
+                        .unwrap_or_else(|| entry.title.clone());
+                    let outbox = state
+                        .core_db
+                        .insert_action_outbox(&NewActionOutboxInput {
+                            id: id.clone(),
+                            bot_id: "dreaming-court".into(),
+                            project_id: entry.scope_id.clone(),
+                            work_item_id: None,
+                            app_name: entry
+                                .scope_id
+                                .clone()
+                                .unwrap_or_else(|| "fleet".into()),
+                            target_type: "ledger_write".into(),
+                            target_ref: Some(regression_ref.clone()),
+                            title: format!("Codify dream regression lock {regression_ref}"),
+                            preview_md: format!(
+                                "Trial {} rejected knowledge `{}` ({}), but the hypothesis had gate-verified support.\n\nMinority claim: {}\n\nCodify this rejection as a regression lock before it is forgotten.",
+                                saved.id, entry.id, entry.title, claim
+                            ),
+                            payload_json: json!({
+                                "trial_id": saved.id,
+                                "knowledge_id": entry.id,
+                                "regression_ref": regression_ref,
+                                "verdict": verdict,
+                            })
+                            .to_string(),
+                            evidence_status: "verified".into(),
+                            likely_failure_point: None,
+                            now_ms,
+                        })
+                        .map_err(map_storage_err)?;
+                    outbox_id = Some(outbox.id);
+                }
+            }
+            CourtOutcome::Escalate => {}
+        }
+    }
+    Ok(json!({
+        "trial": saved,
+        "verdict": verdict,
+        "outbox_id": outbox_id,
+    }))
 }
 
 fn handle_waiver_create(state: &Arc<DaemonState>, params: &Value) -> Result<Value, (i32, String)> {
@@ -3614,5 +3812,260 @@ mod tests {
             .list_governance_events(Some("escape_hatch_triggered"), 10)
             .unwrap();
         assert_eq!(events.len(), 1);
+    }
+
+    fn seed_gate_and_entry(
+        state: &Arc<DaemonState>,
+        suffix: &str,
+        note: &str,
+        fact_quote: &str,
+        now: i64,
+    ) -> String {
+        let wi_id = format!("wi-dream-{suffix}");
+        state
+            .core_db
+            .enqueue_work_item(&EnqueueWorkItemInput {
+                id: wi_id.clone(),
+                app_id: "billing-api".into(),
+                app_kind: AppKind::Service,
+                owner_bot: BotId::App,
+                dedupe_key: format!("k-dream-{suffix}"),
+                title: format!("Tune retries {suffix}"),
+                priority: 10,
+                payload: json!({ "prompt": "tune retries" }),
+                now_ms: now,
+                lane: WorkLane::Ops,
+                campaign_id: None,
+                wave_id: None,
+                track: None,
+            })
+            .unwrap();
+        let gate_id = format!("gate-dream-{suffix}");
+        state
+            .core_db
+            .upsert_decision_gate(&DecisionGate {
+                id: gate_id.clone(),
+                work_item_id: wi_id.clone(),
+                app_id: "billing-api".into(),
+                owner_bot: BotId::App,
+                title: format!("Retry budget {suffix}"),
+                summary: DecisionSummary {
+                    headline: "Cap retries".into(),
+                    recommendation: "three".into(),
+                    rationale: "queue amplification".into(),
+                    risks: vec![],
+                    likely_failure_point: None,
+                    strongest_counter_argument: None,
+                },
+                options: vec![],
+                evidence: vec![],
+                verdict: Some(ReviewVerdict {
+                    decision: VerdictDecision::Approve,
+                    selected_option_id: None,
+                    note: Some(note.into()),
+                    pinned_comments: vec![],
+                    save_as_golden: false,
+                    decided_at: now,
+                }),
+                created_at: now,
+                updated_at: now,
+            })
+            .unwrap();
+        let kn_id = format!("kn-dream-{suffix}");
+        state
+            .core_db
+            .insert_knowledge_entry(&NewKnowledgeEntryInput {
+                id: kn_id.clone(),
+                scope: "app".into(),
+                scope_id: Some("billing-api".into()),
+                kind: "judgment".into(),
+                status: "active".into(),
+                trust_tier: "advisory".into(),
+                title: format!("Retry budget {suffix}"),
+                body: "prose rationale that should never be injected".into(),
+                applies_when: Some("app_id=billing-api".into()),
+                failure_boundary: None,
+                provenance_json: "{}".into(),
+                evidence_status: "verified".into(),
+                evidence_ref: Some(gate_id.clone()),
+                conflict_with: None,
+                manual_override: false,
+                expires_at: None,
+                now_ms: now,
+                source_file: None,
+                source_hash: None,
+                trigger_traits: vec![],
+                authority_level: "project_adr".into(),
+                superseded_by: None,
+                invalidates_when: None,
+                last_verified_at: Some(now),
+                material_facts: vec![MaterialFact::new(
+                    format!("Retry budget {suffix} is capped at three attempts"),
+                    fact_quote,
+                    format!("decision_gate:{gate_id}"),
+                )],
+                narrowing_clauses: Vec::new(),
+            })
+            .unwrap();
+        kn_id
+    }
+
+    #[tokio::test]
+    async fn dreaming_court_weekly_pass_and_three_ply_loop_through_rpcs() {
+        let dir = tempdir().unwrap();
+        let state = test_state(dir.path());
+        let config_root = dir.path().join("cfg");
+        let runs_root = dir.path().join("runs");
+        let evals_root = dir.path().join("evals");
+        let now = 1_000_000i64;
+        let note = "Retry budget must stay capped at three attempts per job to avoid queue amplification.";
+        let quote = "Retry budget must stay capped at three attempts per job";
+
+        // Entry A: will be rejected by a landed attack (minority exception -> ledger_write outbox).
+        let kn_a = seed_gate_and_entry(&state, "a", note, quote, now);
+        // Entry B: survives via narrowing.
+        let kn_b = seed_gate_and_entry(&state, "b", note, quote, now);
+
+        let report = crate::dream_court::run_weekly_dreaming(&state.core_db, "2026-12-24", now).unwrap();
+        assert_eq!(report.opened, 2);
+        assert_eq!(report.escalated, 0);
+        let trial_a = report.trial_ids[0].clone();
+        let trial_b = report.trial_ids[1].clone();
+
+        // A second pass must not re-open trials for the same entries.
+        let second = crate::dream_court::run_weekly_dreaming(&state.core_db, "2026-12-25", now).unwrap();
+        assert_eq!(second.opened, 0);
+
+        let listed = try_handle_work_with_roots(
+            &state,
+            "knowledge.trial_list",
+            json!({ "status": "open" }),
+            &config_root,
+            &runs_root,
+            &evals_root,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(listed["trials"].as_array().unwrap().len(), 2);
+
+        let atk_quote = "payment webhooks require five retry attempts before dead-lettering";
+        let atk_evidence = "Runbook payments: payment webhooks require five retry attempts before dead-lettering.";
+        let atk = try_handle_work_with_roots(
+            &state,
+            "knowledge.trial_attack",
+            json!({
+                "trial_id": trial_a,
+                "counterexample_claim": "payment webhooks need five retries",
+                "quote": atk_quote,
+                "evidence": atk_evidence,
+                "context": "app_id=prod-payments"
+            }),
+            &config_root,
+            &runs_root,
+            &evals_root,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(atk["landed"], true);
+
+        // Defense quote is not verbatim in its evidence -> fails the quote gate.
+        try_handle_work_with_roots(
+            &state,
+            "knowledge.trial_defense",
+            json!({
+                "trial_id": trial_a,
+                "kind": "rebut",
+                "quote": "retry budget is unlimited for every queue in production",
+                "evidence": atk_evidence
+            }),
+            &config_root,
+            &runs_root,
+            &evals_root,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let ruled_a = try_handle_work_with_roots(
+            &state,
+            "knowledge.trial_rule",
+            json!({ "trial_id": trial_a }),
+            &config_root,
+            &runs_root,
+            &evals_root,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(ruled_a["verdict"]["outcome"], "reject");
+        assert_eq!(ruled_a["verdict"]["minority_exception"], true);
+        let outbox_id = ruled_a["outbox_id"].as_str().expect("minority lock outbox").to_string();
+        let outbox = state.core_db.get_action_outbox(&outbox_id).unwrap().unwrap();
+        assert_eq!(outbox.target_type, "ledger_write");
+        assert_eq!(outbox.status, "pending");
+        assert_eq!(
+            outbox.target_ref.as_deref(),
+            ruled_a["verdict"]["regression_ref"].as_str()
+        );
+        let entry_a = state.core_db.get_knowledge_entry(&kn_a).unwrap().unwrap();
+        assert_eq!(entry_a.harmed_count, 1);
+        assert_eq!(entry_a.survived_challenge, 0);
+
+        // Entry B: landed attack + gated narrowing -> promoted with the clause persisted.
+        try_handle_work_with_roots(
+            &state,
+            "knowledge.trial_attack",
+            json!({
+                "trial_id": trial_b,
+                "counterexample_claim": "payment webhooks need five retries",
+                "quote": atk_quote,
+                "evidence": atk_evidence,
+                "context": "app_id=prod-payments"
+            }),
+            &config_root,
+            &runs_root,
+            &evals_root,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        try_handle_work_with_roots(
+            &state,
+            "knowledge.trial_defense",
+            json!({
+                "trial_id": trial_b,
+                "kind": "narrow",
+                "quote": atk_quote,
+                "evidence": atk_evidence,
+                "narrowing_condition": "app_id=prod-payments"
+            }),
+            &config_root,
+            &runs_root,
+            &evals_root,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let ruled_b = try_handle_work_with_roots(
+            &state,
+            "knowledge.trial_rule",
+            json!({ "trial_id": trial_b }),
+            &config_root,
+            &runs_root,
+            &evals_root,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(ruled_b["verdict"]["outcome"], "promote_narrowed");
+        let entry_b = state.core_db.get_knowledge_entry(&kn_b).unwrap().unwrap();
+        assert_eq!(entry_b.survived_challenge, 1);
+        assert_eq!(entry_b.narrowing_clauses.len(), 1);
+        assert_eq!(entry_b.narrowing_clauses[0].condition, "app_id=prod-payments");
+        assert_eq!(
+            entry_b.narrowing_clauses[0].evidence_ref.as_deref(),
+            Some(format!("dreaming_trial:{trial_b}").as_str())
+        );
     }
 }

@@ -1,4 +1,3 @@
-#![allow(dead_code)] // state-machine constructors are consumed by the Stage 3 weekly dreaming loop
 //! Adversarial offline "dreaming" court (HYPO-derived 3-ply protocol).
 //!
 //! A trial puts one contested knowledge entry on the stand and runs three plies:
@@ -12,9 +11,11 @@
 //! (`save_trial`) over the `dreaming_trials` cold table; the state machine itself never
 //! touches SQLite so it can be replayed and unit-tested deterministically.
 
+use orca_context::sanitize_inline_untrusted;
 use orca_protocol::{check_quote_gate, NarrowingClause, QuoteGateVerdict};
 use orca_storage::{CoreDb, DreamingTrialRecord, StorageResult};
 use serde::{Deserialize, Serialize};
+use uuid::Uuid;
 
 /// The claim under test, plus the verbatim evidence that currently supports it.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -66,16 +67,6 @@ pub enum CourtOutcome {
     /// Both sides hold gate-verified evidence (or the hypothesis itself is unverifiable);
     /// deterministic court cannot decide, escalate to replay/human.
     Escalate,
-}
-
-impl CourtOutcome {
-    pub fn as_status(self) -> &'static str {
-        match self {
-            CourtOutcome::Promote | CourtOutcome::PromoteNarrowed => "promoted",
-            CourtOutcome::Reject => "rejected",
-            CourtOutcome::Escalate => "escalated",
-        }
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -400,6 +391,122 @@ impl DreamingTrial {
     }
 }
 
+/// Maximum number of new trials opened by one weekly dreaming pass.
+pub const WEEKLY_DREAMING_TRIAL_BUDGET: usize = 3;
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DreamingPassReport {
+    /// Contested entries examined this pass.
+    pub considered: usize,
+    /// Trials opened (hypothesis support verified by the quote gate, awaiting attack).
+    pub opened: usize,
+    /// Entries escalated immediately because their support quote failed the quote gate.
+    pub escalated: usize,
+    /// Entries skipped because no evidence text could be resolved for their evidence_ref.
+    pub skipped: usize,
+    pub trial_ids: Vec<String>,
+}
+
+/// Resolves the verbatim evidence text behind a `MaterialFact.evidence_ref`.
+///
+/// Only refs the daemon can resolve deterministically are supported today:
+/// `decision_gate:<gate_id>` rebuilds the gate's human-authored text (title, summary,
+/// verdict note — raw and sanitized). Unknown refs return `None` so the pass skips the
+/// entry instead of fabricating evidence.
+pub fn resolve_hypothesis_evidence(db: &CoreDb, evidence_ref: &str) -> Option<String> {
+    let gate_id = evidence_ref.strip_prefix("decision_gate:")?;
+    let gate = db.get_decision_gate(gate_id).ok().flatten()?;
+    let mut parts = vec![
+        gate.title.clone(),
+        gate.summary.headline.clone(),
+        gate.summary.recommendation.clone(),
+        gate.summary.rationale.clone(),
+    ];
+    if let Some(verdict) = &gate.verdict {
+        if let Some(note) = &verdict.note {
+            parts.push(note.clone());
+            let sanitized = sanitize_inline_untrusted(note, 240);
+            if sanitized != *note {
+                parts.push(sanitized);
+            }
+        }
+    }
+    Some(parts.join("\n"))
+}
+
+/// One weekly dreaming pass: opens a trial for each contested knowledge entry (active,
+/// never survived a challenge, has a typed skeleton) that does not already have a trial.
+///
+/// The hypothesis quote is gate-checked against the resolved evidence text:
+/// - pass  -> trial is persisted `open` at ply 0 (an attack can now be submitted)
+/// - fail  -> trial is persisted `escalated` with an `Escalate` verdict (quote_gate_ok=false)
+/// - no resolvable evidence -> entry is skipped, nothing is persisted
+pub fn run_weekly_dreaming(
+    db: &CoreDb,
+    date_key: &str,
+    now_ms: i64,
+) -> orca_storage::StorageResult<DreamingPassReport> {
+    let mut report = DreamingPassReport::default();
+    let existing: std::collections::HashSet<String> = db
+        .list_dreaming_trials(None, None, 1000)?
+        .into_iter()
+        .filter(|t| t.status != "inconclusive")
+        .map(|t| t.knowledge_id)
+        .collect();
+    let entries = db.list_knowledge_entries(None, None, Some("active"), 500)?;
+    for entry in entries {
+        if report.opened + report.escalated >= WEEKLY_DREAMING_TRIAL_BUDGET {
+            break;
+        }
+        if entry.survived_challenge > 0 || entry.material_facts.is_empty() {
+            continue;
+        }
+        if existing.contains(&entry.id) {
+            continue;
+        }
+        report.considered += 1;
+        let fact = &entry.material_facts[0];
+        let Some(evidence) = resolve_hypothesis_evidence(db, &fact.evidence_ref) else {
+            report.skipped += 1;
+            continue;
+        };
+        let hypothesis = Hypothesis {
+            claim: fact.claim.clone(),
+            support_quote: fact.quote.clone(),
+            support_evidence: evidence,
+        };
+        let trial_id = format!("dt-{date_key}-{}", &Uuid::new_v4().simple().to_string()[..8]);
+        let mut trial = DreamingTrial::open(
+            trial_id.clone(),
+            entry.id.clone(),
+            entry.scope_id.clone(),
+            hypothesis,
+        );
+        let gate_ok = check_quote_gate(&fact.quote, &[trial.hypothesis.support_evidence.as_str()])
+            == QuoteGateVerdict::Pass;
+        if gate_ok {
+            save_trial(db, &trial, now_ms)?;
+            report.opened += 1;
+        } else {
+            trial.status = TrialStatus::Inconclusive;
+            trial.ply = 3;
+            trial.verdict = Some(CourtVerdict {
+                outcome: CourtOutcome::Escalate,
+                quote_gate_ok: false,
+                minority_exception: false,
+                narrowing: None,
+                regression_ref: None,
+                rationale:
+                    "hypothesis support quote failed the quote gate during weekly dreaming".into(),
+            });
+            save_trial(db, &trial, now_ms)?;
+            report.escalated += 1;
+        }
+        report.trial_ids.push(trial_id);
+    }
+    Ok(report)
+}
+
 /// Counts trials by status for briefing surfaces (`(open, escalated, promoted, rejected)`).
 pub fn trial_status_counts(db: &CoreDb) -> (usize, usize, usize, usize) {
     let count = |status: &str| {
@@ -644,5 +751,121 @@ mod tests {
         let promoted = db.list_dreaming_trials(Some("promoted"), None, 10).unwrap();
         assert_eq!(promoted.len(), 1);
         assert_eq!(promoted[0].id, "trial-1");
+    }
+
+    #[test]
+    fn weekly_pass_escalates_unverifiable_hypothesis_and_skips_unresolvable_ref() {
+        use orca_protocol::{
+            AppKind, BotId, DecisionGate, DecisionSummary, ReviewVerdict, VerdictDecision, WorkLane,
+        };
+        use orca_storage::{EnqueueWorkItemInput, NewKnowledgeEntryInput};
+
+        let db = CoreDb::open_in_memory().unwrap();
+        let now = 5_000i64;
+        db.enqueue_work_item(&EnqueueWorkItemInput {
+            id: "wi-d-1".into(),
+            app_id: "billing".into(),
+            app_kind: AppKind::Service,
+            owner_bot: BotId::App,
+            dedupe_key: "k-d-1".into(),
+            title: "Tune retries".into(),
+            priority: 10,
+            payload: serde_json::json!({ "prompt": "tune retries" }),
+            now_ms: now,
+            lane: WorkLane::Ops,
+            campaign_id: None,
+            wave_id: None,
+            track: None,
+        })
+        .unwrap();
+        db.upsert_decision_gate(&DecisionGate {
+            id: "gate-d-1".into(),
+            work_item_id: "wi-d-1".into(),
+            app_id: "billing".into(),
+            owner_bot: BotId::App,
+            title: "Retry budget".into(),
+            summary: DecisionSummary {
+                headline: "Cap retries".into(),
+                recommendation: "three".into(),
+                rationale: "queue".into(),
+                risks: vec![],
+                likely_failure_point: None,
+                strongest_counter_argument: None,
+            },
+            options: vec![],
+            evidence: vec![],
+            verdict: Some(ReviewVerdict {
+                decision: VerdictDecision::Approve,
+                selected_option_id: None,
+                note: Some("Retry budget must stay capped at three attempts per job.".into()),
+                pinned_comments: vec![],
+                save_as_golden: false,
+                decided_at: now,
+            }),
+            created_at: now,
+            updated_at: now,
+        })
+        .unwrap();
+        let make = |id: &str, quote: &str, eref: &str| {
+            db.insert_knowledge_entry(&NewKnowledgeEntryInput {
+                id: id.into(),
+                scope: "app".into(),
+                scope_id: Some("billing".into()),
+                kind: "judgment".into(),
+                status: "active".into(),
+                trust_tier: "advisory".into(),
+                title: "Retry budget".into(),
+                body: "prose".into(),
+                applies_when: None,
+                failure_boundary: None,
+                provenance_json: "{}".into(),
+                evidence_status: "verified".into(),
+                evidence_ref: None,
+                conflict_with: None,
+                manual_override: false,
+                expires_at: None,
+                now_ms: now,
+                source_file: None,
+                source_hash: None,
+                trigger_traits: vec![],
+                authority_level: "project_adr".into(),
+                superseded_by: None,
+                invalidates_when: None,
+                last_verified_at: None,
+                material_facts: vec![orca_protocol::MaterialFact::new(
+                    "Retry budget is capped",
+                    quote,
+                    eref,
+                )],
+                narrowing_clauses: vec![],
+            })
+            .unwrap();
+        };
+        // Fabricated support quote against a real gate -> escalated.
+        make("kn-bad", "Retry budget is capped at nine attempts per job", "decision_gate:gate-d-1");
+        // Unknown evidence ref -> skipped, nothing persisted.
+        make("kn-unresolvable", "Retry budget must stay capped at three attempts per job", "artifact:missing");
+        // Valid support -> opened.
+        make("kn-good", "Retry budget must stay capped at three attempts per job", "decision_gate:gate-d-1");
+
+        let report = run_weekly_dreaming(&db, "2026-12-24", now).unwrap();
+        assert_eq!(report.opened, 1);
+        assert_eq!(report.escalated, 1);
+        assert_eq!(report.skipped, 1);
+        assert_eq!(report.considered, 3);
+
+        let escalated = db
+            .list_dreaming_trials(Some("inconclusive"), None, 10)
+            .unwrap();
+        assert_eq!(escalated.len(), 1);
+        assert_eq!(escalated[0].knowledge_id, "kn-bad");
+        assert!(!escalated[0].quote_gate_ok);
+        let open = db.list_dreaming_trials(Some("open"), None, 10).unwrap();
+        assert_eq!(open.len(), 1);
+        assert_eq!(open[0].knowledge_id, "kn-good");
+        assert!(db
+            .list_dreaming_trials(None, Some("kn-unresolvable"), 10)
+            .unwrap()
+            .is_empty());
     }
 }
