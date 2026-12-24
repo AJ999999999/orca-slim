@@ -9,6 +9,7 @@ mod dream_court;
 mod eval_toolchain;
 mod events;
 mod ledger;
+mod memory_lifecycle;
 mod scheduler_loop;
 mod server;
 mod stc;

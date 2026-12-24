@@ -1129,6 +1129,27 @@ async fn run_claimed_work_item_inner(
         (out, None)
     };
 
+    // Record `used` for every impressed entry the writer explicitly cited (id appears in output).
+    if let Ok(citations) = state
+        .core_db
+        .list_knowledge_citations_for_work_item(&item.id)
+    {
+        let used_ts = Utc::now().timestamp_millis();
+        for (knowledge_id, event) in citations {
+            if event == "impressed" && writer_out.text.contains(&knowledge_id) {
+                let _ = state.core_db.record_knowledge_event(
+                    &knowledge_id,
+                    Some(&item.id),
+                    Some(&writer_session_id),
+                    "used",
+                    None,
+                    Some(&item.app_id),
+                    used_ts,
+                );
+            }
+        }
+    }
+
     // 2. Executing -> EvalRunning
     let eval_ts = Utc::now().timestamp_millis();
     let item = state
@@ -2744,5 +2765,62 @@ review_pipeline:
             std::fs::read_to_string(runs_root.join("wi-cache-2/eval_report.json")).unwrap();
         assert!(eval_json.contains("served from result cache"));
         assert!(runs_root.join("wi-cache-2/review.html").is_file());
+    }
+
+    #[tokio::test]
+    async fn executor_records_used_when_writer_cites_an_impressed_entry() {
+        let dir = tempdir().unwrap();
+        let config_root = dir.path().join("cfg");
+        let runs_root = dir.path().join("runs");
+        std::fs::create_dir_all(&config_root).unwrap();
+        let state = setup_state(dir.path());
+
+        seed_knowledge(
+            &state,
+            "kn-used-1",
+            "global",
+            None,
+            "Invoice rounding",
+            "Use HALF_EVEN for invoice rounding",
+            None,
+        );
+        state
+            .core_db
+            .enqueue_work_item(&EnqueueWorkItemInput {
+                id: "wi-used-1".into(),
+                app_id: "billing-api".into(),
+                app_kind: AppKind::Service,
+                owner_bot: BotId::App,
+                dedupe_key: "k-used-1".into(),
+                title: "Fix invoice rounding".into(),
+                priority: 10,
+                payload: json!({ "prompt": "Check invoice rounding behavior." }),
+                now_ms: 1000,
+                lane: WorkLane::Ops,
+                campaign_id: None,
+                wave_id: None,
+                track: None,
+            })
+            .unwrap();
+
+        let runner = Arc::new(FakeRunner {
+            seen_requests: StdMutex::new(vec![]),
+            writer_reply: "Applied HALF_EVEN per [kn-used-1].".into(),
+            critic_reply: r#"{"summary":"ok","wrong_count":0,"doubtful_count":0,"claims":[]}"#.into(),
+        });
+        assert_eq!(
+            drain_queued_work_items(&state, runner.clone() as Arc<dyn WorkAgentRunner>, &config_root, &runs_root).await,
+            1
+        );
+
+        let entry = state.core_db.get_knowledge_entry("kn-used-1").unwrap().unwrap();
+        assert_eq!(entry.impression_count, 1);
+        assert_eq!(entry.used_count, 1);
+        assert_eq!(entry.helped_count, 0);
+        let citations = state
+            .core_db
+            .list_knowledge_citations_for_work_item("wi-used-1")
+            .unwrap();
+        assert!(citations.iter().any(|(id, ev)| id == "kn-used-1" && ev == "used"));
     }
 }

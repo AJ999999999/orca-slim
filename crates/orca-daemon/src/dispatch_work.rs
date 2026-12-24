@@ -94,6 +94,7 @@ pub async fn try_handle_work_with_roots(
         "knowledge.trial_attack" => Some(handle_knowledge_trial_attack(state, &params)),
         "knowledge.trial_defense" => Some(handle_knowledge_trial_defense(state, &params)),
         "knowledge.trial_rule" => Some(handle_knowledge_trial_rule(state, &params)),
+        "knowledge.lifecycle_evaluate" => Some(handle_knowledge_lifecycle_evaluate(state)),
         "waiver.create" => Some(handle_waiver_create(state, &params)),
         "waiver.list" => Some(handle_waiver_list(state, &params)),
         "waiver.resolve" => Some(handle_waiver_resolve(state, &params)),
@@ -604,6 +605,33 @@ fn handle_verdict_submit(
             now_ms,
         })
         .map_err(map_storage_err)?;
+
+    // 3b. Outcome instrumentation: entries the writer actually used inherit the human verdict.
+    if let Ok(citations) = state
+        .core_db
+        .list_knowledge_citations_for_work_item(&work_item.id)
+    {
+        let outcome_event = match verdict.decision {
+            VerdictDecision::Approve | VerdictDecision::ApproveWithNote => Some("helped"),
+            VerdictDecision::RequestChanges | VerdictDecision::Reject => Some("harmed"),
+            VerdictDecision::Skip => None,
+        };
+        if let Some(event) = outcome_event {
+            for (knowledge_id, cited_event) in citations {
+                if cited_event == "used" {
+                    let _ = state.core_db.record_knowledge_event(
+                        &knowledge_id,
+                        Some(&work_item.id),
+                        None,
+                        event,
+                        Some(&updated_gate.id),
+                        Some(&work_item.app_id),
+                        now_ms,
+                    );
+                }
+            }
+        }
+    }
 
     // 4. Stage judgment as an advisory candidate in CoreDb (never mutate TrustedKernel MEMORY.md directly)
     let safe_note_mem = sanitize_inline_untrusted(verdict.note.as_deref().unwrap_or(""), 240);
@@ -1353,6 +1381,23 @@ pub fn run_due_bot_schedules(state: &Arc<DaemonState>, now_ms: i64) -> usize {
                 _ => "dreaming",
             };
             if anchor_kind == "dreaming" {
+                match crate::memory_lifecycle::evaluate(&state.core_db, now_ms) {
+                    Ok(report)
+                        if !report.promoted.is_empty()
+                            || !report.retired_falsified.is_empty()
+                            || !report.retired_stale.is_empty() =>
+                    {
+                        warn!(
+                            "memory lifecycle: promoted={} retired_falsified={} retired_stale={} skipped_manual={}",
+                            report.promoted.len(),
+                            report.retired_falsified.len(),
+                            report.retired_stale.len(),
+                            report.skipped_manual_override
+                        );
+                    }
+                    Ok(_) => {}
+                    Err(err) => warn!("memory lifecycle pass failed: {err}"),
+                }
                 match crate::dream_court::run_weekly_dreaming(&state.core_db, &date_key, now_ms) {
                     Ok(report)
                         if report.opened > 0
@@ -1632,6 +1677,15 @@ fn handle_knowledge_retire(
         now_ms,
     );
     serde_json::to_value(updated).map_err(internal)
+}
+
+fn handle_knowledge_lifecycle_evaluate(
+    state: &Arc<DaemonState>,
+) -> Result<Value, (i32, String)> {
+    let now_ms = Utc::now().timestamp_millis();
+    let report = crate::memory_lifecycle::evaluate(&state.core_db, now_ms)
+        .map_err(map_storage_err)?;
+    serde_json::to_value(report).map_err(internal)
 }
 
 fn load_trial_for_update(
@@ -4066,6 +4120,147 @@ mod tests {
         assert_eq!(
             entry_b.narrowing_clauses[0].evidence_ref.as_deref(),
             Some(format!("dreaming_trial:{trial_b}").as_str())
+        );
+    }
+
+    fn seed_used_knowledge(state: &Arc<DaemonState>, kn_id: &str, wi_id: &str) {
+        state
+            .core_db
+            .insert_knowledge_entry(&NewKnowledgeEntryInput {
+                id: kn_id.into(),
+                scope: "app".into(),
+                scope_id: Some("sample-app".into()),
+                kind: "pattern".into(),
+                status: "active".into(),
+                trust_tier: "advisory".into(),
+                title: format!("rule {kn_id}"),
+                body: "body".into(),
+                applies_when: None,
+                failure_boundary: None,
+                provenance_json: "{}".into(),
+                evidence_status: "verified".into(),
+                evidence_ref: None,
+                conflict_with: None,
+                manual_override: false,
+                expires_at: None,
+                now_ms: 1_000,
+                source_file: None,
+                source_hash: None,
+                trigger_traits: vec![],
+                authority_level: "project_adr".into(),
+                superseded_by: None,
+                invalidates_when: None,
+                last_verified_at: None,
+                material_facts: vec![],
+                narrowing_clauses: vec![],
+            })
+            .unwrap();
+        state
+            .core_db
+            .record_knowledge_event(kn_id, Some(wi_id), None, "impressed", None, None, 1_000)
+            .unwrap();
+        state
+            .core_db
+            .record_knowledge_event(kn_id, Some(wi_id), None, "used", None, None, 1_000)
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn verdict_submit_marks_used_knowledge_helped_or_harmed() {
+        let dir = tempdir().unwrap();
+        let state = test_state(dir.path());
+        let config_root = dir.path().join("config");
+        let runs_root = dir.path().join("runs");
+        let evals_root = dir.path().join("evals");
+
+        // Approved work -> helped
+        seed_review_ready_item(&state, &runs_root, "wi-vk-1", "gate-vk-1");
+        seed_used_knowledge(&state, "kn-outcome-helped", "wi-vk-1");
+        try_handle_work_with_roots(
+            &state,
+            "verdict.submit",
+            json!({
+                "gate_id": "gate-vk-1",
+                "decision": "approve",
+                "selected_option_id": "approve",
+                "note": "good",
+                "pinned_comments": [],
+                "save_as_golden": false
+            }),
+            &config_root,
+            &runs_root,
+            &evals_root,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let helped = state
+            .core_db
+            .get_knowledge_entry("kn-outcome-helped")
+            .unwrap()
+            .unwrap();
+        assert_eq!(helped.helped_count, 1);
+        assert_eq!(helped.harmed_count, 0);
+
+        // Rejected work -> harmed
+        seed_review_ready_item(&state, &runs_root, "wi-vk-2", "gate-vk-2");
+        seed_used_knowledge(&state, "kn-outcome-harmed", "wi-vk-2");
+        try_handle_work_with_roots(
+            &state,
+            "verdict.submit",
+            json!({
+                "gate_id": "gate-vk-2",
+                "decision": "request_changes",
+                "selected_option_id": "request_changes",
+                "note": "wrong approach",
+                "pinned_comments": [],
+                "save_as_golden": false
+            }),
+            &config_root,
+            &runs_root,
+            &evals_root,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let harmed = state
+            .core_db
+            .get_knowledge_entry("kn-outcome-harmed")
+            .unwrap()
+            .unwrap();
+        assert_eq!(harmed.harmed_count, 1);
+        assert_eq!(harmed.helped_count, 0);
+
+        // Lifecycle RPC: the falsified entry is retired, the helped one survives.
+        let report = try_handle_work_with_roots(
+            &state,
+            "knowledge.lifecycle_evaluate",
+            json!({}),
+            &config_root,
+            &runs_root,
+            &evals_root,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(report["retired_falsified"], json!(["kn-outcome-harmed"]));
+        assert_eq!(
+            state
+                .core_db
+                .get_knowledge_entry("kn-outcome-harmed")
+                .unwrap()
+                .unwrap()
+                .status,
+            "retired"
+        );
+        assert_eq!(
+            state
+                .core_db
+                .get_knowledge_entry("kn-outcome-helped")
+                .unwrap()
+                .unwrap()
+                .status,
+            "active"
         );
     }
 }
