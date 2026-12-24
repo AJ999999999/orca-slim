@@ -13,6 +13,7 @@ mod ledger;
 mod memory_lifecycle;
 mod scheduler_loop;
 mod server;
+mod solver;
 mod stc;
 mod watchers;
 mod work_engine;

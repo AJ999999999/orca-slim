@@ -1087,23 +1087,61 @@ async fn run_claimed_work_item_inner(
         .map_err(|e| e.to_string())?;
     emit_work_item_changed(state, &item, None);
 
+    // Deterministic solver tier: a work item that declares a known `payload.solver` kind is
+    // solved in-process, bypassing both the writer and critic LLM turns. Unknown or failing
+    // solvers fall back to the normal LLM pipeline.
+    let solver_outcome = match crate::solver::select(&item) {
+        Some(spec) => match crate::solver::solve(&spec, &item, &cwd) {
+            Ok(outcome) => Some(outcome),
+            Err(err) => {
+                warn!(
+                    "deterministic solver {} failed for {}: {err}; falling back to LLM turns",
+                    spec.kind, item.id
+                );
+                None
+            }
+        },
+        None => {
+            if let Some(declared) = crate::solver::declared_solver_kind(&item) {
+                warn!(
+                    "work item {} declares unknown solver '{declared}'; falling back to LLM turns",
+                    item.id
+                );
+            }
+            None
+        }
+    };
+
     // Content-addressed result cache: only critic-verified (wrong_count == 0) results are
     // cached, and the key covers dedupe key, payload, kernels, model and contract version.
+    // Solver outputs are cheap and deterministic, so they neither read nor pollute the cache.
     let cache_key = compute_result_cache_key(&item, writer_model.as_deref());
     let writer_model_id = writer_model.clone();
-    let cached_entry = state
-        .core_db
-        .get_result_cache(&cache_key)
-        .ok()
-        .flatten()
-        .filter(|entry| {
-            serde_json::from_str::<CriticReport>(&entry.critic_report_json)
-                .map(|report| report.wrong_count == 0)
-                .unwrap_or(false)
-        });
+    let cached_entry = if solver_outcome.is_some() {
+        None
+    } else {
+        state
+            .core_db
+            .get_result_cache(&cache_key)
+            .ok()
+            .flatten()
+            .filter(|entry| {
+                serde_json::from_str::<CriticReport>(&entry.critic_report_json)
+                    .map(|report| report.wrong_count == 0)
+                    .unwrap_or(false)
+            })
+    };
 
     let writer_session_id = format!("wi-writer-{}", Uuid::new_v4().simple());
-    let (writer_out, cached_critic) = if let Some(entry) = cached_entry {
+    let (writer_out, cached_critic) = if let Some(solver) = &solver_outcome {
+        (
+            AgentTurnOutput {
+                text: solver.output.clone(),
+                duration_ms: 0,
+            },
+            None,
+        )
+    } else if let Some(entry) = cached_entry {
         let _ = state
             .core_db
             .touch_result_cache(&cache_key, Utc::now().timestamp_millis());
@@ -1189,7 +1227,12 @@ async fn run_claimed_work_item_inner(
         EvalCheck {
             name: "writer_turn_completed".into(),
             passed: true,
-            detail: Some(if cached_critic.is_some() {
+            detail: Some(if let Some(solver) = &solver_outcome {
+                format!(
+                    "writer turn bypassed by deterministic solver {} v{}",
+                    solver.kind, solver.version
+                )
+            } else if cached_critic.is_some() {
                 format!("writer output served from result cache ({cache_key})")
             } else {
                 "writer ACP turn completed without transport error".into()
@@ -1210,6 +1253,18 @@ async fn run_claimed_work_item_inner(
         },
     ];
     checks.push(crate::eval_toolchain::run_test_tampering_check(&cwd));
+    if let Some(solver) = &solver_outcome {
+        checks.push(EvalCheck {
+            name: "solver_verified".into(),
+            passed: true,
+            detail: Some(format!(
+                "deterministic solver {} v{} produced output (sha256 {})",
+                solver.kind, solver.version, solver.output_sha256
+            )),
+            duration_ms: 0,
+            evidence_status: "verified".into(),
+        });
+    }
     checks.push(crate::eval_toolchain::run_unsolicited_md_check(
         &cwd,
         &state.ledger_dir,
@@ -1333,7 +1388,22 @@ async fn run_claimed_work_item_inner(
     let critic_instructions = compile_prompt_ir(&critic_blocks);
     let critic_session_id = format!("wi-critic-{}", Uuid::new_v4().simple());
     let done_ts = Utc::now().timestamp_millis();
-    let critic_report = if let Some(entry) = &cached_critic {
+    let critic_report = if let Some(solver) = &solver_outcome {
+        // Deterministic output: verified by construction, no LLM critic turn required.
+        CriticReport {
+            work_item_id: item.id.clone(),
+            writer_session_id: writer_session_id.clone(),
+            critic_session_id: format!("solver-{}", solver.kind),
+            claims: solver.claims.clone(),
+            wrong_count: 0,
+            doubtful_count: 0,
+            summary: format!(
+                "Deterministic solver {} v{} verified output by construction (sha256 {}); no LLM critic turn required.",
+                solver.kind, solver.version, solver.output_sha256
+            ),
+            created_at: done_ts,
+        }
+    } else if let Some(entry) = &cached_critic {
         let mut report: CriticReport = serde_json::from_str(&entry.critic_report_json)
             .map_err(|e| format!("cached critic report is corrupt: {e}"))?;
         report.work_item_id = item.id.clone();
@@ -1367,7 +1437,7 @@ async fn run_claimed_work_item_inner(
         )
     };
     // Store critic-verified results so identical inputs never pay for writer+critic again.
-    if cached_critic.is_none() && critic_report.wrong_count == 0 {
+    if cached_critic.is_none() && solver_outcome.is_none() && critic_report.wrong_count == 0 {
         if let Ok(report_json) = serde_json::to_string(&critic_report) {
             let _ = state.core_db.put_result_cache(
                 &cache_key,
@@ -2888,5 +2958,134 @@ review_pipeline:
         assert_eq!(seen.len(), 4);
         assert_eq!(seen[2].permission_mode, PermissionMode::Auto);
         assert_eq!(seen[3].permission_mode, PermissionMode::Ask);
+    }
+
+    #[tokio::test]
+    async fn executor_runs_declared_deterministic_solver_without_agent_turns() {
+        let dir = tempdir().unwrap();
+        let config_root = dir.path().join("cfg");
+        let runs_root = dir.path().join("runs");
+        std::fs::create_dir_all(&config_root).unwrap();
+        let state = setup_state(dir.path());
+        std::fs::write(dir.path().join("a.txt"), "hello").unwrap();
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
+        std::fs::write(dir.path().join("src/lib.rs"), "pub fn x() {}").unwrap();
+        std::fs::create_dir_all(dir.path().join("node_modules/pkg")).unwrap();
+        std::fs::write(dir.path().join("node_modules/pkg/index.js"), "ignored").unwrap();
+
+        state
+            .core_db
+            .enqueue_work_item(&EnqueueWorkItemInput {
+                id: "wi-solver-1".into(),
+                app_id: "billing-api".into(),
+                app_kind: AppKind::Service,
+                owner_bot: BotId::App,
+                dedupe_key: "k-solver-1".into(),
+                title: "Inventory the repository".into(),
+                priority: 10,
+                payload: json!({
+                    "solver": { "kind": "file_inventory", "params": { "root": "." } },
+                    "prompt": "List repository files."
+                }),
+                now_ms: 1000,
+                lane: WorkLane::Ops,
+                campaign_id: None,
+                wave_id: None,
+                track: None,
+            })
+            .unwrap();
+
+        let runner = Arc::new(FakeRunner {
+            seen_requests: StdMutex::new(vec![]),
+            writer_reply: "SHOULD_NOT_BE_USED".into(),
+            critic_reply: r#"{"summary":"bad","wrong_count":1,"doubtful_count":0,"claims":[]}"#.into(),
+        });
+        assert_eq!(
+            drain_queued_work_items(
+                &state,
+                runner.clone() as Arc<dyn WorkAgentRunner>,
+                &config_root,
+                &runs_root
+            )
+            .await,
+            1
+        );
+        assert!(
+            runner.seen_requests.lock().unwrap().is_empty(),
+            "deterministic solver tier must bypass writer and critic turns"
+        );
+
+        let item = state.core_db.get_work_item("wi-solver-1").unwrap().unwrap();
+        assert_eq!(item.state, WorkItemState::ReviewReady);
+        let eval_json =
+            std::fs::read_to_string(runs_root.join("wi-solver-1/eval_report.json")).unwrap();
+        assert!(eval_json.contains("solver_verified"));
+        assert!(eval_json.contains("bypassed by deterministic solver file_inventory"));
+        let critic_json =
+            std::fs::read_to_string(runs_root.join("wi-solver-1/critic_report.json")).unwrap();
+        assert!(critic_json.contains("Deterministic solver file_inventory"));
+        let html = std::fs::read_to_string(runs_root.join("wi-solver-1/review.html")).unwrap();
+        assert!(html.contains("Files: 2"));
+        assert!(html.contains("src/lib.rs (13 bytes)"));
+        assert!(!html.contains("node_modules"));
+        assert!(runs_root.join("wi-solver-1/decision-gate.json").is_file());
+
+        // Solver output is cheap and deterministic: it must not pollute the LLM result cache.
+        let key = compute_result_cache_key(&item, item.model_id.as_deref());
+        assert!(state.core_db.get_result_cache(&key).unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn executor_falls_back_to_llm_when_solver_kind_is_unknown() {
+        let dir = tempdir().unwrap();
+        let config_root = dir.path().join("cfg");
+        let runs_root = dir.path().join("runs");
+        std::fs::create_dir_all(&config_root).unwrap();
+        let state = setup_state(dir.path());
+
+        state
+            .core_db
+            .enqueue_work_item(&EnqueueWorkItemInput {
+                id: "wi-solver-unknown".into(),
+                app_id: "billing-api".into(),
+                app_kind: AppKind::Service,
+                owner_bot: BotId::App,
+                dedupe_key: "k-solver-unknown".into(),
+                title: "Unknown solver falls back".into(),
+                priority: 10,
+                payload: json!({ "solver": "does_not_exist", "prompt": "Do the task." }),
+                now_ms: 1000,
+                lane: WorkLane::Ops,
+                campaign_id: None,
+                wave_id: None,
+                track: None,
+            })
+            .unwrap();
+
+        let runner = Arc::new(FakeRunner {
+            seen_requests: StdMutex::new(vec![]),
+            writer_reply: "LLM writer handled it.".into(),
+            critic_reply: r#"{"summary":"ok","wrong_count":0,"doubtful_count":0,"claims":[]}"#.into(),
+        });
+        assert_eq!(
+            drain_queued_work_items(
+                &state,
+                runner.clone() as Arc<dyn WorkAgentRunner>,
+                &config_root,
+                &runs_root
+            )
+            .await,
+            1
+        );
+        assert_eq!(runner.seen_requests.lock().unwrap().len(), 2);
+        let item = state
+            .core_db
+            .get_work_item("wi-solver-unknown")
+            .unwrap()
+            .unwrap();
+        assert_eq!(item.state, WorkItemState::ReviewReady);
+        let eval_json =
+            std::fs::read_to_string(runs_root.join("wi-solver-unknown/eval_report.json")).unwrap();
+        assert!(!eval_json.contains("solver_verified"));
     }
 }
