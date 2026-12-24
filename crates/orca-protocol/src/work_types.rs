@@ -353,6 +353,16 @@ pub struct WorkItem {
     pub gate_digest: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pack_digest: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kernel_soul_sha: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kernel_memory_sha: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kernel_card_sha: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub contract_version: Option<i64>,
     pub created_at: i64,
     pub updated_at: i64,
 }

@@ -29,6 +29,11 @@ CREATE TABLE IF NOT EXISTS work_items (
   critic_digest TEXT,
   gate_digest TEXT,
   pack_digest TEXT,
+  kernel_soul_sha TEXT,
+  kernel_memory_sha TEXT,
+  kernel_card_sha TEXT,
+  model_id TEXT,
+  contract_version INTEGER,
   created_at INTEGER NOT NULL,
   updated_at INTEGER NOT NULL
 );
@@ -91,6 +96,29 @@ pub fn migrate_work_items_ontology(conn: &rusqlite::Connection) -> StorageResult
         ("campaign_id", "ALTER TABLE work_items ADD COLUMN campaign_id TEXT"),
         ("wave_id", "ALTER TABLE work_items ADD COLUMN wave_id TEXT"),
         ("track", "ALTER TABLE work_items ADD COLUMN track TEXT"),
+    ];
+    for (col, sql) in additions {
+        if !existing.contains(col) {
+            conn.execute_batch(sql)?;
+        }
+    }
+    Ok(())
+}
+
+/// Idempotently adds kernel/model lineage columns to `work_items`.
+pub fn migrate_work_item_lineage(conn: &rusqlite::Connection) -> StorageResult<()> {
+    let mut stmt = conn.prepare("PRAGMA table_info(work_items)")?;
+    let existing: std::collections::HashSet<String> = stmt
+        .query_map([], |r| r.get::<_, String>(1))?
+        .collect::<rusqlite::Result<_>>()?;
+    drop(stmt);
+
+    let additions = [
+        ("kernel_soul_sha", "ALTER TABLE work_items ADD COLUMN kernel_soul_sha TEXT"),
+        ("kernel_memory_sha", "ALTER TABLE work_items ADD COLUMN kernel_memory_sha TEXT"),
+        ("kernel_card_sha", "ALTER TABLE work_items ADD COLUMN kernel_card_sha TEXT"),
+        ("model_id", "ALTER TABLE work_items ADD COLUMN model_id TEXT"),
+        ("contract_version", "ALTER TABLE work_items ADD COLUMN contract_version INTEGER"),
     ];
     for (col, sql) in additions {
         if !existing.contains(col) {
@@ -190,6 +218,11 @@ fn map_work_item(r: &Row<'_>) -> rusqlite::Result<WorkItem> {
         critic_digest: r.get(15)?,
         gate_digest: r.get(16)?,
         pack_digest: r.get(17)?,
+        kernel_soul_sha: r.get(24)?,
+        kernel_memory_sha: r.get(25)?,
+        kernel_card_sha: r.get(26)?,
+        model_id: r.get(27)?,
+        contract_version: r.get(28)?,
         created_at: r.get(18)?,
         updated_at: r.get(19)?,
     })
@@ -198,7 +231,8 @@ fn map_work_item(r: &Row<'_>) -> rusqlite::Result<WorkItem> {
 const WORK_ITEM_COLS: &str = "id, app_id, app_kind, owner_bot, dedupe_key, title, state, \
     priority, attempt, max_attempts, lease_owner, lease_expires_at, last_error, payload_json, \
     eval_digest, critic_digest, gate_digest, pack_digest, created_at, updated_at, \
-    lane, campaign_id, wave_id, track";
+    lane, campaign_id, wave_id, track, kernel_soul_sha, kernel_memory_sha, kernel_card_sha, \
+    model_id, contract_version";
 
 impl CoreDb {
     pub fn enqueue_work_item(&self, input: &EnqueueWorkItemInput) -> StorageResult<WorkItem> {
@@ -531,6 +565,50 @@ impl CoreDb {
         }
 
         let updated = tx.query_row(&select_sql, params![args.work_item_id], map_work_item)?;
+        tx.commit()?;
+        Ok(updated)
+    }
+
+    /// Stamps the kernel/model lineage that produced this item's execution. Uses COALESCE so a
+    /// later transition that passes `None` never erases already-recorded lineage.
+    pub fn stamp_work_item_lineage(
+        &self,
+        work_item_id: &str,
+        kernel_soul_sha: Option<&str>,
+        kernel_memory_sha: Option<&str>,
+        kernel_card_sha: Option<&str>,
+        model_id: Option<&str>,
+        contract_version: Option<i64>,
+        now_ms: i64,
+    ) -> StorageResult<WorkItem> {
+        self.assert_active()?;
+        let mut conn = self.lock_conn();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let select_sql = format!("SELECT {WORK_ITEM_COLS} FROM work_items WHERE id = ?1");
+        let _current: WorkItem = tx
+            .query_row(&select_sql, params![work_item_id], map_work_item)
+            .optional()?
+            .ok_or_else(|| StorageError::NotFound(work_item_id.to_string()))?;
+        tx.execute(
+            "UPDATE work_items
+             SET kernel_soul_sha = COALESCE(?2, kernel_soul_sha),
+                 kernel_memory_sha = COALESCE(?3, kernel_memory_sha),
+                 kernel_card_sha = COALESCE(?4, kernel_card_sha),
+                 model_id = COALESCE(?5, model_id),
+                 contract_version = COALESCE(?6, contract_version),
+                 updated_at = ?7
+             WHERE id = ?1",
+            params![
+                work_item_id,
+                kernel_soul_sha,
+                kernel_memory_sha,
+                kernel_card_sha,
+                model_id,
+                contract_version,
+                now_ms,
+            ],
+        )?;
+        let updated = tx.query_row(&select_sql, params![work_item_id], map_work_item)?;
         tx.commit()?;
         Ok(updated)
     }
@@ -1128,6 +1206,38 @@ mod tests {
             wave_id: None,
             track: None,
         }
+    }
+
+    #[test]
+    fn stamp_work_item_lineage_preserves_prior_hashes_on_none() {
+        let db = CoreDb::open_in_memory().unwrap();
+        db.enqueue_work_item(&sample_input("wi-lin-1", "billing-api", "lin:1"))
+            .unwrap();
+        let stamped = db
+            .stamp_work_item_lineage(
+                "wi-lin-1",
+                Some("soul-sha"),
+                Some("mem-sha"),
+                Some("card-sha"),
+                Some("model-x"),
+                None,
+                1_100,
+            )
+            .unwrap();
+        assert_eq!(stamped.kernel_soul_sha.as_deref(), Some("soul-sha"));
+        assert_eq!(stamped.kernel_memory_sha.as_deref(), Some("mem-sha"));
+        assert_eq!(stamped.kernel_card_sha.as_deref(), Some("card-sha"));
+        assert_eq!(stamped.model_id.as_deref(), Some("model-x"));
+
+        // A later stamp with None values must not erase recorded lineage.
+        let kept = db
+            .stamp_work_item_lineage("wi-lin-1", None, None, None, None, None, 1_200)
+            .unwrap();
+        assert_eq!(kept.kernel_soul_sha.as_deref(), Some("soul-sha"));
+        assert_eq!(kept.kernel_memory_sha.as_deref(), Some("mem-sha"));
+        assert_eq!(kept.kernel_card_sha.as_deref(), Some("card-sha"));
+        assert_eq!(kept.model_id.as_deref(), Some("model-x"));
+        assert_eq!(kept.updated_at, 1_200);
     }
 
     #[test]

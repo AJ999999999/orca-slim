@@ -13,8 +13,8 @@ use orca_context::{
 use orca_workspace::fs_ops::open_contained_regular_file;
 use orca_protocol::{
     AgentKind, ClaimCheck, ClaimVerdict, CriticReport, DaemonNotification, DecisionGate,
-    DecisionOption, DecisionSummary, EvalCheck, EvalReport, EvidenceRef, ModelPolicy, WorkItem,
-    WorkItemState,
+    DecisionOption, DecisionSummary, EvalCheck, EvalReport, EvidenceRef, ModelPolicy,
+    PermissionMode, WorkItem, WorkItemState,
 };
 use orca_storage::{KnowledgeFtsHit, TransitionWorkItemArgs};
 use serde::Deserialize;
@@ -44,6 +44,7 @@ pub struct AgentTurnRequest {
     pub model: Option<String>,
     pub require_pinned_model: bool,
     pub is_critic: bool,
+    pub permission_mode: orca_protocol::PermissionMode,
 }
 
 #[derive(Debug, Clone)]
@@ -98,7 +99,7 @@ impl WorkAgentRunner for AcpWorkAgentRunner {
                     cwd: req.cwd,
                     additional_dirs: vec![],
                     skill_dirs: vec![],
-                    permission_mode: orca_protocol::PermissionMode::Ask,
+                    permission_mode: req.permission_mode,
                     model: req.model,
                     effort: None,
                     context_window: None,
@@ -261,6 +262,20 @@ fn resolve_model_policy(policy: Option<&ModelPolicy>) -> (Option<String>, bool) 
     }
 }
 
+/// Resolves the permission ceiling for a bot turn from the bot's declared `read_only_default`.
+/// `read_only_default: true` (or unset) pins the strictest interactive mode, which headless
+/// execution turns into deny-on-write; only an explicit `false` permits automatic edits.
+/// Critic turns are always read-only regardless of the bot.
+fn resolve_permission_mode(bot: Option<&BotDefinition>, is_critic: bool) -> PermissionMode {
+    if is_critic {
+        return PermissionMode::Ask;
+    }
+    match bot.and_then(|b| b.read_only_default) {
+        Some(false) => PermissionMode::Auto,
+        _ => PermissionMode::Ask,
+    }
+}
+
 const KNOWLEDGE_RETRIEVAL_LIMIT: usize = 5;
 const KNOWLEDGE_BLOCK_MAX_BYTES: usize = 8 * 1024;
 
@@ -335,9 +350,15 @@ fn build_knowledge_turn_delta_blocks(
             advisory.push(line);
         }
         count += 1;
-        let _ = state
-            .core_db
-            .record_knowledge_citation(&entry.id, &item.app_id, now_ms);
+        let _ = state.core_db.record_knowledge_event(
+            &entry.id,
+            Some(&item.id),
+            None,
+            "impressed",
+            None,
+            Some(&item.app_id),
+            now_ms,
+        );
     }
     let mut blocks = Vec::new();
     if !trusted.is_empty() {
@@ -950,6 +971,24 @@ async fn run_claimed_work_item_inner(
     let writer_agent = resolve_agent_kind(&item);
     let (critic_agent, critic_model, critic_require_pin) =
         resolve_critic_policy(bot_def, writer_agent, writer_model.clone(), writer_require_pin);
+    let writer_permission = resolve_permission_mode(bot_def, false);
+    let critic_permission = resolve_permission_mode(bot_def, true);
+
+    // 0. Stamp the kernel/model lineage that produced this attempt (audit + result-cache key).
+    let item = state
+        .core_db
+        .stamp_work_item_lineage(
+            &item.id,
+            bot_def.and_then(|b| b.soul_sha256.as_deref()),
+            bot_def.and_then(|b| b.memory_sha256.as_deref()),
+            registry
+                .get_app(&item.app_id)
+                .and_then(|a| a.card_sha256.as_deref()),
+            writer_model.as_deref(),
+            None,
+            now_ms,
+        )
+        .map_err(|e| e.to_string())?;
 
     // 1. Leased -> Executing
     let item = state
@@ -981,6 +1020,7 @@ async fn run_claimed_work_item_inner(
             model: writer_model,
             require_pinned_model: writer_require_pin,
             is_critic: false,
+            permission_mode: writer_permission,
         })
         .await?;
 
@@ -1169,6 +1209,7 @@ async fn run_claimed_work_item_inner(
             model: critic_model,
             require_pinned_model: critic_require_pin,
             is_critic: true,
+            permission_mode: critic_permission,
         })
         .await
         .map_err(|e| format!("critic turn failed: {e}"))?;
@@ -1519,6 +1560,10 @@ mod tests {
         assert!(item.critic_digest.is_some());
         assert!(item.gate_digest.is_some());
         assert!(item.pack_digest.is_some());
+        // Stage 0: kernel lineage is stamped from the loaded bot/app definitions.
+        assert!(item.kernel_soul_sha.is_some());
+        assert!(item.kernel_memory_sha.is_some());
+        assert_eq!(item.model_id, None);
 
         let gates = state.core_db.list_decision_gates(None, true, 50).unwrap();
         assert_eq!(gates.len(), 1);
@@ -1527,9 +1572,11 @@ mod tests {
         let seen = runner.seen_requests.lock().unwrap();
         assert_eq!(seen.len(), 2);
         assert!(!seen[0].is_critic);
+        assert_eq!(seen[0].permission_mode, PermissionMode::Ask);
         assert!(seen[0].instructions_text.contains("APP_SOUL_SENTINEL"));
         assert!(seen[0].instructions_text.contains("APP_MEMORY_SENTINEL"));
         assert!(seen[1].is_critic);
+        assert_eq!(seen[1].permission_mode, PermissionMode::Ask);
         assert!(seen[1].instructions_text.contains("CRITIC_SOUL_SENTINEL"));
         assert_ne!(seen[0].session_id, seen[1].session_id);
         assert!(seen[1].prompt_text.contains("Applied BigDecimal HALF_EVEN"));

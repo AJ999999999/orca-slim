@@ -25,10 +25,31 @@ CREATE TABLE IF NOT EXISTS knowledge_entries (
   created_at INTEGER NOT NULL,
   updated_at INTEGER NOT NULL,
   promoted_by TEXT,
-  promoted_at INTEGER
+  promoted_at INTEGER,
+  material_facts_json TEXT NOT NULL DEFAULT '[]',
+  narrowing_clauses_json TEXT NOT NULL DEFAULT '[]',
+  survived_challenge INTEGER NOT NULL DEFAULT 0,
+  impression_count INTEGER NOT NULL DEFAULT 0,
+  used_count INTEGER NOT NULL DEFAULT 0,
+  helped_count INTEGER NOT NULL DEFAULT 0,
+  harmed_count INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_knowledge_scope_status ON knowledge_entries(scope, scope_id, status);
 CREATE INDEX IF NOT EXISTS idx_knowledge_status_updated ON knowledge_entries(status, updated_at DESC);
+
+CREATE TABLE IF NOT EXISTS knowledge_citations (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  knowledge_id TEXT NOT NULL,
+  work_item_id TEXT,
+  session_id TEXT,
+  event TEXT NOT NULL CHECK(event IN ('impressed', 'used', 'helped', 'harmed')),
+  evidence_ref TEXT,
+  created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_knowledge_citations_knowledge
+  ON knowledge_citations(knowledge_id, event);
+CREATE INDEX IF NOT EXISTS idx_knowledge_citations_work_item
+  ON knowledge_citations(work_item_id, event);
 
 CREATE TABLE IF NOT EXISTS waivers (
   id TEXT PRIMARY KEY,
@@ -184,6 +205,64 @@ const PHASE2_KNOWLEDGE_COLUMNS: &[(&str, &str)] = &[
     ),
 ];
 
+/// Stage 0 instrumentation: additive memory-lifecycle columns on `knowledge_entries`.
+const STAGE0_KNOWLEDGE_COLUMNS: &[(&str, &str)] = &[
+    (
+        "material_facts_json",
+        "ALTER TABLE knowledge_entries ADD COLUMN material_facts_json TEXT NOT NULL DEFAULT '[]'",
+    ),
+    (
+        "narrowing_clauses_json",
+        "ALTER TABLE knowledge_entries ADD COLUMN narrowing_clauses_json TEXT NOT NULL DEFAULT '[]'",
+    ),
+    (
+        "survived_challenge",
+        "ALTER TABLE knowledge_entries ADD COLUMN survived_challenge INTEGER NOT NULL DEFAULT 0",
+    ),
+    (
+        "impression_count",
+        "ALTER TABLE knowledge_entries ADD COLUMN impression_count INTEGER NOT NULL DEFAULT 0",
+    ),
+    (
+        "used_count",
+        "ALTER TABLE knowledge_entries ADD COLUMN used_count INTEGER NOT NULL DEFAULT 0",
+    ),
+    (
+        "helped_count",
+        "ALTER TABLE knowledge_entries ADD COLUMN helped_count INTEGER NOT NULL DEFAULT 0",
+    ),
+    (
+        "harmed_count",
+        "ALTER TABLE knowledge_entries ADD COLUMN harmed_count INTEGER NOT NULL DEFAULT 0",
+    ),
+];
+
+/// Idempotently adds Stage 0 memory-instrumentation columns (`PRAGMA table_info` guarded).
+pub fn migrate_memory_instrumentation(conn: &rusqlite::Connection) -> StorageResult<()> {
+    let knowledge_cols = table_columns(conn, "knowledge_entries")?;
+    for (col, sql) in STAGE0_KNOWLEDGE_COLUMNS {
+        if !knowledge_cols.contains(*col) {
+            conn.execute_batch(sql)?;
+        }
+    }
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS knowledge_citations (
+           id INTEGER PRIMARY KEY AUTOINCREMENT,
+           knowledge_id TEXT NOT NULL,
+           work_item_id TEXT,
+           session_id TEXT,
+           event TEXT NOT NULL CHECK(event IN ('impressed', 'used', 'helped', 'harmed')),
+           evidence_ref TEXT,
+           created_at INTEGER NOT NULL
+         );
+         CREATE INDEX IF NOT EXISTS idx_knowledge_citations_knowledge
+           ON knowledge_citations(knowledge_id, event);
+         CREATE INDEX IF NOT EXISTS idx_knowledge_citations_work_item
+           ON knowledge_citations(work_item_id, event);",
+    )?;
+    Ok(())
+}
+
 fn table_columns(conn: &rusqlite::Connection, table: &str) -> StorageResult<std::collections::HashSet<String>> {
     let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
     let rows = stmt.query_map([], |r| r.get::<_, String>(1))?;
@@ -300,6 +379,20 @@ pub struct KnowledgeEntryRecord {
     pub invalidates_when: Option<String>,
     #[serde(default)]
     pub last_verified_at: Option<i64>,
+    #[serde(default)]
+    pub material_facts: Vec<serde_json::Value>,
+    #[serde(default)]
+    pub narrowing_clauses: Vec<serde_json::Value>,
+    #[serde(default)]
+    pub survived_challenge: i64,
+    #[serde(default)]
+    pub impression_count: i64,
+    #[serde(default)]
+    pub used_count: i64,
+    #[serde(default)]
+    pub helped_count: i64,
+    #[serde(default)]
+    pub harmed_count: i64,
 }
 
 #[derive(Debug, Clone)]
@@ -562,6 +655,15 @@ fn map_knowledge_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<KnowledgeEntryRe
         superseded_by: r.get(26)?,
         invalidates_when: r.get(27)?,
         last_verified_at: r.get(28)?,
+        material_facts: serde_json::from_str::<Vec<serde_json::Value>>(&r.get::<_, String>(29)?)
+            .unwrap_or_default(),
+        narrowing_clauses: serde_json::from_str::<Vec<serde_json::Value>>(&r.get::<_, String>(30)?)
+            .unwrap_or_default(),
+        survived_challenge: r.get(31)?,
+        impression_count: r.get(32)?,
+        used_count: r.get(33)?,
+        helped_count: r.get(34)?,
+        harmed_count: r.get(35)?,
     })
 }
 
@@ -622,7 +724,9 @@ const KNOWLEDGE_COLS: &str = "id, scope, scope_id, kind, status, trust_tier, tit
     applies_when, failure_boundary, provenance_json, evidence_status, evidence_ref, \
     conflict_with, manual_override, citation_count, distinct_projects_json, expires_at, \
     created_at, updated_at, promoted_by, promoted_at, source_file, source_hash, \
-    trigger_traits_json, authority_level, superseded_by, invalidates_when, last_verified_at";
+    trigger_traits_json, authority_level, superseded_by, invalidates_when, last_verified_at, \
+    material_facts_json, narrowing_clauses_json, survived_challenge, impression_count, \
+    used_count, helped_count, harmed_count";
 
 const STATE_CARD_COLS: &str = "project_id, status, zone, blocker_waiting_on, next_action, \
     evidence_status, follow_up_date, owner_note, owner_note_locked, updated_at, \
@@ -983,12 +1087,108 @@ impl CoreDb {
         conn.execute(
             "UPDATE knowledge_entries
                SET citation_count = citation_count + 1,
+                   impression_count = impression_count + 1,
                    distinct_projects_json = ?2,
                    updated_at = ?3
              WHERE id = ?1",
             params![id, projects_json, now_ms],
         )?;
+        conn.execute(
+            "INSERT INTO knowledge_citations
+               (knowledge_id, work_item_id, session_id, event, evidence_ref, created_at)
+             VALUES (?1, NULL, NULL, 'impressed', NULL, ?2)",
+            params![id, now_ms],
+        )?;
         Ok(conn.query_row(&sql_get, params![id], map_knowledge_row)?)
+    }
+
+    /// Records a typed memory event (`impressed` / `used` / `helped` / `harmed`) linked to a
+    /// work item, and increments the matching counter on the knowledge entry.
+    pub fn record_knowledge_event(
+        &self,
+        knowledge_id: &str,
+        work_item_id: Option<&str>,
+        session_id: Option<&str>,
+        event: &str,
+        evidence_ref: Option<&str>,
+        project_id: Option<&str>,
+        now_ms: i64,
+    ) -> StorageResult<()> {
+        self.assert_active()?;
+        let counter_col = match event {
+            "impressed" => "impression_count",
+            "used" => "used_count",
+            "helped" => "helped_count",
+            "harmed" => "harmed_count",
+            _ => {
+                return Err(StorageError::Forbidden(format!(
+                    "invalid knowledge citation event: {event}"
+                )))
+            }
+        };
+        let conn = self.lock_conn();
+        if let Some(pid) = project_id {
+            let projects_raw: Option<String> = conn
+                .query_row(
+                    "SELECT distinct_projects_json FROM knowledge_entries WHERE id = ?1",
+                    params![knowledge_id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if let Some(raw) = projects_raw {
+                let mut projects: Vec<String> =
+                    serde_json::from_str(&raw).unwrap_or_default();
+                if !projects.iter().any(|p| p == pid) {
+                    projects.push(pid.to_string());
+                    let projects_json = serde_json::to_string(&projects)?;
+                    conn.execute(
+                        "UPDATE knowledge_entries SET distinct_projects_json = ?2 WHERE id = ?1",
+                        params![knowledge_id, projects_json],
+                    )?;
+                }
+            }
+        }
+        conn.execute(
+            "INSERT INTO knowledge_citations
+               (knowledge_id, work_item_id, session_id, event, evidence_ref, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                knowledge_id,
+                work_item_id,
+                session_id,
+                event,
+                evidence_ref,
+                now_ms
+            ],
+        )?;
+        conn.execute(
+            &format!(
+                "UPDATE knowledge_entries
+                   SET {counter_col} = {counter_col} + 1,
+                       citation_count = CASE WHEN ?2 = 'impressed' THEN citation_count + 1 ELSE citation_count END,
+                       updated_at = ?3
+                 WHERE id = ?1"
+            ),
+            params![knowledge_id, event, now_ms],
+        )?;
+        Ok(())
+    }
+
+    /// Returns the distinct knowledge entries impressed on a given work item, with the event
+    /// counts recorded so far. Used by verdict attribution.
+    pub fn list_knowledge_citations_for_work_item(
+        &self,
+        work_item_id: &str,
+    ) -> StorageResult<Vec<(String, String)>> {
+        let conn = self.lock_conn();
+        let mut stmt = conn.prepare(
+            "SELECT knowledge_id, event FROM knowledge_citations
+             WHERE work_item_id = ?1 ORDER BY id ASC",
+        )?;
+        let rows = stmt
+            .query_map(params![work_item_id], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
     }
 
     pub fn insert_waiver(
@@ -1839,6 +2039,93 @@ mod tests {
         assert_eq!(after_bot.next_action.as_deref(), Some("Wait CI"));
         assert_eq!(after_bot.app_tier, "B");
         assert_eq!(after_bot.active_epoch_sha.as_deref(), Some("abc123"));
+    }
+
+    #[test]
+    fn knowledge_events_record_typed_citations_and_counters() {
+        let db = CoreDb::open_in_memory().unwrap();
+        let now = 1_700_000_000_000;
+        db.insert_knowledge_entry(&NewKnowledgeEntryInput {
+            id: "kn-ev".into(),
+            scope: "global".into(),
+            scope_id: None,
+            kind: "pattern".into(),
+            status: "active".into(),
+            trust_tier: "advisory".into(),
+            title: "Test".into(),
+            body: "body".into(),
+            applies_when: None,
+            failure_boundary: None,
+            provenance_json: "{}".into(),
+            evidence_status: "verified".into(),
+            evidence_ref: None,
+            conflict_with: None,
+            manual_override: false,
+            expires_at: None,
+            now_ms: now,
+            source_file: None,
+            source_hash: None,
+            trigger_traits: vec![],
+            authority_level: "project_adr".into(),
+            superseded_by: None,
+            invalidates_when: None,
+            last_verified_at: None,
+        })
+        .unwrap();
+
+        db.record_knowledge_event(
+            "kn-ev",
+            Some("wi-1"),
+            Some("sess-1"),
+            "impressed",
+            None,
+            Some("billing-api"),
+            now + 1,
+        )
+        .unwrap();
+        db.record_knowledge_event(
+            "kn-ev",
+            Some("wi-1"),
+            Some("sess-1"),
+            "used",
+            Some("artifact:wi-1:out.txt#L1-L2"),
+            None,
+            now + 2,
+        )
+        .unwrap();
+        db.record_knowledge_event(
+            "kn-ev",
+            Some("wi-1"),
+            Some("sess-1"),
+            "helped",
+            None,
+            None,
+            now + 3,
+        )
+        .unwrap();
+
+        let entry = db.get_knowledge_entry("kn-ev").unwrap().unwrap();
+        assert_eq!(entry.impression_count, 1);
+        assert_eq!(entry.citation_count, 1);
+        assert_eq!(entry.used_count, 1);
+        assert_eq!(entry.helped_count, 1);
+        assert_eq!(entry.harmed_count, 0);
+        assert!(entry.distinct_projects.contains(&"billing-api".to_string()));
+
+        let citations = db.list_knowledge_citations_for_work_item("wi-1").unwrap();
+        assert_eq!(
+            citations,
+            vec![
+                ("kn-ev".to_string(), "impressed".to_string()),
+                ("kn-ev".to_string(), "used".to_string()),
+                ("kn-ev".to_string(), "helped".to_string()),
+            ]
+        );
+
+        // Unknown event types are rejected before touching the table.
+        assert!(db
+            .record_knowledge_event("kn-ev", None, None, "bogus", None, None, now + 4)
+            .is_err());
     }
 
     #[test]
