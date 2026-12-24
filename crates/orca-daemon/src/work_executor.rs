@@ -1351,6 +1351,18 @@ pub async fn drain_queued_work_items(
     runs_root: &Path,
 ) -> usize {
     let mut processed = 0usize;
+    let bot_limits: Vec<(orca_protocol::BotId, u32)> = BotRegistry::load(config_root)
+        .map(|reg| {
+            reg.bots
+                .iter()
+                .filter_map(|b| {
+                    b.max_concurrent_dispatches
+                        .and_then(|n| u32::try_from(n).ok())
+                        .map(|n| (b.id, n))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
     loop {
         if state.core_db.is_paused() {
             break;
@@ -1361,11 +1373,12 @@ pub async fn drain_queued_work_items(
                 emit_work_item_changed(state, &item, None);
             }
         }
-        let claimed = match state.core_db.claim_next_work_item(
+        let claimed = match state.core_db.claim_next_work_item_with_limits(
             EXECUTOR_OWNER_ID,
             None,
             EXECUTOR_LEASE_TTL_MS,
             now_ms,
+            &bot_limits,
         ) {
             Ok(Some(item)) => item,
             Ok(None) => break,
@@ -1512,6 +1525,41 @@ mod tests {
             hmac_secret: b"secret".to_vec(),
             shutdown: Arc::new(Notify::new()),
         })
+    }
+
+    #[test]
+    fn permission_ceiling_honors_read_only_default_and_forces_critic_read_only() {
+        let base = BotDefinition {
+            id: BotId::App,
+            display_name: "App".into(),
+            role: None,
+            soul_md: None,
+            soul_sha256: None,
+            memory_md: None,
+            memory_sha256: None,
+            max_concurrent_dispatches: None,
+            read_only_default: Some(true),
+            auto_promote_min_clean_streak: None,
+            model_policy: None,
+            review_pipeline: None,
+        };
+        assert_eq!(
+            resolve_permission_mode(Some(&base), false),
+            PermissionMode::Ask
+        );
+        let mut editable = base.clone();
+        editable.read_only_default = Some(false);
+        assert_eq!(
+            resolve_permission_mode(Some(&editable), false),
+            PermissionMode::Auto
+        );
+        // Critic is always read-only regardless of the bot setting.
+        assert_eq!(
+            resolve_permission_mode(Some(&editable), true),
+            PermissionMode::Ask
+        );
+        // Unset defaults to the strictest mode.
+        assert_eq!(resolve_permission_mode(None, false), PermissionMode::Ask);
     }
 
     #[tokio::test]

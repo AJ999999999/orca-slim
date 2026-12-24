@@ -365,6 +365,25 @@ impl CoreDb {
         lease_ttl_ms: i64,
         now_ms: i64,
     ) -> StorageResult<Option<WorkItem>> {
+        self.claim_next_work_item_with_limits(
+            owner_id,
+            owner_bot,
+            lease_ttl_ms,
+            now_ms,
+            &[],
+        )
+    }
+
+    /// Claims the next eligible work item while honoring per-bot in-flight limits
+    /// (`max_concurrent_dispatches`). Bots at or above their limit are excluded from selection.
+    pub fn claim_next_work_item_with_limits(
+        &self,
+        owner_id: &str,
+        owner_bot: Option<BotId>,
+        lease_ttl_ms: i64,
+        now_ms: i64,
+        bot_limits: &[(BotId, u32)],
+    ) -> StorageResult<Option<WorkItem>> {
         self.assert_active()?;
         let mut conn = self.lock_conn();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -372,7 +391,42 @@ impl CoreDb {
         // Reap items whose final lease expired so they transition to failed instead of stalling forever.
         let _ = Self::reap_expired_work_items_tx(&tx, now_ms)?;
 
+        // Exclude bots currently at or above their configured in-flight limit.
+        let mut excluded: Vec<String> = Vec::new();
+        if !bot_limits.is_empty() {
+            let mut stmt = tx.prepare(
+                "SELECT owner_bot, COUNT(*) FROM work_items
+                 WHERE state IN ('leased', 'executing', 'eval_running', 'critic_review')
+                 GROUP BY owner_bot",
+            )?;
+            let counts: Vec<(String, u32)> = stmt
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            drop(stmt);
+            for (bot, limit) in bot_limits {
+                if *limit == 0 {
+                    continue;
+                }
+                let active = counts
+                    .iter()
+                    .find(|(b, _)| b == bot.as_str())
+                    .map(|(_, c)| *c)
+                    .unwrap_or(0);
+                if active >= *limit {
+                    excluded.push(bot.as_str().to_string());
+                }
+            }
+        }
+
         let bot_filter = owner_bot.map(|b| b.as_str().to_string());
+        let exclusion_sql = if excluded.is_empty() {
+            String::new()
+        } else {
+            let placeholders: Vec<String> = (0..excluded.len())
+                .map(|i| format!("?{}", i + 4))
+                .collect();
+            format!("AND w.owner_bot NOT IN ({})", placeholders.join(", "))
+        };
         let candidate_sql = format!(
             "SELECT {WORK_ITEM_COLS} FROM work_items w
              WHERE w.attempt < w.max_attempts
@@ -390,14 +444,27 @@ impl CoreDb {
                    AND l.expires_at > ?1
                    AND l.owner_id != ?3
                )
+               {exclusion_sql}
              ORDER BY CASE WHEN w.lane = 'ops' THEN 0 ELSE 1 END ASC, w.priority DESC, w.created_at ASC, w.id ASC
              LIMIT 1"
         );
 
+        let mut bind: Vec<rusqlite::types::Value> = vec![
+            rusqlite::types::Value::Integer(now_ms),
+            match &bot_filter {
+                Some(b) => rusqlite::types::Value::Text(b.clone()),
+                None => rusqlite::types::Value::Null,
+            },
+            rusqlite::types::Value::Text(owner_id.to_string()),
+        ];
+        for bot in &excluded {
+            bind.push(rusqlite::types::Value::Text(bot.clone()));
+        }
+
         let candidate: Option<WorkItem> = tx
             .query_row(
                 &candidate_sql,
-                params![now_ms, bot_filter, owner_id],
+                rusqlite::params_from_iter(bind.iter()),
                 map_work_item,
             )
             .optional()?;
@@ -1206,6 +1273,38 @@ mod tests {
             wave_id: None,
             track: None,
         }
+    }
+
+    #[test]
+    fn claim_with_limits_excludes_bots_at_max_concurrent_dispatches() {
+        let db = CoreDb::open_in_memory().unwrap();
+        db.enqueue_work_item(&sample_input("wi-lim-1", "app-a", "lim:1"))
+            .unwrap();
+        db.enqueue_work_item(&sample_input("wi-lim-2", "app-b", "lim:2"))
+            .unwrap();
+        let mut other = sample_input("wi-lim-3", "app-c", "lim:3");
+        other.owner_bot = BotId::App;
+        db.enqueue_work_item(&other).unwrap();
+
+        let limits = vec![(BotId::Sre, 1u32)];
+        let first = db
+            .claim_next_work_item_with_limits("exec", None, 60_000, 1_100, &limits)
+            .unwrap()
+            .unwrap();
+        assert_eq!(first.owner_bot, BotId::Sre);
+
+        // Sre is now at its limit of 1; the next claim must skip Sre and take the App item.
+        let second = db
+            .claim_next_work_item_with_limits("exec", None, 60_000, 1_200, &limits)
+            .unwrap()
+            .unwrap();
+        assert_eq!(second.owner_bot, BotId::App);
+
+        // No eligible items remain while Sre is saturated.
+        assert!(db
+            .claim_next_work_item_with_limits("exec", None, 60_000, 1_300, &limits)
+            .unwrap()
+            .is_none());
     }
 
     #[test]
