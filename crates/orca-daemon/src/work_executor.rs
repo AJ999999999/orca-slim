@@ -1366,11 +1366,17 @@ async fn run_claimed_work_item_inner(
 /// Drains queued work items sequentially using `runner` (returns number of items attempted).
 pub async fn drain_queued_work_items(
     state: &Arc<DaemonState>,
-    runner: &dyn WorkAgentRunner,
+    runner: Arc<dyn WorkAgentRunner>,
     config_root: &Path,
     runs_root: &Path,
 ) -> usize {
-    let mut processed = 0usize;
+    let max_parallel = state
+        .scheduler
+        .lock()
+        .await
+        .config
+        .max_active_agents
+        .max(1);
     let bot_limits: Vec<(orca_protocol::BotId, u32)> = BotRegistry::load(config_root)
         .map(|reg| {
             reg.bots
@@ -1388,39 +1394,64 @@ pub async fn drain_queued_work_items(
                 .collect()
         })
         .unwrap_or_default();
+
+    let mut processed = 0usize;
+    let mut set: tokio::task::JoinSet<()> = tokio::task::JoinSet::new();
     loop {
         if state.core_db.is_paused() {
             break;
         }
-        let now_ms = Utc::now().timestamp_millis();
-        if let Ok(reaped) = state.core_db.reap_expired_work_items(now_ms) {
-            for item in reaped {
-                emit_work_item_changed(state, &item, None);
+        while set.len() < max_parallel {
+            let now_ms = Utc::now().timestamp_millis();
+            if let Ok(reaped) = state.core_db.reap_expired_work_items(now_ms) {
+                for item in reaped {
+                    emit_work_item_changed(state, &item, None);
+                }
             }
-        }
-        let claimed = match state.core_db.claim_next_work_item_with_limits(
-            EXECUTOR_OWNER_ID,
-            None,
-            EXECUTOR_LEASE_TTL_MS,
-            now_ms,
-            &bot_limits,
-        ) {
-            Ok(Some(item)) => item,
-            Ok(None) => break,
-            Err(err) => {
-                warn!("work_executor claim failed: {err}");
-                break;
-            }
-        };
-        emit_work_item_changed(state, &claimed, None);
-        processed += 1;
-        if let Err(err) =
-            execute_claimed_work_item(state, runner, config_root, runs_root, claimed.clone(), now_ms)
+            let claimed = match state.core_db.claim_next_work_item_with_limits(
+                EXECUTOR_OWNER_ID,
+                None,
+                EXECUTOR_LEASE_TTL_MS,
+                now_ms,
+                &bot_limits,
+            ) {
+                Ok(Some(item)) => item,
+                Ok(None) => break,
+                Err(err) => {
+                    warn!("work_executor claim failed: {err}");
+                    break;
+                }
+            };
+            emit_work_item_changed(state, &claimed, None);
+            processed += 1;
+            let state2 = Arc::clone(state);
+            let runner2 = Arc::clone(&runner);
+            let cfg = config_root.to_path_buf();
+            let runs = runs_root.to_path_buf();
+            let item_id = claimed.id.clone();
+            set.spawn(async move {
+                if let Err(err) = execute_claimed_work_item(
+                    &state2,
+                    runner2.as_ref(),
+                    &cfg,
+                    &runs,
+                    claimed,
+                    now_ms,
+                )
                 .await
-        {
-            warn!("work_executor failed item {}: {err}", claimed.id);
+                {
+                    warn!("work_executor failed item {item_id}: {err}");
+                }
+            });
+        }
+        if set.is_empty() {
+            break;
+        }
+        if set.join_next().await.is_none() {
+            break;
         }
     }
+    while set.join_next().await.is_some() {}
     processed
 }
 
@@ -1457,9 +1488,9 @@ pub fn spawn_work_executor_loop(state: Arc<DaemonState>) {
     });
 
     tokio::spawn(async move {
-        let runner = AcpWorkAgentRunner {
+        let runner: Arc<dyn WorkAgentRunner> = Arc::new(AcpWorkAgentRunner {
             state: Arc::clone(&state),
-        };
+        });
         // Attempt any work items that were already queued before restart.
         wake.notify_one();
         loop {
@@ -1468,7 +1499,7 @@ pub fn spawn_work_executor_loop(state: Arc<DaemonState>) {
                 _ = wake.notified() => {
                     let config_root = resolve_config_root();
                     let runs_root = resolve_runs_root();
-                    drain_queued_work_items(&state, &runner, &config_root, &runs_root).await;
+                    drain_queued_work_items(&state, Arc::clone(&runner), &config_root, &runs_root).await;
                 }
             }
         }
@@ -1618,13 +1649,13 @@ mod tests {
             })
             .unwrap();
 
-        let runner = FakeRunner {
+        let runner = Arc::new(FakeRunner {
             seen_requests: StdMutex::new(vec![]),
             writer_reply: "Applied BigDecimal HALF_EVEN rounding and added unit tests.".into(),
             critic_reply: r#"{"summary":"Claims match brief","wrong_count":0,"doubtful_count":0,"claims":[{"claim":"rounding fixed","verdict":"pass","evidence":"unit tests"}]}"#.into(),
-        };
+        });
 
-        let processed = drain_queued_work_items(&state, &runner, &config_root, &runs_root).await;
+        let processed = drain_queued_work_items(&state, runner.clone() as Arc<dyn WorkAgentRunner>, &config_root, &runs_root).await;
         assert_eq!(processed, 1);
 
         let item = state.core_db.get_work_item("wi-exec-1").unwrap().unwrap();
@@ -1683,13 +1714,13 @@ mod tests {
             })
             .unwrap();
 
-        let runner = FakeRunner {
+        let runner = Arc::new(FakeRunner {
             seen_requests: StdMutex::new(vec![]),
             writer_reply: "Some draft output".into(),
             critic_reply: "not json at all".into(),
-        };
+        });
 
-        let processed = drain_queued_work_items(&state, &runner, &config_root, &runs_root).await;
+        let processed = drain_queued_work_items(&state, runner.clone() as Arc<dyn WorkAgentRunner>, &config_root, &runs_root).await;
         assert_eq!(processed, 3); // retries immediately via Queued bounce until max_attempts=3
 
         let item = state.core_db.get_work_item("wi-exec-2").unwrap().unwrap();
@@ -1761,13 +1792,13 @@ review_pipeline:
             })
             .unwrap();
 
-        let runner = FakeRunner {
+        let runner = Arc::new(FakeRunner {
             seen_requests: StdMutex::new(vec![]),
             writer_reply: "Draft plan prepared.".into(),
             critic_reply: r#"{"summary":"ok","wrong_count":0,"doubtful_count":0,"claims":[]}"#.into(),
-        };
+        });
 
-        let processed = drain_queued_work_items(&state, &runner, &config_root, &runs_root).await;
+        let processed = drain_queued_work_items(&state, runner.clone() as Arc<dyn WorkAgentRunner>, &config_root, &runs_root).await;
         assert_eq!(processed, 1);
 
         let seen = runner.seen_requests.lock().unwrap();
@@ -1900,13 +1931,13 @@ review_pipeline:
             })
             .unwrap();
 
-        let runner = FakeRunner {
+        let runner = Arc::new(FakeRunner {
             seen_requests: StdMutex::new(vec![]),
             writer_reply: "Applied HALF_EVEN rounding.".into(),
             critic_reply: r#"{"summary":"ok","wrong_count":0,"doubtful_count":0,"claims":[]}"#.into(),
-        };
+        });
         assert_eq!(
-            drain_queued_work_items(&state, &runner, &config_root, &runs_root).await,
+            drain_queued_work_items(&state, runner.clone() as Arc<dyn WorkAgentRunner>, &config_root, &runs_root).await,
             1
         );
 
@@ -2097,7 +2128,7 @@ review_pipeline:
             })
             .unwrap();
 
-        let runner = ScriptedRunner {
+        let runner = Arc::new(ScriptedRunner {
             seen_requests: StdMutex::new(vec![]),
             writer_reply: "Updated rounding and tests.".into(),
             critic_reply: r#"{"summary":"ok","wrong_count":0,"doubtful_count":0,"claims":[]}"#.into(),
@@ -2108,14 +2139,14 @@ review_pipeline:
                         .into(),
                 ),
             )],
-        };
+        });
 
         let claimed = state
             .core_db
             .claim_next_work_item(EXECUTOR_OWNER_ID, None, EXECUTOR_LEASE_TTL_MS, 1000)
             .unwrap()
             .unwrap();
-        let err = execute_claimed_work_item(&state, &runner, &config_root, &runs_root, claimed, 1000)
+        let err = execute_claimed_work_item(&state, runner.as_ref(), &config_root, &runs_root, claimed, 1000)
             .await
             .unwrap_err();
         assert!(err.contains("test_tampering"), "err: {err}");
@@ -2170,7 +2201,7 @@ review_pipeline:
             })
             .unwrap();
 
-        let runner = ScriptedRunner {
+        let runner = Arc::new(ScriptedRunner {
             seen_requests: StdMutex::new(vec![]),
             writer_reply: "Updated rounding and package manifest.".into(),
             critic_reply: r#"{"summary":"ok","wrong_count":0,"doubtful_count":0,"claims":[]}"#.into(),
@@ -2178,9 +2209,9 @@ review_pipeline:
                 ("src/a.py".into(), Some("x = 2\n".into())),
                 ("package.json".into(), Some("{\"name\":\"demo\",\"version\":\"1.0.1\"}\n".into())),
             ],
-        };
+        });
 
-        let processed = drain_queued_work_items(&state, &runner, &config_root, &runs_root).await;
+        let processed = drain_queued_work_items(&state, runner.clone() as Arc<dyn WorkAgentRunner>, &config_root, &runs_root).await;
         assert_eq!(processed, 1);
 
         let item = state.core_db.get_work_item("wi-blast-1").unwrap().unwrap();
@@ -2299,7 +2330,7 @@ review_pipeline:
                 .unwrap();
         }
 
-        let runner = ScriptedRunner {
+        let runner = Arc::new(ScriptedRunner {
             seen_requests: StdMutex::new(vec![]),
             writer_reply: "Updated auth service and caller b.".into(),
             critic_reply: r#"{"summary":"ok","wrong_count":0,"doubtful_count":0,"claims":[]}"#.into(),
@@ -2313,9 +2344,9 @@ review_pipeline:
                     Some("from service import service\n\n\ndef caller():\n    return service() + 1\n".into()),
                 ),
             ],
-        };
+        });
 
-        let processed = drain_queued_work_items(&state, &runner, &config_root, &runs_root).await;
+        let processed = drain_queued_work_items(&state, runner.clone() as Arc<dyn WorkAgentRunner>, &config_root, &runs_root).await;
         assert_eq!(processed, 2);
 
         let ok = state.core_db.get_work_item("wi-inv-ok").unwrap().unwrap();
@@ -2370,7 +2401,7 @@ review_pipeline:
             })
             .unwrap();
 
-        let runner = ScriptedRunner {
+        let runner = Arc::new(ScriptedRunner {
             seen_requests: StdMutex::new(vec![]),
             writer_reply: "Updated rounding tests.".into(),
             critic_reply: r#"{"summary":"ok","wrong_count":0,"doubtful_count":0,"claims":[]}"#.into(),
@@ -2381,9 +2412,9 @@ review_pipeline:
                         .into(),
                 ),
             )],
-        };
+        });
 
-        let processed = drain_queued_work_items(&state, &runner, &config_root, &runs_root).await;
+        let processed = drain_queued_work_items(&state, runner.clone() as Arc<dyn WorkAgentRunner>, &config_root, &runs_root).await;
         assert_eq!(processed, 2);
 
         let item = state.core_db.get_work_item("wi-thrash-1").unwrap().unwrap();

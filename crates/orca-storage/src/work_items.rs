@@ -429,7 +429,7 @@ impl CoreDb {
             String::new()
         } else {
             let placeholders: Vec<String> = (0..excluded.len())
-                .map(|i| format!("?{}", i + 4))
+                .map(|i| format!("?{}", i + 3))
                 .collect();
             format!("AND w.owner_bot NOT IN ({})", placeholders.join(", "))
         };
@@ -448,7 +448,7 @@ impl CoreDb {
                  SELECT 1 FROM app_locks l
                  WHERE l.app_id = w.app_id
                    AND l.expires_at > ?1
-                   AND l.owner_id != ?3
+                   AND l.work_item_id != w.id
                )
                {exclusion_sql}
              ORDER BY CASE WHEN w.lane = 'ops' THEN 0 ELSE 1 END ASC, w.priority DESC, w.created_at ASC, w.id ASC
@@ -461,7 +461,6 @@ impl CoreDb {
                 Some(b) => rusqlite::types::Value::Text(b.clone()),
                 None => rusqlite::types::Value::Null,
             },
-            rusqlite::types::Value::Text(owner_id.to_string()),
         ];
         for bot in &excluded {
             bind.push(rusqlite::types::Value::Text(bot.clone()));
