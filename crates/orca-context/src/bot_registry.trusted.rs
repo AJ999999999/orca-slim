@@ -2,12 +2,13 @@ use crate::prompt_ir::{
     add_trusted_kernel_block, sanitize_inline_untrusted, PromptBlock, MAX_TRUSTED_KERNEL_BLOCK_BYTES,
 };
 use orca_protocol::{
-    validate_slug, AppKind, BotId, ModelCatalogEntry, ModelPolicy, ModelUpgradeProposal,
-    ReviewPipelineConfig, UpgradePolicy, VerdictDecision,
+    validate_slug, AppKind, AuthorityEnvelope, AutonomyPolicy, BotContract, BotId,
+    ModelCatalogEntry, ModelPolicy, ModelUpgradeProposal, PermissionMode, ReviewPipelineConfig,
+    UpgradePolicy, VerdictDecision,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
@@ -92,10 +93,67 @@ pub struct CampaignDefinition {
 pub struct BotRegistry {
     pub config_root: PathBuf,
     pub bots: Vec<BotDefinition>,
+    pub contracts: HashMap<BotId, BotContract>,
     pub critic_soul_md: Option<String>,
     pub critic_soul_sha256: Option<String>,
     pub apps: Vec<AppDefinition>,
     pub campaigns: Vec<CampaignDefinition>,
+}
+
+/// Builds a legacy-equivalent contract from a `bot.yaml`-only definition so existing configs
+/// keep working. `read_only_default: true` (or unset) maps to the strictest ceiling.
+fn synthesize_legacy_contract(bot: &BotDefinition) -> BotContract {
+    BotContract {
+        id: bot.id.as_str().to_string(),
+        contract_version: 0,
+        display_name: bot.display_name.clone(),
+        role: bot.role.clone(),
+        envelope: AuthorityEnvelope {
+            allowed_servers: None,
+            allowed_tools: Vec::new(),
+            paths: Vec::new(),
+            permission_ceiling: match bot.read_only_default {
+                Some(false) => PermissionMode::Auto,
+                _ => PermissionMode::Ask,
+            },
+            max_concurrent: bot
+                .max_concurrent_dispatches
+                .and_then(|n| u32::try_from(n).ok()),
+            token_budget_per_item: None,
+        },
+        escalation_targets: Vec::new(),
+        autonomy_policy: AutonomyPolicy {
+            min_clean_streak: bot
+                .auto_promote_min_clean_streak
+                .and_then(|n| u32::try_from(n).ok()),
+            eligible_tiers: Vec::new(),
+            max_diff_lines: None,
+        },
+    }
+}
+
+/// Loads `bots/<slug>/contract.yaml` when present (strict: envelope is required), otherwise
+/// synthesizes a legacy contract from the bot definition.
+fn load_bot_contract(
+    config_root: &Path,
+    slug: &str,
+    bot: &BotDefinition,
+) -> Result<BotContract, String> {
+    let rel = format!("bots/{slug}/contract.yaml");
+    match read_contained_trusted_file(config_root, &rel, DEFAULT_BOT_FILE_MAX_BYTES)? {
+        Some((yaml, _)) => {
+            let contract: BotContract = serde_yaml::from_str(&yaml)
+                .map_err(|e| format!("failed to parse {rel}: {e}"))?;
+            if contract.id != slug {
+                return Err(format!(
+                    "contract id '{}' does not match bot directory '{slug}'",
+                    contract.id
+                ));
+            }
+            Ok(contract)
+        }
+        None => Ok(synthesize_legacy_contract(bot)),
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -291,6 +349,11 @@ impl BotRegistry {
                     review_pipeline: None,
                 })
                 .collect();
+            for bot in &registry.bots {
+                registry
+                    .contracts
+                    .insert(bot.id, synthesize_legacy_contract(bot));
+            }
             return Ok(registry);
         }
 
@@ -346,7 +409,7 @@ impl BotRegistry {
                 None => (None, None),
             };
 
-            registry.bots.push(BotDefinition {
+            let bot_def = BotDefinition {
                 id: bot_id,
                 display_name: parsed_yaml
                     .as_ref()
@@ -368,7 +431,10 @@ impl BotRegistry {
                 review_pipeline: parsed_yaml
                     .as_ref()
                     .and_then(|y| y.review_pipeline.clone()),
-            });
+            };
+            let contract = load_bot_contract(config_root, slug, &bot_def)?;
+            registry.contracts.insert(bot_id, contract);
+            registry.bots.push(bot_def);
         }
 
         // 2. Load roles/critic/SOUL.md
@@ -514,6 +580,10 @@ impl BotRegistry {
 
     pub fn get_bot(&self, bot_id: BotId) -> Option<&BotDefinition> {
         self.bots.iter().find(|b| b.id == bot_id)
+    }
+
+    pub fn get_contract(&self, bot_id: BotId) -> Option<&BotContract> {
+        self.contracts.get(&bot_id)
     }
 
     pub fn get_app(&self, app_id: &str) -> Option<&AppDefinition> {
@@ -964,6 +1034,61 @@ mod tests {
         let blocks = build_bot_kernel_blocks(&reg, BotId::Sre, None, false).unwrap();
         assert_eq!(blocks.len(), 1);
         assert_eq!(blocks[0].trust, crate::TrustLevel::TrustedKernel);
+    }
+
+    #[test]
+    fn bot_contract_loads_strictly_and_synthesizes_legacy_fallback() {
+        let dir = tempdir().unwrap();
+        let config = dir.path();
+
+        // Legacy config without contract.yaml: synthesized contract mirrors bot.yaml.
+        std::fs::create_dir_all(config.join("bots/sre")).unwrap();
+        std::fs::write(
+            config.join("bots/sre/bot.yaml"),
+            "id: sre\nname: SRE Bot\nmax_concurrent_dispatches: 2\nread_only_default: true\n",
+        )
+        .unwrap();
+        let reg = BotRegistry::load(config).unwrap();
+        let sre = reg.get_contract(BotId::Sre).unwrap();
+        assert_eq!(sre.contract_version, 0);
+        assert_eq!(sre.envelope.permission_ceiling, PermissionMode::Ask);
+        assert_eq!(sre.envelope.max_concurrent, Some(2));
+
+        // Explicit contract.yaml with an envelope is loaded and its allowlist preserved.
+        std::fs::create_dir_all(config.join("bots/app")).unwrap();
+        std::fs::write(
+            config.join("bots/app/contract.yaml"),
+            "id: app\ndisplay_name: App Engineer\nenvelope:\n  allowed_servers: [orca-work, git]\n  permission_ceiling: auto\n  max_concurrent: 4\n",
+        )
+        .unwrap();
+        let reg = BotRegistry::load(config).unwrap();
+        let app = reg.get_contract(BotId::App).unwrap();
+        assert_eq!(app.contract_version, 1);
+        assert_eq!(app.envelope.permission_ceiling, PermissionMode::Auto);
+        assert_eq!(
+            app.envelope.allowed_servers,
+            Some(vec!["orca-work".to_string(), "git".to_string()])
+        );
+
+        // A contract missing the required envelope must fail closed, not silently default.
+        std::fs::create_dir_all(config.join("bots/cos")).unwrap();
+        std::fs::write(
+            config.join("bots/cos/contract.yaml"),
+            "id: cos\ndisplay_name: Chief of Staff\n",
+        )
+        .unwrap();
+        let err = BotRegistry::load(config).unwrap_err();
+        assert!(err.contains("contract.yaml"), "unexpected error: {err}");
+
+        // A contract whose id does not match its directory must also fail.
+        std::fs::remove_file(config.join("bots/cos/contract.yaml")).unwrap();
+        std::fs::write(
+            config.join("bots/cos/contract.yaml"),
+            "id: sre\ndisplay_name: Wrong\nenvelope:\n  permission_ceiling: ask\n",
+        )
+        .unwrap();
+        let err = BotRegistry::load(config).unwrap_err();
+        assert!(err.contains("does not match bot directory"), "unexpected error: {err}");
     }
 
     #[test]

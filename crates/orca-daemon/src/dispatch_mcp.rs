@@ -28,11 +28,29 @@ fn save_global_mcp_servers(
         .map_err(|e| (-32000, e.to_string()))
 }
 
+/// Filters merged servers against a contract allowlist (`None` = inherit all).
+fn filter_allowed_servers(
+    mut merged: Vec<ResolvedMcpServer>,
+    allowed_servers: Option<&[String]>,
+) -> Vec<ResolvedMcpServer> {
+    if let Some(allowed) = allowed_servers {
+        merged.retain(|srv| {
+            allowed.iter().any(|a| {
+                a == &srv.config.id || srv.config.name.as_deref() == Some(a.as_str())
+            })
+        });
+    }
+    merged
+}
+
 /// Resolves merged MCP servers for a project, ensures shared stdio servers are running
 /// (restarting only when their SHA-256 config digest changes), and renders ACP `mcpServers`.
+/// When `allowed_servers` is `Some`, only servers whose id or name is listed are returned
+/// (and started); `None` inherits the full merged set.
 pub async fn resolve_mcp_servers_for_project(
     state: &Arc<DaemonState>,
     project_id: &str,
+    allowed_servers: Option<&[String]>,
 ) -> Vec<Value> {
     let global = load_global_mcp_servers(state).unwrap_or_default();
     let project_overrides = state
@@ -43,7 +61,10 @@ pub async fn resolve_mcp_servers_for_project(
         .map(|p| p.config.mcp_servers)
         .unwrap_or_default();
 
-    let merged: Vec<ResolvedMcpServer> = McpRegistry::merge(&global, &project_overrides);
+    let merged: Vec<ResolvedMcpServer> = filter_allowed_servers(
+        McpRegistry::merge(&global, &project_overrides),
+        allowed_servers,
+    );
     for srv in &merged {
         if srv.config.enabled && srv.config.shared && srv.config.transport == McpTransport::Stdio {
             if let Err(e) = state.mcp_host.ensure_started(&srv.config).await {
@@ -190,4 +211,48 @@ async fn handle_mcp_restart(
         .await
         .map_err(|e| (-32000, e.to_string()))?;
     Ok(serde_json::to_value(info).map_err(|e| (-32000, e.to_string()))?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use orca_protocol::McpServerConfig;
+
+    fn srv(id: &str, name: Option<&str>) -> ResolvedMcpServer {
+        ResolvedMcpServer {
+            config: McpServerConfig {
+                id: id.into(),
+                name: name.map(ToOwned::to_owned),
+                transport: McpTransport::Stdio,
+                command: None,
+                args: vec![],
+                url: None,
+                env: Default::default(),
+                headers: Default::default(),
+                enabled: true,
+                shared: false,
+                extra_scrub_keys: vec![],
+            },
+            config_digest: "d".into(),
+            source: "test".into(),
+        }
+    }
+
+    #[test]
+    fn allowlist_filters_by_id_or_name_and_none_inherits_all() {
+        let all = vec![srv("orca-work", None), srv("git", Some("git-tools")), srv("shell", None)];
+        let inherited = filter_allowed_servers(all.clone(), None);
+        assert_eq!(inherited.len(), 3);
+
+        let allowed = vec!["orca-work".to_string(), "git-tools".to_string()];
+        let filtered = filter_allowed_servers(all, Some(&allowed));
+        let ids: Vec<&str> = filtered.iter().map(|s| s.config.id.as_str()).collect();
+        assert_eq!(ids, vec!["orca-work", "git"]);
+
+        let none_allowed = filter_allowed_servers(
+            vec![srv("orca-work", None), srv("shell", None)],
+            Some(&[]),
+        );
+        assert!(none_allowed.is_empty());
+    }
 }

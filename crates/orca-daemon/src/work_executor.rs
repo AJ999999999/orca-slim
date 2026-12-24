@@ -44,7 +44,9 @@ pub struct AgentTurnRequest {
     pub model: Option<String>,
     pub require_pinned_model: bool,
     pub is_critic: bool,
-    pub permission_mode: orca_protocol::PermissionMode,
+    pub permission_mode: PermissionMode,
+    /// Contract allowlist of MCP server ids; `None` inherits all project servers.
+    pub allowed_servers: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone)]
@@ -79,7 +81,12 @@ impl WorkAgentRunner for AcpWorkAgentRunner {
 
             let (mcp_servers, project_env) = match req.project_id.as_deref() {
                 Some(pid) => {
-                    let servers = crate::dispatch_mcp::resolve_mcp_servers_for_project(&state, pid).await;
+                    let servers = crate::dispatch_mcp::resolve_mcp_servers_for_project(
+                        &state,
+                        pid,
+                        req.allowed_servers.as_deref(),
+                    )
+                    .await;
                     let env = state
                         .core_db
                         .get_project(pid)
@@ -931,6 +938,8 @@ async fn run_claimed_work_item_inner(
     let registry = BotRegistry::load(config_root).map_err(|e| format!("bot registry load failed: {e}"))?;
     let (project_id, cwd) = resolve_execution_target(state, &item)?;
     let bot_def = registry.get_bot(item.owner_bot);
+    let contract = registry.get_contract(item.owner_bot);
+    let allowed_servers = contract.and_then(|c| c.envelope.allowed_servers.clone());
 
     let mut writer_blocks = build_bot_kernel_blocks(&registry, item.owner_bot, Some(&item.app_id), false)
         .map_err(|e| format!("writer kernel build failed: {e}"))?;
@@ -971,8 +980,11 @@ async fn run_claimed_work_item_inner(
     let writer_agent = resolve_agent_kind(&item);
     let (critic_agent, critic_model, critic_require_pin) =
         resolve_critic_policy(bot_def, writer_agent, writer_model.clone(), writer_require_pin);
-    let writer_permission = resolve_permission_mode(bot_def, false);
+    let writer_permission = contract
+        .map(|c| c.envelope.permission_ceiling)
+        .unwrap_or_else(|| resolve_permission_mode(bot_def, false));
     let critic_permission = resolve_permission_mode(bot_def, true);
+    let contract_version = contract.map(|c| i64::from(c.contract_version));
 
     // 0. Stamp the kernel/model lineage that produced this attempt (audit + result-cache key).
     let item = state
@@ -985,7 +997,7 @@ async fn run_claimed_work_item_inner(
                 .get_app(&item.app_id)
                 .and_then(|a| a.card_sha256.as_deref()),
             writer_model.as_deref(),
-            None,
+            contract_version,
             now_ms,
         )
         .map_err(|e| e.to_string())?;
@@ -1021,6 +1033,7 @@ async fn run_claimed_work_item_inner(
             require_pinned_model: writer_require_pin,
             is_critic: false,
             permission_mode: writer_permission,
+            allowed_servers: allowed_servers.clone(),
         })
         .await?;
 
@@ -1210,6 +1223,7 @@ async fn run_claimed_work_item_inner(
             require_pinned_model: critic_require_pin,
             is_critic: true,
             permission_mode: critic_permission,
+            allowed_servers,
         })
         .await
         .map_err(|e| format!("critic turn failed: {e}"))?;
@@ -1362,9 +1376,14 @@ pub async fn drain_queued_work_items(
             reg.bots
                 .iter()
                 .filter_map(|b| {
-                    b.max_concurrent_dispatches
-                        .and_then(|n| u32::try_from(n).ok())
-                        .map(|n| (b.id, n))
+                    let limit = reg
+                        .get_contract(b.id)
+                        .and_then(|c| c.envelope.max_concurrent)
+                        .or_else(|| {
+                            b.max_concurrent_dispatches
+                                .and_then(|n| u32::try_from(n).ok())
+                        });
+                    limit.map(|n| (b.id, n))
                 })
                 .collect()
         })

@@ -916,7 +916,7 @@ async fn dispatch_inner(
                 });
             }
             let instructions_text = compile_prompt_ir(&blocks);
-            let mcp_servers = resolve_mcp_servers_for_project(state, &project.id).await;
+            let mcp_servers = resolve_mcp_servers_for_project(state, &project.id, None).await;
 
             let session_id = Uuid::new_v4().to_string();
             let now = Utc::now().timestamp_millis();
