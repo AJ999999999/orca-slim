@@ -34,6 +34,8 @@ CREATE TABLE IF NOT EXISTS work_items (
   kernel_card_sha TEXT,
   model_id TEXT,
   contract_version INTEGER,
+  critic_wrong_count INTEGER,
+  critic_doubtful_count INTEGER,
   created_at INTEGER NOT NULL,
   updated_at INTEGER NOT NULL
 );
@@ -119,6 +121,8 @@ pub fn migrate_work_item_lineage(conn: &rusqlite::Connection) -> StorageResult<(
         ("kernel_card_sha", "ALTER TABLE work_items ADD COLUMN kernel_card_sha TEXT"),
         ("model_id", "ALTER TABLE work_items ADD COLUMN model_id TEXT"),
         ("contract_version", "ALTER TABLE work_items ADD COLUMN contract_version INTEGER"),
+        ("critic_wrong_count", "ALTER TABLE work_items ADD COLUMN critic_wrong_count INTEGER"),
+        ("critic_doubtful_count", "ALTER TABLE work_items ADD COLUMN critic_doubtful_count INTEGER"),
     ];
     for (col, sql) in additions {
         if !existing.contains(col) {
@@ -223,6 +227,8 @@ fn map_work_item(r: &Row<'_>) -> rusqlite::Result<WorkItem> {
         kernel_card_sha: r.get(26)?,
         model_id: r.get(27)?,
         contract_version: r.get(28)?,
+        critic_wrong_count: r.get(29)?,
+        critic_doubtful_count: r.get(30)?,
         created_at: r.get(18)?,
         updated_at: r.get(19)?,
     })
@@ -232,7 +238,7 @@ const WORK_ITEM_COLS: &str = "id, app_id, app_kind, owner_bot, dedupe_key, title
     priority, attempt, max_attempts, lease_owner, lease_expires_at, last_error, payload_json, \
     eval_digest, critic_digest, gate_digest, pack_digest, created_at, updated_at, \
     lane, campaign_id, wave_id, track, kernel_soul_sha, kernel_memory_sha, kernel_card_sha, \
-    model_id, contract_version";
+    model_id, contract_version, critic_wrong_count, critic_doubtful_count";
 
 impl CoreDb {
     pub fn enqueue_work_item(&self, input: &EnqueueWorkItemInput) -> StorageResult<WorkItem> {
@@ -680,6 +686,28 @@ impl CoreDb {
         Ok(updated)
     }
 
+    /// Records the critic report's `wrong_count`/`doubtful_count` on the work item so bot
+    /// metrics can separate "critic passed, human rejected" from "critic flagged it".
+    pub fn record_work_item_critic_outcome(
+        &self,
+        work_item_id: &str,
+        wrong_count: i64,
+        doubtful_count: i64,
+        now_ms: i64,
+    ) -> StorageResult<()> {
+        self.assert_active()?;
+        let conn = self.lock_conn();
+        conn.execute(
+            "UPDATE work_items
+             SET critic_wrong_count = ?2,
+                 critic_doubtful_count = ?3,
+                 updated_at = ?4
+             WHERE id = ?1",
+            params![work_item_id, wrong_count, doubtful_count, now_ms],
+        )?;
+        Ok(())
+    }
+
     pub fn acquire_app_lock(
         &self,
         app_id: &str,
@@ -1035,8 +1063,9 @@ impl CoreDb {
     pub fn compute_bot_metrics(&self, bot_id: BotId) -> StorageResult<BotMetrics> {
         let conn = self.lock_conn();
         let mut stmt = conn.prepare(
-            "SELECT g.verdict_json, g.created_at, g.updated_at
+            "SELECT g.verdict_json, g.created_at, g.updated_at, COALESCE(w.critic_wrong_count, 0)
              FROM decision_gates g
+             LEFT JOIN work_items w ON w.id = g.work_item_id
              WHERE g.owner_bot = ?1 AND g.verdict_json IS NOT NULL
              ORDER BY g.updated_at DESC",
         )?;
@@ -1044,6 +1073,7 @@ impl CoreDb {
         let mut total_decided = 0u64;
         let mut false_passes = 0u64;
         let mut false_escalations = 0u64;
+        let mut critic_false_passes = 0u64;
         let mut clean_streak = 0u64;
         let mut streak_broken = false;
         let mut total_gate_ms = 0i64;
@@ -1053,11 +1083,12 @@ impl CoreDb {
                 r.get::<_, String>(0)?,
                 r.get::<_, i64>(1)?,
                 r.get::<_, i64>(2)?,
+                r.get::<_, i64>(3)?,
             ))
         })?;
 
         for row in rows {
-            let (verdict_json, created_at, updated_at) = row?;
+            let (verdict_json, created_at, updated_at, critic_wrong_count) = row?;
             let verdict: ReviewVerdict = serde_json::from_str(&verdict_json)?;
             total_decided += 1;
             let gate_duration = (verdict.decided_at.max(updated_at) - created_at).max(0);
@@ -1071,6 +1102,10 @@ impl CoreDb {
                 }
                 VerdictDecision::RequestChanges | VerdictDecision::Reject => {
                     false_passes += 1;
+                    // Critic passed the output (wrong_count == 0) yet a human rejected it.
+                    if critic_wrong_count <= 0 {
+                        critic_false_passes += 1;
+                    }
                     streak_broken = true;
                 }
                 VerdictDecision::Skip => {
@@ -1079,6 +1114,14 @@ impl CoreDb {
                 }
             }
         }
+
+        // Work items the critic flagged (bounced before reaching a human gate).
+        let writer_rejected: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM work_items
+             WHERE owner_bot = ?1 AND critic_wrong_count IS NOT NULL AND critic_wrong_count > 0",
+            params![bot_id.as_str()],
+            |r| r.get(0),
+        )?;
 
         let denom = total_decided.max(1) as f64;
         let false_pass_rate = if total_decided == 0 {
@@ -1110,6 +1153,8 @@ impl CoreDb {
             root_cause_hit_rate,
             avg_gate_time_ms,
             clean_streak,
+            critic_false_pass_count: critic_false_passes,
+            writer_rejected_count: writer_rejected.max(0) as u64,
         })
     }
 }
@@ -1273,6 +1318,60 @@ mod tests {
             wave_id: None,
             track: None,
         }
+    }
+
+    #[test]
+    fn bot_metrics_split_critic_false_pass_from_writer_rejected() {
+        let db = CoreDb::open_in_memory().unwrap();
+        db.enqueue_work_item(&sample_input("wi-m1", "app-a", "m:1"))
+            .unwrap();
+        db.enqueue_work_item(&sample_input("wi-m2", "app-b", "m:2"))
+            .unwrap();
+        db.record_work_item_critic_outcome("wi-m1", 0, 0, 1_100)
+            .unwrap();
+        db.record_work_item_critic_outcome("wi-m2", 2, 0, 1_100)
+            .unwrap();
+
+        let gate = DecisionGate {
+            id: "gate-wi-m1".into(),
+            work_item_id: "wi-m1".into(),
+            app_id: "app-a".into(),
+            owner_bot: BotId::Sre,
+            title: "t".into(),
+            summary: DecisionSummary {
+                headline: "h".into(),
+                recommendation: "r".into(),
+                rationale: "why".into(),
+                risks: vec![],
+                likely_failure_point: None,
+                strongest_counter_argument: None,
+            },
+            options: vec![],
+            evidence: vec![],
+            verdict: None,
+            created_at: 1_000,
+            updated_at: 1_000,
+        };
+        db.upsert_decision_gate(&gate).unwrap();
+        db.submit_gate_verdict(
+            "gate-wi-m1",
+            &ReviewVerdict {
+                decision: VerdictDecision::RequestChanges,
+                selected_option_id: None,
+                note: None,
+                pinned_comments: vec![],
+                save_as_golden: false,
+                decided_at: 1_200,
+            },
+            1_200,
+        )
+        .unwrap();
+
+        let metrics = db.compute_bot_metrics(BotId::Sre).unwrap();
+        assert_eq!(metrics.total_decided, 1);
+        assert_eq!(metrics.critic_false_pass_count, 1);
+        assert_eq!(metrics.writer_rejected_count, 1);
+        assert_eq!(metrics.false_pass_rate, 1.0);
     }
 
     #[test]

@@ -363,6 +363,10 @@ pub struct WorkItem {
     pub model_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub contract_version: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub critic_wrong_count: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub critic_doubtful_count: Option<i64>,
     pub created_at: i64,
     pub updated_at: i64,
 }
@@ -752,6 +756,12 @@ pub struct BotMetrics {
     pub root_cause_hit_rate: f64,
     pub avg_gate_time_ms: f64,
     pub clean_streak: u64,
+    /// Human rejected a gate that the critic had passed (`critic_wrong_count == 0`).
+    #[serde(default)]
+    pub critic_false_pass_count: u64,
+    /// Work items bounced at the critic stage (`critic_wrong_count > 0`).
+    #[serde(default)]
+    pub writer_rejected_count: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -1226,6 +1226,12 @@ async fn run_claimed_work_item_inner(
     let critic_digest =
         write_run_artifact_atomic(runs_root, &item.id, "critic_report.json", &critic_bytes)
             .map_err(|(_, msg)| msg)?;
+    let _ = state.core_db.record_work_item_critic_outcome(
+        &item.id,
+        i64::from(critic_report.wrong_count),
+        i64::from(critic_report.doubtful_count),
+        done_ts,
+    );
 
     // 4. Write decision-gate.json + review.html if critic passed, then run hard gate validator.
     let mut created_gate_id = None;
