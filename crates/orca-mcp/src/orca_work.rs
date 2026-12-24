@@ -75,6 +75,23 @@ pub fn orca_work_tool_specs() -> Vec<OrcaWorkToolSpec> {
             }),
         },
         OrcaWorkToolSpec {
+            name: "orca_knowledge_search",
+            description: "Pull active knowledge entries (skeleton facts + quotes) in scope, recording a used citation (read-only).",
+            read_only: true,
+            input_schema: json!({
+                "type": "object",
+                "required": ["query"],
+                "properties": {
+                    "query": { "type": "string" },
+                    "app_id": { "type": "string" },
+                    "bot_id": { "type": "string" },
+                    "work_item_id": { "type": "string" },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 20 }
+                },
+                "additionalProperties": false
+            }),
+        },
+        OrcaWorkToolSpec {
             name: "orca_insights_query",
             description: "Search distilled JudgmentAssets and historical decisions in orca-index.db (read-only).",
             read_only: true,
@@ -139,6 +156,33 @@ pub fn translate_orca_work_tool(tool_name: &str, args: Value) -> Result<OrcaWork
                 params: json!({ "gate_id": gate_id }),
             })
         }
+        "orca_knowledge_search" => {
+            let q = obj
+                .get("query")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| "missing query".to_string())?;
+            for key in ["app_id", "bot_id", "work_item_id"] {
+                if let Some(v) = obj.get(key).and_then(Value::as_str) {
+                    orca_protocol::validate_slug(v)?;
+                }
+            }
+            let limit = obj
+                .get("limit")
+                .and_then(Value::as_u64)
+                .unwrap_or(5)
+                .clamp(1, 20);
+            let mut params = json!({ "query": q, "limit": limit });
+            for key in ["app_id", "bot_id", "work_item_id"] {
+                if let Some(v) = obj.get(key).and_then(Value::as_str) {
+                    params[key] = json!(v);
+                }
+            }
+            Ok(OrcaWorkRpcCall {
+                rpc_method: "knowledge.search".into(),
+                params,
+            })
+        }
         "orca_insights_query" => {
             let q = obj
                 .get("query")
@@ -161,7 +205,7 @@ mod tests {
 
     #[test]
     fn orca_work_tools_allowlist_and_reject_traversal() {
-        assert_eq!(orca_work_tool_specs().len(), 5);
+        assert_eq!(orca_work_tool_specs().len(), 6);
         assert!(translate_orca_work_tool(
             "orca_work_item_get",
             json!({ "work_item_id": "../secret" })
@@ -181,5 +225,21 @@ mod tests {
         .unwrap();
         assert_eq!(ok.rpc_method, "work_item.enqueue");
         assert!(translate_orca_work_tool("orca_drop_db", json!({})).is_err());
+
+        // Knowledge pull: validates slugs, clamps limit, rejects empty query.
+        let pull = translate_orca_work_tool(
+            "orca_knowledge_search",
+            json!({ "query": "invoice rounding", "app_id": "billing-api", "limit": 99 }),
+        )
+        .unwrap();
+        assert_eq!(pull.rpc_method, "knowledge.search");
+        assert_eq!(pull.params["limit"], 20);
+        assert_eq!(pull.params["app_id"], "billing-api");
+        assert!(translate_orca_work_tool("orca_knowledge_search", json!({ "query": " " })).is_err());
+        assert!(translate_orca_work_tool(
+            "orca_knowledge_search",
+            json!({ "query": "x", "app_id": "../escape" })
+        )
+        .is_err());
     }
 }

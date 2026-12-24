@@ -303,7 +303,7 @@ fn knowledge_hit_in_scope(hit: &KnowledgeFtsHit, item: &WorkItem) -> bool {
 /// evidence refs are injected; the prose `body` (rationale / obiter dicta) is never
 /// injected. Entries that predate the skeleton fall back to a truncated body so
 /// existing ledgers keep working.
-fn render_knowledge_entry_line(entry: &KnowledgeEntryRecord) -> String {
+pub(crate) fn render_knowledge_entry_line(entry: &KnowledgeEntryRecord) -> String {
     let header = format!(
         "- [{}|{}] {}",
         entry.id,

@@ -92,6 +92,7 @@ pub async fn try_handle_work_with_roots(
         "knowledge.list" => Some(handle_knowledge_list(state, &params)),
         "knowledge.promote" => Some(handle_knowledge_promote(state, &params)),
         "knowledge.retire" => Some(handle_knowledge_retire(state, &params)),
+        "knowledge.search" => Some(handle_knowledge_search(state, &params)),
         "knowledge.trial_list" => Some(handle_knowledge_trial_list(state, &params)),
         "knowledge.trial_attack" => Some(handle_knowledge_trial_attack(state, &params)),
         "knowledge.trial_defense" => Some(handle_knowledge_trial_defense(state, &params)),
@@ -1724,6 +1725,84 @@ fn handle_bot_autonomy_grants(
         .list_autonomy_grants(bot_id, active_only)
         .map_err(map_storage_err)?;
     Ok(json!({ "grants": grants }))
+}
+
+fn handle_knowledge_search(
+    state: &Arc<DaemonState>,
+    params: &Value,
+) -> Result<Value, (i32, String)> {
+    let query = req_str(params, "query")?;
+    let limit = params
+        .get("limit")
+        .and_then(Value::as_u64)
+        .unwrap_or(5)
+        .clamp(1, 20) as usize;
+    let app_id = params.get("app_id").and_then(Value::as_str);
+    let bot_id = params.get("bot_id").and_then(Value::as_str);
+    let work_item_id = params.get("work_item_id").and_then(Value::as_str);
+    let now_ms = Utc::now().timestamp_millis();
+    let hits = state
+        .index_db
+        .search_knowledge_fts_terms(&query, true, 50)
+        .map_err(|e| (-32000, e.to_string()))?;
+    let context = format!(
+        "{} app_id={} bot_id={}",
+        query,
+        app_id.unwrap_or(""),
+        bot_id.unwrap_or("")
+    );
+    let mut entries = Vec::new();
+    for hit in hits {
+        if entries.len() >= limit {
+            break;
+        }
+        let in_scope = match hit.scope.as_str() {
+            "global" => true,
+            "app" => app_id.is_some() && hit.scope_id.as_deref() == app_id,
+            "bot" => bot_id.is_some() && hit.scope_id.as_deref() == bot_id,
+            _ => false,
+        };
+        if !in_scope {
+            continue;
+        }
+        let Ok(Some(entry)) = state.core_db.get_knowledge_entry(&hit.id) else {
+            continue;
+        };
+        if entry.status != "active" {
+            continue;
+        }
+        if entry.expires_at.is_some_and(|exp| exp <= now_ms) {
+            continue;
+        }
+        if entry
+            .narrowing_clauses
+            .iter()
+            .any(|clause| clause.matches_context(&context))
+        {
+            continue;
+        }
+        let _ = state.core_db.record_knowledge_event(
+            &entry.id,
+            work_item_id,
+            None,
+            "used",
+            Some("knowledge.search"),
+            app_id.or(entry.scope_id.as_deref()),
+            now_ms,
+        );
+        entries.push(json!({
+            "id": entry.id,
+            "kind": entry.kind,
+            "title": entry.title,
+            "scope": entry.scope,
+            "scope_id": entry.scope_id,
+            "trust_tier": entry.trust_tier,
+            "material_facts": entry.material_facts,
+            "narrowing_clauses": entry.narrowing_clauses,
+            "rendered": crate::work_executor::render_knowledge_entry_line(&entry),
+        }));
+    }
+    Ok(json!({ "entries": entries }))
 }
 
 fn handle_knowledge_lifecycle_evaluate(
@@ -4309,5 +4388,116 @@ mod tests {
                 .status,
             "active"
         );
+    }
+
+    #[tokio::test]
+    async fn knowledge_search_pull_returns_skeleton_filters_scope_and_records_used() {
+        let dir = tempdir().unwrap();
+        let state = test_state(dir.path());
+        let config_root = dir.path().join("config");
+        let runs_root = dir.path().join("runs");
+        let evals_root = dir.path().join("evals");
+
+        let seed = |id: &str, scope: &str, scope_id: Option<&str>, title: &str, clauses: Vec<orca_protocol::NarrowingClause>| {
+            let entry = state
+                .core_db
+                .insert_knowledge_entry(&NewKnowledgeEntryInput {
+                    id: id.into(),
+                    scope: scope.into(),
+                    scope_id: scope_id.map(ToOwned::to_owned),
+                    kind: "pattern".into(),
+                    status: "active".into(),
+                    trust_tier: "advisory".into(),
+                    title: title.into(),
+                    body: "invoice rounding OBITER_DICTA_MUST_NOT_APPEAR".into(),
+                    applies_when: None,
+                    failure_boundary: None,
+                    provenance_json: "{}".into(),
+                    evidence_status: "verified".into(),
+                    evidence_ref: None,
+                    conflict_with: None,
+                    manual_override: false,
+                    expires_at: None,
+                    now_ms: 1_000,
+                    source_file: None,
+                    source_hash: None,
+                    trigger_traits: vec![],
+                    authority_level: "project_adr".into(),
+                    superseded_by: None,
+                    invalidates_when: None,
+                    last_verified_at: None,
+                    material_facts: vec![MaterialFact::new(
+                        "Use HALF_EVEN for invoice rounding",
+                        "Use HALF_EVEN for invoice rounding",
+                        "adr-12",
+                    )],
+                    narrowing_clauses: clauses,
+                })
+                .unwrap();
+            state
+                .index_db
+                .upsert_knowledge_fts(
+                    &entry.id,
+                    &entry.scope,
+                    entry.scope_id.as_deref(),
+                    &entry.kind,
+                    &entry.status,
+                    &entry.trust_tier,
+                    &entry.title,
+                    &entry.body,
+                    entry.updated_at,
+                )
+                .unwrap();
+        };
+        seed("kn-pull-global", "global", None, "Invoice rounding rule", vec![]);
+        seed("kn-pull-other", "app", Some("other-app"), "Invoice rounding other", vec![]);
+        seed(
+            "kn-pull-narrowed",
+            "global",
+            None,
+            "Invoice rounding narrowed",
+            vec![orca_protocol::NarrowingClause::new("app_id=billing-api", None)],
+        );
+
+        let res = try_handle_work_with_roots(
+            &state,
+            "knowledge.search",
+            json!({
+                "query": "invoice rounding",
+                "app_id": "billing-api",
+                "bot_id": "app",
+                "work_item_id": "wi-k1",
+                "limit": 5
+            }),
+            &config_root,
+            &runs_root,
+            &evals_root,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+
+        let entries = res["entries"].as_array().unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0]["id"], "kn-pull-global");
+        let rendered = entries[0]["rendered"].as_str().unwrap();
+        assert!(rendered.contains("quote: \"Use HALF_EVEN for invoice rounding\""));
+        assert!(rendered.contains("evidence: adr-12"));
+        assert!(!rendered.contains("OBITER_DICTA_MUST_NOT_APPEAR"));
+
+        let entry = state
+            .core_db
+            .get_knowledge_entry("kn-pull-global")
+            .unwrap()
+            .unwrap();
+        assert_eq!(entry.used_count, 1);
+        assert_eq!(entry.impression_count, 0);
+        let citations = state
+            .core_db
+            .list_knowledge_citations_for_work_item("wi-k1")
+            .unwrap();
+        assert!(citations
+            .iter()
+            .any(|(id, ev)| id == "kn-pull-global" && ev == "used"));
     }
 }
