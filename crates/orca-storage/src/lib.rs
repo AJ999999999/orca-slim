@@ -22,7 +22,9 @@ pub use mailbox::{
     compute_dispatch_nonce_hmac, DispatchBrief, DispatchCreated, MailboxMessageRecord, RunRecord,
     TaskRecord,
 };
-pub use work_items::{EnqueueWorkItemInput, TransitionWorkItemArgs, DEFAULT_MAX_ATTEMPTS};
+pub use work_items::{
+    EnqueueWorkItemInput, ResultCacheEntry, TransitionWorkItemArgs, DEFAULT_MAX_ATTEMPTS,
+};
 pub use scheduler::{
     BackgroundJobRecord, LittlesLawCheck, PromotedTask, ReviewQueueTask, SchedulerCounts,
     SchedulerMetrics,

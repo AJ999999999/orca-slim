@@ -83,6 +83,19 @@ CREATE TABLE IF NOT EXISTS waves (
   updated_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_waves_campaign ON waves(campaign_id, order_index ASC);
+
+CREATE TABLE IF NOT EXISTS result_cache (
+  cache_key TEXT PRIMARY KEY,
+  dedupe_key TEXT NOT NULL,
+  app_id TEXT NOT NULL,
+  model_id TEXT,
+  writer_output TEXT NOT NULL,
+  critic_report_json TEXT NOT NULL,
+  hit_count INTEGER NOT NULL DEFAULT 0,
+  created_at INTEGER NOT NULL,
+  last_hit_at INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_result_cache_dedupe ON result_cache(dedupe_key, created_at DESC);
 "#;
 
 /// Idempotently adds ontology columns (`lane`, `campaign_id`, `wave_id`, `track`) to existing DBs.
@@ -1579,5 +1592,108 @@ mod tests {
         assert_eq!(reaped.len(), 1);
         assert_eq!(reaped[0].id, "wi-reap-1");
         assert_eq!(reaped[0].state, WorkItemState::Failed);
+    }
+}
+
+/// One content-addressed, critic-verified result: writer output + critic report.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct ResultCacheEntry {
+    pub cache_key: String,
+    pub dedupe_key: String,
+    pub app_id: String,
+    pub model_id: Option<String>,
+    pub writer_output: String,
+    pub critic_report_json: String,
+    pub hit_count: i64,
+    pub created_at: i64,
+    pub last_hit_at: Option<i64>,
+}
+
+impl CoreDb {
+    const RESULT_CACHE_COLS: &'static str = "cache_key, dedupe_key, app_id, model_id, \
+        writer_output, critic_report_json, hit_count, created_at, last_hit_at";
+
+    fn map_result_cache_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ResultCacheEntry> {
+        Ok(ResultCacheEntry {
+            cache_key: r.get(0)?,
+            dedupe_key: r.get(1)?,
+            app_id: r.get(2)?,
+            model_id: r.get(3)?,
+            writer_output: r.get(4)?,
+            critic_report_json: r.get(5)?,
+            hit_count: r.get(6)?,
+            created_at: r.get(7)?,
+            last_hit_at: r.get(8)?,
+        })
+    }
+
+    pub fn get_result_cache(&self, cache_key: &str) -> StorageResult<Option<ResultCacheEntry>> {
+        let conn = self.lock_conn();
+        Ok(conn
+            .query_row(
+                &format!(
+                    "SELECT {} FROM result_cache WHERE cache_key = ?1",
+                    Self::RESULT_CACHE_COLS
+                ),
+                params![cache_key],
+                Self::map_result_cache_row,
+            )
+            .optional()?)
+    }
+
+    /// Stores (or refreshes) a cache entry. Only critic-verified results may be stored;
+    /// callers must enforce that. Refreshing keeps the original `hit_count` and `created_at`.
+    pub fn put_result_cache(
+        &self,
+        cache_key: &str,
+        dedupe_key: &str,
+        app_id: &str,
+        model_id: Option<&str>,
+        writer_output: &str,
+        critic_report_json: &str,
+        now_ms: i64,
+    ) -> StorageResult<ResultCacheEntry> {
+        self.assert_active()?;
+        let conn = self.lock_conn();
+        conn.execute(
+            "INSERT INTO result_cache
+               (cache_key, dedupe_key, app_id, model_id, writer_output, critic_report_json,
+                hit_count, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, ?7)
+             ON CONFLICT(cache_key) DO UPDATE SET
+               writer_output = excluded.writer_output,
+               critic_report_json = excluded.critic_report_json,
+               model_id = excluded.model_id",
+            params![
+                cache_key,
+                dedupe_key,
+                app_id,
+                model_id,
+                writer_output,
+                critic_report_json,
+                now_ms
+            ],
+        )?;
+        Ok(conn.query_row(
+            &format!(
+                "SELECT {} FROM result_cache WHERE cache_key = ?1",
+                Self::RESULT_CACHE_COLS
+            ),
+            params![cache_key],
+            Self::map_result_cache_row,
+        )?)
+    }
+
+    /// Records a cache hit: increments `hit_count` and stamps `last_hit_at`.
+    pub fn touch_result_cache(&self, cache_key: &str, now_ms: i64) -> StorageResult<()> {
+        self.assert_active()?;
+        let conn = self.lock_conn();
+        conn.execute(
+            "UPDATE result_cache
+               SET hit_count = hit_count + 1, last_hit_at = ?2
+             WHERE cache_key = ?1",
+            params![cache_key, now_ms],
+        )?;
+        Ok(())
     }
 }

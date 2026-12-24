@@ -934,6 +934,30 @@ fn escalate_circuit_breaker(
     Ok(failed)
 }
 
+/// Content address of a work item's *inputs*: same dedupe key, payload, kernels, model and
+/// contract version => same inputs => a previously critic-verified result is reusable.
+fn compute_result_cache_key(item: &WorkItem, model_id: Option<&str>) -> String {
+    use sha2::{Digest, Sha256};
+    let payload_json = serde_json::to_string(&item.payload).unwrap_or_default();
+    let payload_sha = hex::encode(Sha256::digest(payload_json.as_bytes()));
+    let material = [
+        item.dedupe_key.as_str(),
+        payload_sha.as_str(),
+        item.kernel_soul_sha.as_deref().unwrap_or(""),
+        item.kernel_memory_sha.as_deref().unwrap_or(""),
+        item.kernel_card_sha.as_deref().unwrap_or(""),
+        model_id.unwrap_or(""),
+        item.owner_bot.as_str(),
+    ]
+    .join("\n");
+    let contract = item
+        .contract_version
+        .map(|v| v.to_string())
+        .unwrap_or_default();
+    let material = format!("{material}\n{contract}");
+    hex::encode(Sha256::digest(material.as_bytes()))
+}
+
 /// Executes a single already-claimed (`Leased`) work item through:
 /// `executing` -> `eval_running` -> `critic_review` -> `review_ready` (or requeue/failed).
 /// Guarantees any unexpected error after claiming triggers `fail_or_requeue` so nothing stalls.
@@ -1059,22 +1083,51 @@ async fn run_claimed_work_item_inner(
         .map_err(|e| e.to_string())?;
     emit_work_item_changed(state, &item, None);
 
+    // Content-addressed result cache: only critic-verified (wrong_count == 0) results are
+    // cached, and the key covers dedupe key, payload, kernels, model and contract version.
+    let cache_key = compute_result_cache_key(&item, writer_model.as_deref());
+    let writer_model_id = writer_model.clone();
+    let cached_entry = state
+        .core_db
+        .get_result_cache(&cache_key)
+        .ok()
+        .flatten()
+        .filter(|entry| {
+            serde_json::from_str::<CriticReport>(&entry.critic_report_json)
+                .map(|report| report.wrong_count == 0)
+                .unwrap_or(false)
+        });
+
     let writer_session_id = format!("wi-writer-{}", Uuid::new_v4().simple());
-    let writer_out = runner
-        .run_turn(AgentTurnRequest {
-            session_id: writer_session_id.clone(),
-            agent: writer_agent,
-            project_id: project_id.clone(),
-            cwd: cwd.clone(),
-            instructions_text: writer_instructions,
-            prompt_text: build_writer_prompt(&item),
-            model: writer_model,
-            require_pinned_model: writer_require_pin,
-            is_critic: false,
-            permission_mode: writer_permission,
-            allowed_servers: allowed_servers.clone(),
-        })
-        .await?;
+    let (writer_out, cached_critic) = if let Some(entry) = cached_entry {
+        let _ = state
+            .core_db
+            .touch_result_cache(&cache_key, Utc::now().timestamp_millis());
+        (
+            AgentTurnOutput {
+                text: entry.writer_output.clone(),
+                duration_ms: 0,
+            },
+            Some(entry),
+        )
+    } else {
+        let out = runner
+            .run_turn(AgentTurnRequest {
+                session_id: writer_session_id.clone(),
+                agent: writer_agent,
+                project_id: project_id.clone(),
+                cwd: cwd.clone(),
+                instructions_text: writer_instructions,
+                prompt_text: build_writer_prompt(&item),
+                model: writer_model,
+                require_pinned_model: writer_require_pin,
+                is_critic: false,
+                permission_mode: writer_permission,
+                allowed_servers: allowed_servers.clone(),
+            })
+            .await?;
+        (out, None)
+    };
 
     // 2. Executing -> EvalRunning
     let eval_ts = Utc::now().timestamp_millis();
@@ -1111,7 +1164,11 @@ async fn run_claimed_work_item_inner(
         EvalCheck {
             name: "writer_turn_completed".into(),
             passed: true,
-            detail: Some("writer ACP turn completed without transport error".into()),
+            detail: Some(if cached_critic.is_some() {
+                format!("writer output served from result cache ({cache_key})")
+            } else {
+                "writer ACP turn completed without transport error".into()
+            }),
             duration_ms: writer_out.duration_ms,
             evidence_status: "verified".into(),
         },
@@ -1250,31 +1307,54 @@ async fn run_claimed_work_item_inner(
         .map_err(|e| format!("critic kernel build failed: {e}"))?;
     let critic_instructions = compile_prompt_ir(&critic_blocks);
     let critic_session_id = format!("wi-critic-{}", Uuid::new_v4().simple());
-    let critic_out = runner
-        .run_turn(AgentTurnRequest {
-            session_id: critic_session_id.clone(),
-            agent: critic_agent,
-            project_id,
-            cwd,
-            instructions_text: critic_instructions,
-            prompt_text: build_critic_prompt(&item, &writer_out.text, &eval_report.summary),
-            model: critic_model,
-            require_pinned_model: critic_require_pin,
-            is_critic: true,
-            permission_mode: critic_permission,
-            allowed_servers,
-        })
-        .await
-        .map_err(|e| format!("critic turn failed: {e}"))?;
-
     let done_ts = Utc::now().timestamp_millis();
-    let critic_report = parse_critic_report(
-        &item.id,
-        &writer_session_id,
-        &critic_session_id,
-        &critic_out.text,
-        done_ts,
-    );
+    let critic_report = if let Some(entry) = &cached_critic {
+        let mut report: CriticReport = serde_json::from_str(&entry.critic_report_json)
+            .map_err(|e| format!("cached critic report is corrupt: {e}"))?;
+        report.work_item_id = item.id.clone();
+        report.writer_session_id = writer_session_id.clone();
+        report.critic_session_id = critic_session_id.clone();
+        report.created_at = done_ts;
+        report
+    } else {
+        let critic_out = runner
+            .run_turn(AgentTurnRequest {
+                session_id: critic_session_id.clone(),
+                agent: critic_agent,
+                project_id,
+                cwd,
+                instructions_text: critic_instructions,
+                prompt_text: build_critic_prompt(&item, &writer_out.text, &eval_report.summary),
+                model: critic_model,
+                require_pinned_model: critic_require_pin,
+                is_critic: true,
+                permission_mode: critic_permission,
+                allowed_servers,
+            })
+            .await
+            .map_err(|e| format!("critic turn failed: {e}"))?;
+        parse_critic_report(
+            &item.id,
+            &writer_session_id,
+            &critic_session_id,
+            &critic_out.text,
+            done_ts,
+        )
+    };
+    // Store critic-verified results so identical inputs never pay for writer+critic again.
+    if cached_critic.is_none() && critic_report.wrong_count == 0 {
+        if let Ok(report_json) = serde_json::to_string(&critic_report) {
+            let _ = state.core_db.put_result_cache(
+                &cache_key,
+                &item.dedupe_key,
+                &item.app_id,
+                writer_model_id.as_deref(),
+                &writer_out.text,
+                &report_json,
+                done_ts,
+            );
+        }
+    }
     let critic_bytes = serde_json::to_vec_pretty(&critic_report).map_err(|e| e.to_string())?;
     let critic_digest =
         write_run_artifact_atomic(runs_root, &item.id, "critic_report.json", &critic_bytes)
@@ -2586,5 +2666,83 @@ review_pipeline:
         assert!(instructions.contains("evidence: adr-12"));
         assert!(!instructions.contains("OBITER_DICTA_SHOULD_NOT_APPEAR"));
         assert!(!instructions.contains("NARROWED_CLAIM_SHOULD_NOT_APPEAR"));
+    }
+
+    #[tokio::test]
+    async fn executor_serves_repeat_work_from_result_cache_without_agent_turns() {
+        let dir = tempdir().unwrap();
+        let config_root = dir.path().join("cfg");
+        let runs_root = dir.path().join("runs");
+        std::fs::create_dir_all(&config_root).unwrap();
+        let state = setup_state(dir.path());
+
+        let enqueue = |id: &str| EnqueueWorkItemInput {
+            id: id.into(),
+            app_id: "billing-api".into(),
+            app_kind: AppKind::Service,
+            owner_bot: BotId::App,
+            dedupe_key: "k-cache-1".into(),
+            title: "Fix invoice rounding".into(),
+            priority: 10,
+            payload: json!({ "prompt": "Check invoice rounding behavior." }),
+            now_ms: 1000,
+            lane: WorkLane::Ops,
+            campaign_id: None,
+            wave_id: None,
+            track: None,
+        };
+        state.core_db.enqueue_work_item(&enqueue("wi-cache-1")).unwrap();
+        let runner = Arc::new(FakeRunner {
+            seen_requests: StdMutex::new(vec![]),
+            writer_reply: "Applied HALF_EVEN rounding.".into(),
+            critic_reply: r#"{"summary":"ok","wrong_count":0,"doubtful_count":0,"claims":[]}"#.into(),
+        });
+        assert_eq!(
+            drain_queued_work_items(&state, runner.clone() as Arc<dyn WorkAgentRunner>, &config_root, &runs_root).await,
+            1
+        );
+        assert_eq!(runner.seen_requests.lock().unwrap().len(), 2);
+
+        let first = state.core_db.get_work_item("wi-cache-1").unwrap().unwrap();
+        let key = compute_result_cache_key(&first, first.model_id.as_deref());
+        let cached = state.core_db.get_result_cache(&key).unwrap().expect("cache entry");
+        assert_eq!(cached.hit_count, 0);
+
+        // Free the dedupe slot, then re-run identical work under a new id.
+        state
+            .core_db
+            .transition_work_item(&TransitionWorkItemArgs {
+                work_item_id: "wi-cache-1".into(),
+                next_state: WorkItemState::Failed,
+                lease_owner: None,
+                renew_lease_ttl_ms: None,
+                last_error: Some("simulated retry".into()),
+                eval_digest: None,
+                critic_digest: None,
+                gate_digest: None,
+                pack_digest: None,
+                now_ms: 2000,
+            })
+            .unwrap();
+        state.core_db.enqueue_work_item(&enqueue("wi-cache-2")).unwrap();
+        assert_eq!(
+            drain_queued_work_items(&state, runner.clone() as Arc<dyn WorkAgentRunner>, &config_root, &runs_root).await,
+            1
+        );
+        assert_eq!(
+            runner.seen_requests.lock().unwrap().len(),
+            2,
+            "cache hit must not invoke writer or critic turns"
+        );
+
+        let second = state.core_db.get_work_item("wi-cache-2").unwrap().unwrap();
+        assert_eq!(second.state, WorkItemState::ReviewReady);
+        let cached = state.core_db.get_result_cache(&key).unwrap().unwrap();
+        assert_eq!(cached.hit_count, 1);
+        assert!(cached.last_hit_at.is_some());
+        let eval_json =
+            std::fs::read_to_string(runs_root.join("wi-cache-2/eval_report.json")).unwrap();
+        assert!(eval_json.contains("served from result cache"));
+        assert!(runs_root.join("wi-cache-2/review.html").is_file());
     }
 }
