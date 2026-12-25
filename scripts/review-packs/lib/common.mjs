@@ -212,10 +212,11 @@ export function renderVerdictBar(options) {
 }
 
 export const TOKENS_CSS = `
-:root{--radius:.625rem;--radius-sm:calc(var(--radius)*.6);--radius-md:calc(var(--radius)*.8);--radius-pill:999px;
---font-sans:'Geist',-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;
---font-mono:'SF Mono',SFMono-Regular,'Cascadia Mono','Cascadia Code',Menlo,Consolas,'Liberation Mono',ui-monospace,monospace;
---text-2xs:11px;--text-xs:12px;--text-sm:13px;--text-md:14px;--text-lg:15px}
+:root{--space-1:4px;--space-1-5:6px;--space-2:8px;--space-3:12px;--space-4:16px;--space-5:20px;--space-6:24px;
+--radius-xs:2px;--radius-sm:4px;--radius-md:6px;--radius-lg:8px;--radius-xl:12px;--radius:var(--radius-lg);--radius-pill:999px;
+--font-sans:'Geist','Segoe UI Variable','Segoe UI',-apple-system,BlinkMacSystemFont,sans-serif;
+--font-mono:'Cascadia Mono','Cascadia Code','SF Mono',SFMono-Regular,Menlo,Consolas,'Liberation Mono',ui-monospace,monospace;
+--text-2xs:11px;--text-xs:12px;--text-sm:13px;--text-base:14px;--text-md:15px;--text-lg:18px}
 :root,html.light{color-scheme:light;--background:#fff;--foreground:#0a0a0a;--card:#fff;--secondary:#f5f5f5;--muted-foreground:#696969;
 --accent:#f5f5f5;--border:#e5e5e5;--input:#e5e5e5;--ring:#a1a1a1;--primary:#171717;--primary-foreground:#fafafa;
 --destructive:#e40014;--destructive-foreground:#fff;--status-success:#147638;--status-warning:#ca8a04;--status-warning-text:color-mix(in srgb,#ca8a04 70%,#0a0a0a);
@@ -335,6 +336,20 @@ export function reviewCore(win) {
       note: cleanStr(c.note, 2000),
     };
   }
+  function normalizeLineComment(c) {
+    if (!isObj(c)) return null;
+    var file = cleanStr(c.file, 300).trim();
+    var note = cleanStr(c.note, 2000).trim();
+    var startLine = Math.max(1, Math.floor(Number(c.startLine || 1)));
+    var endLine = Math.max(startLine, Math.floor(Number(c.endLine || startLine)));
+    if (!file || !note || !isFinite(startLine) || !isFinite(endLine)) return null;
+    var out = { file: file, startLine: startLine, endLine: endLine, note: note };
+    if (c.chapter !== undefined && c.chapter !== null) {
+      var ch = Math.max(1, Math.floor(Number(c.chapter)));
+      if (isFinite(ch)) out.chapter = ch;
+    }
+    return out;
+  }
   function normalizeVerdict(v) {
     if (!isObj(v) || DECISIONS.indexOf(v.decision) < 0) return null;
     var out = { decision: v.decision, pinnedComments: [] };
@@ -342,6 +357,15 @@ export function reviewCore(win) {
     for (var i = 0; i < pins.length; i++) {
       var p = normalizeComment(pins[i]);
       if (p) out.pinnedComments.push(p);
+    }
+    if (Array.isArray(v.lineComments)) {
+      var lcs = [];
+      var rawLcs = v.lineComments.slice(0, 50);
+      for (var j = 0; j < rawLcs.length; j++) {
+        var lc = normalizeLineComment(rawLcs[j]);
+        if (lc) lcs.push(lc);
+      }
+      if (lcs.length > 0) out.lineComments = lcs;
     }
     var sel = cleanStr(v.selectedOptionId, 64);
     if (sel) out.selectedOptionId = sel;
@@ -465,9 +489,18 @@ export function reviewShell(win, doc, core) {
         return [];
       },
       setPins: function () {},
+      getLineComments: function () {
+        return [];
+      },
+      setLineComments: function () {},
     },
     onCycle: null,
     onAction: null,
+    selectOption: function (id) {
+      var clean = String(id || '').replace(/[^A-Za-z0-9_.-]/g, '');
+      var r = doc.querySelector('input[name="ov-option"][value="' + clean + '"]');
+      if (r) r.checked = true;
+    },
   };
   var armed = null;
   var lastDecision = null;
@@ -507,6 +540,7 @@ export function reviewShell(win, doc, core) {
       if (r) r.checked = true;
     }
     shell.provider.setPins(v.pinnedComments || []);
+    if (shell.provider.setLineComments) shell.provider.setLineComments(v.lineComments || []);
     lastDecision = v.decision;
     mark(v.decision, false);
     setStatus('Existing verdict: ' + v.decision);
@@ -518,8 +552,9 @@ export function reviewShell(win, doc, core) {
     }
     var note = noteEl ? noteEl.value.trim() : '';
     var pins = shell.provider.getPins();
+    var lineComments = shell.provider.getLineComments ? shell.provider.getLineComments() : [];
     var needsNote = decision === 'approve_with_note' || decision === 'request_changes' || decision === 'reject';
-    var hasWhy = note || (decision !== 'approve_with_note' && pins.length > 0);
+    var hasWhy = note || (decision !== 'approve_with_note' && (pins.length > 0 || lineComments.length > 0));
     if (needsNote && !hasWhy) {
       armed = decision;
       mark(decision, true);
@@ -528,6 +563,7 @@ export function reviewShell(win, doc, core) {
       return;
     }
     var payload = { decision: decision, pinnedComments: pins, saveAsGolden: !!(goldenEl && goldenEl.checked) };
+    if (lineComments.length > 0) payload.lineComments = lineComments;
     if (note) payload.note = note;
     var sel = selectedOption();
     if (sel) payload.selectedOptionId = sel;

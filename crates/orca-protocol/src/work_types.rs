@@ -545,6 +545,35 @@ impl PinnedComment {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LineComment {
+    pub file: String,
+    pub start_line: u32,
+    pub end_line: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chapter: Option<u32>,
+    pub note: String,
+}
+
+impl LineComment {
+    pub fn validate(&self) -> Result<(), String> {
+        let f = self.file.trim();
+        if f.is_empty() || f.len() > 300 || f.contains('\0') || f.contains("..") {
+            return Err(format!("invalid line comment file: {}", self.file));
+        }
+        if self.start_line == 0 || self.end_line < self.start_line {
+            return Err(format!(
+                "invalid line comment range: {}-{}",
+                self.start_line, self.end_line
+            ));
+        }
+        if self.note.trim().is_empty() || self.note.len() > 2000 {
+            return Err("line comment note must be 1..=2000 chars".into());
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ReviewVerdict {
     pub decision: VerdictDecision,
@@ -554,6 +583,8 @@ pub struct ReviewVerdict {
     pub note: Option<String>,
     #[serde(default)]
     pub pinned_comments: Vec<PinnedComment>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub line_comments: Vec<LineComment>,
     #[serde(default)]
     pub save_as_golden: bool,
     pub decided_at: i64,

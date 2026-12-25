@@ -799,6 +799,7 @@ mod tests {
                 selected_option_id: None,
                 note: Some("Retry budget must stay capped at three attempts per job.".into()),
                 pinned_comments: vec![],
+                line_comments: vec![],
                 save_as_golden: false,
                 decided_at: now,
             }),

@@ -235,9 +235,16 @@ export function BotScorecardPanel() {
                           <span className="badge badge-muted mono">{bot.bot_id}</span>
                         </div>
                         <div className="row-tight">
-                          <span className="badge badge-amber" title="Bot authority">
+                          <span
+                            className={`badge ${bot.bot_id === 'worker' ? 'badge-accent' : 'badge-amber'}`}
+                            title={
+                              bot.bot_id === 'worker'
+                                ? 'Universal worker: profile-bounded authority & dynamic runtime skills'
+                                : 'Read-only authority ceiling'
+                            }
+                          >
                             <Shield size={10} />
-                            read-only
+                            {bot.bot_id === 'worker' ? 'dynamic skills' : 'read-only'}
                           </span>
                           {bot.review_ready_count > 0 && (
                             <span className="badge badge-accent mono">

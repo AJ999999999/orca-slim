@@ -13,9 +13,9 @@ use orca_context::{
 };
 use orca_protocol::{
     validate_slug, AppCard, AppKind, BotId, BotSummary, CampaignSummary, CriticReport,
-    DaemonNotification, GoldenEvalSummary, InsightKind, MailboxEventNotification, MaterialFact,
-    ModelCatalogEntry, ModelUpgradeProposal, PendingQuestionOption, PermissionMode, PinnedComment,
-    ReviewVerdict, TrackKind, UpgradePolicy, VerdictDecision, WaveState,
+    DaemonNotification, GoldenEvalSummary, InsightKind, LineComment, MailboxEventNotification,
+    MaterialFact, ModelCatalogEntry, ModelUpgradeProposal, PendingQuestionOption, PermissionMode,
+    PinnedComment, ReviewVerdict, TrackKind, UpgradePolicy, VerdictDecision, WaveState,
     WorkItemProgressNotification, WorkItemState, WorkLane,
 };
 use orca_storage::{
@@ -229,6 +229,7 @@ pub async fn try_handle_work_with_roots(
         "skill.health" => Some(handle_skill_health(state, &params)),
         "work_item.overrule" => Some(handle_work_item_overrule(state, &params)),
         "worktree.cleanup_bot_worktrees" => Some(handle_cleanup_bot_worktrees(state, &params).await),
+        "artifact.present" => Some(handle_artifact_present(state, &params, config_root, runs_root).await),
         _ => None,
     }
 }
@@ -925,6 +926,17 @@ fn handle_verdict_submit(
     for pin in &pinned_comments {
         pin.validate_coords().map_err(|e| (-32602, e))?;
     }
+    let line_comments: Vec<LineComment> = match params.get("line_comments") {
+        Some(v) => serde_json::from_value(v.clone())
+            .map_err(|e| (-32602, format!("invalid line_comments: {e}")))?,
+        None => Vec::new(),
+    };
+    if line_comments.len() > 50 {
+        return Err((-32602, "line_comments allows at most 50 entries".into()));
+    }
+    for lc in &line_comments {
+        lc.validate().map_err(|e| (-32602, e))?;
+    }
 
     let existing_gate = state
         .core_db
@@ -961,6 +973,7 @@ fn handle_verdict_submit(
         selected_option_id,
         note: note.clone(),
         pinned_comments,
+        line_comments,
         save_as_golden,
         decided_at: now_ms,
     };
@@ -2809,6 +2822,7 @@ fn handle_work_item_escape_hatch(
                 selected_option_id: Some("escape_hatch".into()),
                 note: fresh_brief.map(ToOwned::to_owned),
                 pinned_comments: vec![],
+                line_comments: vec![],
                 save_as_golden: false,
                 decided_at: now_ms,
             };
@@ -4351,6 +4365,574 @@ async fn handle_cleanup_bot_worktrees(
     }))
 }
 
+#[derive(Debug, Clone)]
+struct ParsedDiffLine {
+    tag: char,
+    new_line: u32,
+    text: String,
+}
+
+#[derive(Debug, Clone)]
+struct ParsedFileDiff {
+    file: String,
+    lines: Vec<ParsedDiffLine>,
+}
+
+fn parse_hunk_new_start(header: &str) -> u32 {
+    // Format: @@ -a,b +c,d @@
+    if let Some(plus_idx) = header.find('+') {
+        let rest = &header[plus_idx + 1..];
+        let num_str: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if let Ok(n) = num_str.parse::<u32>() {
+            return n.max(1);
+        }
+    }
+    1
+}
+
+/// Parses `git diff -U3` output into per-file changed/context lines keyed by new-file line numbers.
+fn parse_unified_git_diff(diff_text: &str) -> Vec<ParsedFileDiff> {
+    let mut files: Vec<ParsedFileDiff> = Vec::new();
+    let mut current_file: Option<String> = None;
+    let mut current_lines: Vec<ParsedDiffLine> = Vec::new();
+    let mut cur_new_line: u32 = 1;
+
+    let flush = |files: &mut Vec<ParsedFileDiff>,
+                 cur_f: &mut Option<String>,
+                 cur_l: &mut Vec<ParsedDiffLine>| {
+        if let Some(f) = cur_f.take() {
+            if !cur_l.is_empty() {
+                files.push(ParsedFileDiff {
+                    file: f,
+                    lines: std::mem::take(cur_l),
+                });
+            }
+        }
+    };
+
+    for line in diff_text.lines() {
+        if line.starts_with("diff --git ") {
+            flush(&mut files, &mut current_file, &mut current_lines);
+            continue;
+        }
+        if let Some(path) = line.strip_prefix("+++ b/") {
+            current_file = Some(path.trim().replace('\\', "/"));
+            continue;
+        }
+        if line.starts_with("--- ") || line.starts_with("+++ /dev/null") {
+            continue;
+        }
+        if line.starts_with("@@ ") {
+            cur_new_line = parse_hunk_new_start(line);
+            continue;
+        }
+        if current_file.is_none() {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix('+') {
+            current_lines.push(ParsedDiffLine {
+                tag: '+',
+                new_line: cur_new_line,
+                text: rest.to_string(),
+            });
+            cur_new_line = cur_new_line.saturating_add(1);
+        } else if let Some(rest) = line.strip_prefix('-') {
+            current_lines.push(ParsedDiffLine {
+                tag: '-',
+                new_line: cur_new_line,
+                text: rest.to_string(),
+            });
+        } else if let Some(rest) = line.strip_prefix(' ') {
+            current_lines.push(ParsedDiffLine {
+                tag: ' ',
+                new_line: cur_new_line,
+                text: rest.to_string(),
+            });
+            cur_new_line = cur_new_line.saturating_add(1);
+        }
+    }
+    flush(&mut files, &mut current_file, &mut current_lines);
+    files
+}
+
+fn is_filler_counter_argument(s: &str) -> bool {
+    let low = s.trim().to_ascii_lowercase();
+    low.len() < 24
+        || matches!(
+            low.as_str(),
+            "none" | "n/a" | "na" | "nil" | "nothing" | "no risk" | "no risks" | "no downsides" | "tbd"
+        )
+}
+
+fn validate_decision_matrix_spec(spec: &Value) -> Result<Value, (i32, String)> {
+    let opts = spec
+        .get("options")
+        .and_then(Value::as_array)
+        .ok_or_else(|| (-32602, "decision_matrix requires options array (2..=4)".into()))?;
+    if opts.len() < 2 || opts.len() > 4 {
+        return Err((
+            -32602,
+            format!("decision_matrix requires 2..=4 options, got {}", opts.len()),
+        ));
+    }
+    if let Some(crit) = spec.get("criteria").and_then(Value::as_array) {
+        if crit.len() > 6 {
+            return Err((-32602, "decision_matrix allows at most 6 criteria rows".into()));
+        }
+    }
+
+    let mut gate_options = Vec::with_capacity(opts.len());
+    let mut rec_counter: Option<String> = None;
+    let mut rec_rollback: Option<String> = None;
+
+    for (idx, opt) in opts.iter().enumerate() {
+        let id = opt
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| (-32602, format!("options[{idx}].id is required")))?;
+        validate_slug(id).map_err(|e| (-32602, format!("invalid options[{idx}].id: {e}")))?;
+        let label = opt
+            .get("label")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| (-32602, format!("options[{idx}].label is required")))?;
+        let counter = opt
+            .get("counter_argument")
+            .or_else(|| opt.get("counterArgument"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim();
+        if is_filler_counter_argument(counter) {
+            return Err((
+                -32602,
+                format!(
+                    "options[{idx}] ({id}) must include a concrete counter_argument (>= 24 chars, non-filler)"
+                ),
+            ));
+        }
+        let rollback = opt
+            .get("rollback_cost")
+            .or_else(|| opt.get("rollbackCost"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim();
+        if rollback.is_empty() || matches!(rollback.to_ascii_lowercase().as_str(), "none" | "n/a" | "tbd") {
+            return Err((
+                -32602,
+                format!("options[{idx}] ({id}) must include a non-empty rollback_cost"),
+            ));
+        }
+        let summary = opt
+            .get("summary")
+            .or_else(|| opt.get("detail"))
+            .and_then(Value::as_str)
+            .unwrap_or(label);
+        let recommended = opt
+            .get("recommended")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        if recommended || rec_counter.is_none() {
+            rec_counter = Some(counter.to_string());
+            rec_rollback = Some(rollback.to_string());
+        }
+        gate_options.push(json!({
+            "id": id,
+            "label": label,
+            "description": summary,
+            "recommended": recommended,
+        }));
+    }
+
+    Ok(json!({
+        "strongest_counter_argument": rec_counter,
+        "likely_failure_point": rec_rollback.map(|r| format!("Rollback cost if wrong: {r}")),
+        "options": gate_options,
+    }))
+}
+
+/// Builds a git-grounded `diff_story` spec: ignores any bot-supplied diff text, slices real
+/// `git diff` lines from `worktree_dir`, computes coverage %, and auto-appends an
+/// `"Uncovered Changes — Auto-Attached by Daemon"` chapter for any omitted edits.
+fn build_grounded_diff_story_spec(
+    raw_spec: &Value,
+    worktree_dir: &Path,
+) -> Result<(Value, u32), (i32, String)> {
+    let raw_chapters = raw_spec
+        .get("chapters")
+        .and_then(Value::as_array)
+        .ok_or_else(|| (-32602, "diff_story requires chapters array (1..=7)".into()))?;
+    if raw_chapters.is_empty() || raw_chapters.len() > 7 {
+        return Err((
+            -32602,
+            format!("diff_story requires 1..=7 bot chapters, got {}", raw_chapters.len()),
+        ));
+    }
+
+    let diff_text = orca_workspace::git_ops::run_git(worktree_dir, &["diff", "-U3", "HEAD"])
+        .or_else(|_| orca_workspace::git_ops::run_git(worktree_dir, &["diff", "-U3"]))
+        .unwrap_or_default();
+    let parsed_files = parse_unified_git_diff(&diff_text);
+    let mut file_map: std::collections::HashMap<String, &ParsedFileDiff> =
+        std::collections::HashMap::new();
+    for pf in &parsed_files {
+        file_map.insert(pf.file.clone(), pf);
+    }
+
+    let mut covered_keys: std::collections::HashSet<(String, u32, char)> =
+        std::collections::HashSet::new();
+    let mut grounded_chapters = Vec::with_capacity(raw_chapters.len() + 1);
+
+    for (idx, ch) in raw_chapters.iter().enumerate() {
+        let title = ch
+            .get("title")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| (-32602, format!("chapters[{idx}].title is required")))?;
+        let summary = ch.get("summary").and_then(Value::as_str).unwrap_or("");
+        let critic_status = ch
+            .get("critic_status")
+            .or_else(|| ch.get("criticStatus"))
+            .and_then(Value::as_str)
+            .unwrap_or("unverified");
+        let slices_in = ch
+            .get("slices")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let mut grounded_slices = Vec::new();
+        for sl in slices_in.iter().take(12) {
+            let file = sl
+                .get("file")
+                .and_then(Value::as_str)
+                .map(|s| s.trim().replace('\\', "/"))
+                .unwrap_or_default();
+            if file.is_empty() || file.contains("..") || file.contains('\0') {
+                return Err((-32602, format!("invalid diff_story slice file: {file}")));
+            }
+            let start_line = sl
+                .get("start_line")
+                .or_else(|| sl.get("startLine"))
+                .and_then(Value::as_u64)
+                .unwrap_or(1)
+                .max(1) as u32;
+            let end_line = sl
+                .get("end_line")
+                .or_else(|| sl.get("endLine"))
+                .and_then(Value::as_u64)
+                .unwrap_or(u64::from(start_line))
+                .max(u64::from(start_line)) as u32;
+
+            let mut slice_lines = Vec::new();
+            if let Some(pf) = file_map.get(&file) {
+                for dl in &pf.lines {
+                    if dl.new_line >= start_line && dl.new_line <= end_line {
+                        if dl.tag == '+' || dl.tag == '-' {
+                            covered_keys.insert((file.clone(), dl.new_line, dl.tag));
+                        }
+                        slice_lines.push(json!({
+                            "t": dl.tag.to_string(),
+                            "text": dl.text,
+                        }));
+                    }
+                }
+            }
+            grounded_slices.push(json!({
+                "file": file,
+                "startLine": start_line,
+                "endLine": end_line,
+                "lines": slice_lines,
+            }));
+        }
+        grounded_chapters.push(json!({
+            "title": title,
+            "summary": summary,
+            "criticStatus": critic_status,
+            "uncovered": false,
+            "slices": grounded_slices,
+        }));
+    }
+
+    // Compute exact diff coverage and auto-append any omitted changed lines so bots cannot hide edits.
+    let mut total_changed: u32 = 0;
+    let mut covered_changed: u32 = 0;
+    let mut uncovered_slices = Vec::new();
+
+    for pf in &parsed_files {
+        let mut missing_lines = Vec::new();
+        let mut min_line: u32 = u32::MAX;
+        let mut max_line: u32 = 1;
+        for dl in &pf.lines {
+            if dl.tag == '+' || dl.tag == '-' {
+                total_changed = total_changed.saturating_add(1);
+                if covered_keys.contains(&(pf.file.clone(), dl.new_line, dl.tag)) {
+                    covered_changed = covered_changed.saturating_add(1);
+                } else {
+                    min_line = min_line.min(dl.new_line);
+                    max_line = max_line.max(dl.new_line);
+                    missing_lines.push(json!({
+                        "t": dl.tag.to_string(),
+                        "text": dl.text,
+                    }));
+                }
+            }
+        }
+        if !missing_lines.is_empty() {
+            uncovered_slices.push(json!({
+                "file": pf.file,
+                "startLine": if min_line == u32::MAX { 1 } else { min_line },
+                "endLine": max_line,
+                "lines": missing_lines,
+            }));
+        }
+    }
+
+    let coverage_pct = if total_changed == 0 {
+        100
+    } else {
+        ((covered_changed as f64 / total_changed as f64) * 100.0).round() as u32
+    };
+
+    if !uncovered_slices.is_empty() {
+        grounded_chapters.push(json!({
+            "title": "Uncovered Changes — Auto-Attached by Daemon",
+            "summary": format!(
+                "{} modified file(s) contained changed lines omitted from the bot's chapters ({}% coverage).",
+                uncovered_slices.len(),
+                coverage_pct
+            ),
+            "criticStatus": "doubtful",
+            "uncovered": true,
+            "slices": uncovered_slices,
+        }));
+    }
+
+    let mut out = raw_spec.clone();
+    if let Some(obj) = out.as_object_mut() {
+        obj.insert("chapters".into(), Value::Array(grounded_chapters));
+        obj.insert("coveragePct".into(), json!(coverage_pct));
+    }
+    Ok((out, coverage_pct))
+}
+
+fn find_pack_generator_script(config_root: &Path) -> Option<std::path::PathBuf> {
+    let candidates = [
+        config_root.join("scripts/review-packs/generate_pack.mjs"),
+        config_root
+            .parent()
+            .map(|p| p.join("scripts/review-packs/generate_pack.mjs"))
+            .unwrap_or_default(),
+        std::path::PathBuf::from(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../scripts/review-packs/generate_pack.mjs"
+        )),
+    ];
+    candidates.into_iter().find(|p| p.is_file())
+}
+
+/// Deterministically renders a CSP-safe visual review artifact (`decision_matrix`, `diff_story`,
+/// `ui`, `api`, `etl`) from structured JSON via `scripts/review-packs/generate_pack.mjs`,
+/// persists `review.html` + SHA-256 `pack_digest`, and posts a compact native Artifact Card to chat.
+async fn handle_artifact_present(
+    state: &Arc<DaemonState>,
+    params: &Value,
+    config_root: &Path,
+    runs_root: &Path,
+) -> Result<Value, (i32, String)> {
+    let (turn_wi, turn_bot, _hop) = verify_required_turn_token(state, params)?;
+    let work_item_id = req_str(params, "work_item_id")?;
+    validate_slug(&work_item_id).map_err(|e| (-32602, format!("invalid work_item_id: {e}")))?;
+    if turn_wi != work_item_id {
+        return Err((-32003, "signed work_item_id does not match work_item_id".into()));
+    }
+
+    let item = state
+        .core_db
+        .get_work_item(&work_item_id)
+        .map_err(map_storage_err)?
+        .ok_or_else(|| (-32004, format!("work item not found: {work_item_id}")))?;
+    if BotId::from_str(&turn_bot) != Some(item.owner_bot) {
+        return Err((-32003, "signed bot_id does not match work item owner_bot".into()));
+    }
+    if item.state != WorkItemState::Executing {
+        return Err((
+            -32003,
+            format!(
+                "artifact.present requires work_item '{}' in executing state, got '{}'",
+                item.id,
+                item.state.as_str()
+            ),
+        ));
+    }
+
+    let kind = req_str(params, "kind")?;
+    if !matches!(
+        kind.as_str(),
+        "decision_matrix" | "diff_story" | "ui" | "api" | "etl"
+    ) {
+        return Err((-32602, format!("unsupported artifact kind: {kind}")));
+    }
+
+    let mut spec = params
+        .get("spec")
+        .filter(|v| v.is_object())
+        .cloned()
+        .ok_or_else(|| (-32602, "missing spec object".into()))?;
+
+    if let Some(obj) = spec.as_object_mut() {
+        obj.insert("workItemId".into(), json!(item.id));
+        obj.insert("appId".into(), json!(item.app_id));
+    }
+
+    let mut decision_summary: Option<Value> = None;
+    let mut coverage_pct: Option<u32> = None;
+
+    if kind == "decision_matrix" {
+        decision_summary = Some(validate_decision_matrix_spec(&spec)?);
+    } else if kind == "diff_story" {
+        let wt_path = item
+            .payload
+            .get("worktree_id")
+            .and_then(Value::as_str)
+            .and_then(|wid| state.core_db.get_worktree(wid).ok().flatten())
+            .map(|w| std::path::PathBuf::from(w.path))
+            .or_else(|| {
+                item.payload
+                    .get("project_id")
+                    .and_then(Value::as_str)
+                    .and_then(|pid| state.core_db.get_project(pid).ok().flatten())
+                    .map(|p| std::path::PathBuf::from(p.root_path))
+            })
+            .unwrap_or_else(|| std::path::PathBuf::from("."));
+        let (grounded, cov) = build_grounded_diff_story_spec(&spec, &wt_path)?;
+        spec = grounded;
+        coverage_pct = Some(cov);
+    }
+
+    let generator = find_pack_generator_script(config_root).ok_or_else(|| {
+        (
+            -32000,
+            "scripts/review-packs/generate_pack.mjs not found".to_string(),
+        )
+    })?;
+
+    let spec_bytes = serde_json::to_vec_pretty(&spec).map_err(internal)?;
+    write_run_artifact_atomic(runs_root, &item.id, "artifact-spec.json", &spec_bytes)?;
+
+    let run_dir = runs_root.join(&item.id);
+    let spec_path = run_dir.join("artifact-spec.json");
+    let out_path = run_dir.join("review.html");
+
+    let mut cmd = tokio::process::Command::new("node");
+    cmd.arg(&generator)
+        .arg("--kind")
+        .arg(&kind)
+        .arg("--in")
+        .arg(&spec_path)
+        .arg("--out")
+        .arg(&out_path);
+    #[cfg(windows)]
+    cmd.creation_flags(0x0800_0000);
+
+    let output = cmd.output().await.map_err(|e| {
+        (
+            -32000,
+            format!("failed to execute pack generator via node: {e}"),
+        )
+    })?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err((
+            -32602,
+            format!("artifact validation/render failed: {}", stderr.trim()),
+        ));
+    }
+
+    let html_bytes = tokio::fs::read(&out_path)
+        .await
+        .map_err(|e| (-32000, format!("failed to read generated review.html: {e}")))?;
+    if html_bytes.len() > MAX_REVIEW_PACK_BYTES {
+        return Err((-32602, "generated review.html exceeds max size".into()));
+    }
+    let pack_digest = sha256_hex(&html_bytes);
+    let title = spec
+        .get("title")
+        .and_then(Value::as_str)
+        .unwrap_or(&item.title)
+        .to_string();
+    let tldr = spec
+        .get("tldr")
+        .or_else(|| spec.get("summary"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let gate_id = format!("gate-{}", item.id);
+    let now_ms = Utc::now().timestamp_millis();
+
+    let artifact_meta = json!({
+        "kind": kind,
+        "title": title,
+        "tldr": tldr,
+        "pack_digest": pack_digest,
+        "coverage_pct": coverage_pct,
+        "gate_id": gate_id,
+        "decision_summary": decision_summary,
+        "rendered_at": now_ms,
+    });
+    state
+        .core_db
+        .merge_work_item_payload(&item.id, &json!({ "presented_artifact": artifact_meta }), now_ms)
+        .map_err(map_storage_err)?;
+
+    // Post a compact 3-line native Artifact Card into the originating bot/War Room chat thread.
+    let chat_id = item
+        .payload
+        .get("chat_id")
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| format!("bot:{}", item.owner_bot.as_str()));
+    let summary_text = if tldr.is_empty() {
+        format!("Prepared `{kind}` review artifact: **{title}**")
+    } else {
+        format!("Prepared `{kind}` review artifact: **{title}** — {tldr}")
+    };
+    let _ = state.core_db.append_bot_chat_message(&NewBotChatMessageInput {
+        id: format!("msg-art-{}", Uuid::new_v4().simple()),
+        chat_id,
+        role: "assistant".into(),
+        author_bot: Some(item.owner_bot.as_str().to_string()),
+        text: summary_text,
+        mentions: vec![],
+        work_item_id: Some(item.id.clone()),
+        gate_id: Some(gate_id.clone()),
+        outbox_id: None,
+        meta: Some(json!({
+            "artifact_card": {
+                "kind": kind,
+                "title": title,
+                "tldr": tldr,
+                "work_item_id": item.id,
+                "gate_id": gate_id,
+                "coverage_pct": coverage_pct,
+                "pack_digest": pack_digest,
+            }
+        })),
+        created_at: now_ms,
+    });
+
+    Ok(json!({
+        "work_item_id": item.id,
+        "gate_id": gate_id,
+        "kind": kind,
+        "pack_digest": pack_digest,
+        "coverage_pct": coverage_pct,
+        "bytes": html_bytes.len(),
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5779,6 +6361,7 @@ mod tests {
                     selected_option_id: None,
                     note: Some(note.into()),
                     pinned_comments: vec![],
+                    line_comments: vec![],
                     save_as_golden: false,
                     decided_at: now,
                 }),
@@ -7511,5 +8094,152 @@ mod tests {
         assert!(reason.contains("unmerged commits"), "got reason: {reason}");
 
         let _ = orca_workspace::git_ops::remove_worktree(&repo, &unmerged_wt, true);
+    }
+
+    #[tokio::test]
+    async fn artifact_present_enforces_decision_anti_gaming_and_grounds_diff_story_with_uncovered_chapter() {
+        let dir = tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        orca_workspace::git_ops::run_git(&repo, &["init", "-b", "main"]).unwrap();
+        orca_workspace::git_ops::run_git(&repo, &["config", "user.email", "test@orca.local"]).unwrap();
+        orca_workspace::git_ops::run_git(&repo, &["config", "user.name", "Orca Test"]).unwrap();
+        std::fs::write(repo.join("a.txt"), "line1\nline2\n").unwrap();
+        std::fs::write(repo.join("hidden.txt"), "secret1\n").unwrap();
+        orca_workspace::git_ops::run_git(&repo, &["add", "."]).unwrap();
+        orca_workspace::git_ops::run_git(&repo, &["commit", "-m", "init"]).unwrap();
+        // Modify BOTH a.txt and hidden.txt, but bot only covers a.txt!
+        std::fs::write(repo.join("a.txt"), "line1\nline2-fixed\n").unwrap();
+        std::fs::write(repo.join("hidden.txt"), "secret1\nbackdoor-line\n").unwrap();
+
+        let state = test_state(dir.path());
+        state
+            .core_db
+            .upsert_project(&orca_protocol::ProjectRecord {
+                id: "p-art".into(),
+                name: "demo".into(),
+                root_path: repo.to_string_lossy().into_owned(),
+                config: orca_protocol::ProjectConfig::default(),
+                updated_at: 1,
+            })
+            .unwrap();
+        state
+            .core_db
+            .enqueue_work_item(&EnqueueWorkItemInput {
+                id: "wi-art-1".into(),
+                app_id: "billing-api".into(),
+                app_kind: AppKind::Service,
+                owner_bot: BotId::Worker,
+                dedupe_key: "art:1".into(),
+                title: "Present artifacts".into(),
+                priority: 1,
+                payload: json!({ "project_id": "p-art", "chat_id": "bot:worker" }),
+                now_ms: 1_000,
+                lane: WorkLane::Ops,
+                campaign_id: None,
+                wave_id: None,
+                track: None,
+            })
+            .unwrap();
+        state
+            .core_db
+            .claim_next_work_item("exec", Some(BotId::Worker), 60_000, 1_100)
+            .unwrap();
+        state
+            .core_db
+            .transition_work_item(&TransitionWorkItemArgs {
+                work_item_id: "wi-art-1".into(),
+                next_state: WorkItemState::Executing,
+                lease_owner: Some("exec".into()),
+                renew_lease_ttl_ms: Some(60_000),
+                last_error: None,
+                eval_digest: None,
+                critic_digest: None,
+                gate_digest: None,
+                pack_digest: None,
+                now_ms: 1_200,
+            })
+            .unwrap();
+
+        let tok = crate::dispatch_mcp::compute_turn_token(&state.hmac_secret, "wi-art-1", "worker", 0);
+        let config_root = dir.path().join("config");
+        let runs_root = dir.path().join("runs");
+        let evals_root = dir.path().join("evals");
+
+        // 1. decision_matrix with filler counter_argument MUST be rejected (-32602).
+        let bad_dm = try_handle_work_with_roots(
+            &state,
+            "artifact.present",
+            json!({
+                "work_item_id": "wi-art-1",
+                "bot_id": "worker",
+                "kind": "decision_matrix",
+                "spec": {
+                    "title": "Pick lock",
+                    "options": [
+                        { "id": "a", "label": "A", "counter_argument": "none", "rollback_cost": "flag", "recommended": true },
+                        { "id": "b", "label": "B", "counter_argument": "Concrete alternative risk with more than twenty-four chars", "rollback_cost": "revert" }
+                    ]
+                },
+                "_turn_token": tok,
+                "_turn_work_item_id": "wi-art-1",
+                "_turn_bot_id": "worker"
+            }),
+            &config_root,
+            &runs_root,
+            &evals_root,
+        )
+        .await
+        .unwrap()
+        .unwrap_err();
+        assert_eq!(bad_dm.0, -32602);
+
+        // 2. diff_story slices real git diff AND auto-appends hidden.txt as Uncovered Changes!
+        let ok_story = try_handle_work_with_roots(
+            &state,
+            "artifact.present",
+            json!({
+                "work_item_id": "wi-art-1",
+                "bot_id": "worker",
+                "kind": "diff_story",
+                "spec": {
+                    "title": "Fix a.txt",
+                    "tldr": "Updated line2 in a.txt",
+                    "chapters": [
+                        {
+                            "title": "Update a.txt",
+                            "summary": "Fix line2",
+                            "slices": [{ "file": "a.txt", "start_line": 1, "end_line": 5, "lines": [{ "t": "+", "text": "SPOOFED_BOT_LINE" }] }]
+                        }
+                    ]
+                },
+                "_turn_token": tok,
+                "_turn_work_item_id": "wi-art-1",
+                "_turn_bot_id": "worker"
+            }),
+            &config_root,
+            &runs_root,
+            &evals_root,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(ok_story["coverage_pct"].as_u64().unwrap() < 100);
+        let rendered_html = std::fs::read_to_string(runs_root.join("wi-art-1/review.html")).unwrap();
+        assert!(!rendered_html.contains("SPOOFED_BOT_LINE"), "daemon must ignore bot-supplied diff text");
+        assert!(rendered_html.contains("line2-fixed"), "daemon must slice real git diff lines");
+        assert!(rendered_html.contains("Uncovered Changes"), "daemon must auto-attach omitted edits");
+        assert!(rendered_html.contains("backdoor-line"), "hidden edit must surface in uncovered chapter");
+
+        // Compact native Artifact Card must be posted to bot_chat_messages.
+        let msgs = state.core_db.list_bot_chat_messages("bot:worker", 10).unwrap();
+        assert!(msgs.iter().any(|m| {
+            m.meta
+                .as_ref()
+                .and_then(|v| v.get("artifact_card"))
+                .and_then(|c| c.get("kind"))
+                .and_then(Value::as_str)
+                == Some("diff_story")
+        }));
     }
 }

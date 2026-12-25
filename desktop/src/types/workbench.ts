@@ -269,12 +269,29 @@ export interface PinnedComment {
   note: string
 }
 
+export interface LineComment {
+  file: string
+  startLine: number
+  endLine: number
+  chapter?: number
+  note: string
+}
+
+export interface DaemonLineComment {
+  file: string
+  start_line: number
+  end_line: number
+  chapter?: number | null
+  note: string
+}
+
 /** Rust daemon ReviewVerdict shape (snake_case). */
 export interface DaemonReviewVerdict {
   decision: ReviewDecision
   selected_option_id?: string | null
   note?: string | null
   pinned_comments: PinnedComment[]
+  line_comments?: DaemonLineComment[]
   save_as_golden: boolean
   decided_at: number
 }
@@ -285,6 +302,7 @@ export interface ReviewVerdict {
   selectedOptionId?: string
   note?: string
   pinnedComments: PinnedComment[]
+  lineComments?: LineComment[]
   saveAsGolden?: boolean
 }
 

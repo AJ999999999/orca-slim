@@ -32,6 +32,7 @@ fn enforce_turn_context(tool_name: &str, args: &mut Value, ctx: &McpServeContext
                 | "orca_ask_human"
                 | "orca_bot_ask"
                 | "orca_skill_load"
+                | "orca_present_artifact"
         ) {
             obj.insert("work_item_id".into(), json!(wi));
         }
@@ -42,7 +43,11 @@ fn enforce_turn_context(tool_name: &str, args: &mut Value, ctx: &McpServeContext
     if let Some(bot) = ctx.bot_id.as_deref().filter(|s| !s.trim().is_empty()) {
         if matches!(
             tool_name,
-            "orca_knowledge_search" | "orca_outbox_stage" | "orca_ask_human" | "orca_skill_load"
+            "orca_knowledge_search"
+                | "orca_outbox_stage"
+                | "orca_ask_human"
+                | "orca_skill_load"
+                | "orca_present_artifact"
         ) {
             obj.insert("bot_id".into(), json!(bot));
         }
@@ -316,7 +321,7 @@ mod tests {
             .collect();
         assert_eq!(responses.len(), 5);
         assert_eq!(responses[0]["result"]["serverInfo"]["name"], "orca-work");
-        assert_eq!(responses[1]["result"]["tools"].as_array().unwrap().len(), 12);
+        assert_eq!(responses[1]["result"]["tools"].as_array().unwrap().len(), 13);
         assert_eq!(responses[2]["result"]["isError"], false);
         assert_eq!(responses[3]["result"]["isError"], false);
         assert_eq!(responses[4]["result"]["isError"], true);

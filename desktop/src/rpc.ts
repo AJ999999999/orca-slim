@@ -5,6 +5,7 @@ import type {
   BotMetrics,
   BotSummary,
   CampaignSummary,
+  DaemonLineComment,
   DecisionGate,
   DecisionGateSummary,
   EvalReportResult,
@@ -594,6 +595,7 @@ export interface VerdictSubmitParams {
   selected_option_id?: string
   note?: string
   pinned_comments: PinnedComment[]
+  line_comments?: DaemonLineComment[]
   save_as_golden?: boolean
 }
 

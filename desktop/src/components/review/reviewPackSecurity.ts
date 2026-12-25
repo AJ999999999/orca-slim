@@ -1,4 +1,5 @@
 import type {
+  LineComment,
   PinnedComment,
   ReviewDecision,
   ReviewHostAction,
@@ -26,6 +27,7 @@ const VALID_DECISIONS = new Set<ReviewDecision>([
 const VALID_ACTIONS = new Set<ReviewHostAction>(['next', 'prev', 'palette', 'toggle_sidebar'])
 
 const MAX_PINNED_COMMENTS = 100
+const MAX_LINE_COMMENTS = 50
 const MAX_ID_LEN = 128
 const MAX_VIEWPORT_LEN = 64
 const MAX_COMMENT_NOTE_LEN = 2048
@@ -86,6 +88,51 @@ function validatePinnedComment(raw: unknown): PinnedComment | null {
   }
 }
 
+function validateLineComment(raw: unknown): LineComment | null {
+  if (!isPlainObject(raw)) return null
+  if (!hasOnlyAllowedKeys(raw, ['file', 'startLine', 'endLine', 'chapter', 'note'])) return null
+  if (
+    typeof raw.file !== 'string' ||
+    raw.file.trim().length === 0 ||
+    raw.file.length > 300 ||
+    raw.file.includes('..') ||
+    raw.file.includes('\0')
+  ) {
+    return null
+  }
+  if (
+    typeof raw.startLine !== 'number' ||
+    !Number.isInteger(raw.startLine) ||
+    raw.startLine < 1 ||
+    typeof raw.endLine !== 'number' ||
+    !Number.isInteger(raw.endLine) ||
+    raw.endLine < raw.startLine
+  ) {
+    return null
+  }
+  if (
+    raw.chapter !== undefined &&
+    (typeof raw.chapter !== 'number' || !Number.isInteger(raw.chapter) || raw.chapter < 1)
+  ) {
+    return null
+  }
+  if (
+    typeof raw.note !== 'string' ||
+    raw.note.trim().length === 0 ||
+    raw.note.length > MAX_COMMENT_NOTE_LEN
+  ) {
+    return null
+  }
+  const out: LineComment = {
+    file: raw.file.trim(),
+    startLine: raw.startLine,
+    endLine: raw.endLine,
+    note: raw.note.trim(),
+  }
+  if (raw.chapter !== undefined) out.chapter = raw.chapter
+  return out
+}
+
 export function validateReviewVerdictPayload(raw: unknown): ReviewVerdict | null {
   if (!isPlainObject(raw)) return null
   if (
@@ -94,6 +141,7 @@ export function validateReviewVerdictPayload(raw: unknown): ReviewVerdict | null
       'selectedOptionId',
       'note',
       'pinnedComments',
+      'lineComments',
       'saveAsGolden',
     ])
   ) {
@@ -131,10 +179,24 @@ export function validateReviewVerdictPayload(raw: unknown): ReviewVerdict | null
     pinnedComments.push(validated)
   }
 
+  let lineComments: LineComment[] | undefined
+  if (raw.lineComments !== undefined) {
+    if (!Array.isArray(raw.lineComments) || raw.lineComments.length > MAX_LINE_COMMENTS) {
+      return null
+    }
+    lineComments = []
+    for (const item of raw.lineComments) {
+      const validated = validateLineComment(item)
+      if (!validated) return null
+      lineComments.push(validated)
+    }
+  }
+
   const out: ReviewVerdict = {
     decision: raw.decision as ReviewDecision,
     pinnedComments,
   }
+  if (lineComments && lineComments.length > 0) out.lineComments = lineComments
   if (raw.selectedOptionId !== undefined) out.selectedOptionId = raw.selectedOptionId
   if (raw.note !== undefined) out.note = raw.note
   if (raw.saveAsGolden !== undefined) out.saveAsGolden = raw.saveAsGolden

@@ -1,3 +1,14 @@
+---
+name: etl-review-pack
+description: Generate self-contained etl-review.html packs with schema diff, row/null/distinct deltas, 2-run idempotency hashes, and downstream lineage blast radius
+traits: [etl, data, python, sql, lineage, review-pack]
+bot_roles: [worker, data-builder]
+path_globs: ["etl/**", "pipelines/**", "dbt/**", "sql/**"]
+applies_when: Presenting batch ETL pipeline or warehouse schema changes for CEO DecisionGate review
+failure_boundary: Require run1Hash === run2Hash idempotency proof, synthetic fixtures only (zero PII), and downstream lineage for column drops
+status: active
+---
+
 # Skill: `etl-review-pack`
 
 Generate a 100% self-contained `etl-review.html` artifact for `etl` WorkItems using deterministic seeded partition fixtures.

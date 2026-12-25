@@ -2623,10 +2623,47 @@ async fn run_claimed_work_item_inner(
     let mut created_gate_id = None;
     if critic_report.wrong_count == 0 {
         let gate_id = format!("gate-{}", item.id);
-        let html = render_review_html(&item, &writer_out.text, &eval_report, &critic_report);
-        let pack_digest =
-            write_run_artifact_atomic(runs_root, &item.id, "review.html", html.as_bytes())
-                .map_err(|(_, msg)| msg)?;
+        let latest_item = state
+            .core_db
+            .get_work_item(&item.id)
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| item.clone());
+        let presented = latest_item.payload.get("presented_artifact");
+        let existing_pack_digest = presented
+            .and_then(|a| a.get("pack_digest"))
+            .and_then(serde_json::Value::as_str)
+            .and_then(|expected| {
+                let path = runs_root.join(&item.id).join("review.html");
+                let bytes = std::fs::read(&path).ok()?;
+                if crate::work_engine::sha256_hex(&bytes) == expected {
+                    Some(expected.to_string())
+                } else {
+                    None
+                }
+            });
+        let pack_digest = match existing_pack_digest {
+            Some(d) => d,
+            None => {
+                let html = render_review_html(&item, &writer_out.text, &eval_report, &critic_report);
+                write_run_artifact_atomic(runs_root, &item.id, "review.html", html.as_bytes())
+                    .map_err(|(_, msg)| msg)?
+            }
+        };
+
+        let artifact_dec = presented.and_then(|a| a.get("decision_summary"));
+        let artifact_counter = artifact_dec
+            .and_then(|d| d.get("strongest_counter_argument"))
+            .and_then(serde_json::Value::as_str)
+            .map(ToOwned::to_owned);
+        let artifact_failure = artifact_dec
+            .and_then(|d| d.get("likely_failure_point"))
+            .and_then(serde_json::Value::as_str)
+            .map(ToOwned::to_owned);
+        let artifact_options: Option<Vec<DecisionOption>> = artifact_dec
+            .and_then(|d| d.get("options"))
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .filter(|v: &Vec<DecisionOption>| !v.is_empty());
 
         let gate = DecisionGate {
             id: gate_id.clone(),
@@ -2652,27 +2689,31 @@ async fn run_claimed_work_item_inner(
                     .claims
                     .iter()
                     .find(|c| c.verdict != ClaimVerdict::Pass)
-                    .map(|c| c.claim.clone()),
+                    .map(|c| c.claim.clone())
+                    .or(artifact_failure),
                 strongest_counter_argument: critic_report
                     .claims
                     .iter()
                     .find(|c| c.verdict != ClaimVerdict::Pass)
-                    .and_then(|c| c.evidence.clone()),
+                    .and_then(|c| c.evidence.clone())
+                    .or(artifact_counter),
             },
-            options: vec![
-                DecisionOption {
-                    id: "approve".into(),
-                    label: "Approve".into(),
-                    description: "Accept the output and record judgment in MEMORY.md".into(),
-                    recommended: critic_report.doubtful_count == 0,
-                },
-                DecisionOption {
-                    id: "request_changes".into(),
-                    label: "Request changes".into(),
-                    description: "Return for revision with review notes".into(),
-                    recommended: critic_report.doubtful_count > 0,
-                },
-            ],
+            options: artifact_options.unwrap_or_else(|| {
+                vec![
+                    DecisionOption {
+                        id: "approve".into(),
+                        label: "Approve".into(),
+                        description: "Accept the output and record judgment in MEMORY.md".into(),
+                        recommended: critic_report.doubtful_count == 0,
+                    },
+                    DecisionOption {
+                        id: "request_changes".into(),
+                        label: "Request changes".into(),
+                        description: "Return for revision with review notes".into(),
+                        recommended: critic_report.doubtful_count > 0,
+                    },
+                ]
+            }),
             evidence: vec![
                 EvidenceRef {
                     id: "eval".into(),

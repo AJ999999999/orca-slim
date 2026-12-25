@@ -257,6 +257,17 @@ export const useReviewInboxStore = create<ReviewInboxState>((set, get) => ({
         selected_option_id: verdict.selectedOptionId,
         note: verdict.note,
         pinned_comments: verdict.pinnedComments,
+        ...(verdict.lineComments && verdict.lineComments.length > 0
+          ? {
+              line_comments: verdict.lineComments.map((lc) => ({
+                file: lc.file,
+                start_line: lc.startLine,
+                end_line: lc.endLine,
+                ...(lc.chapter !== undefined ? { chapter: lc.chapter } : {}),
+                note: lc.note,
+              })),
+            }
+          : {}),
         save_as_golden: verdict.saveAsGolden,
       })
 

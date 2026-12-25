@@ -22,7 +22,9 @@
         "risks": {
           "type": "array",
           "items": { "type": "string", "maxLength": 400 }
-        }
+        },
+        "likely_failure_point": { "type": ["string", "null"], "maxLength": 1000 },
+        "strongest_counter_argument": { "type": ["string", "null"], "maxLength": 1000 }
       }
     },
     "options": {

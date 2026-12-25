@@ -87,10 +87,11 @@ test('demo packs have zero external URLs and include exact postMessage contract 
   const dir = mkdtempSync(join(tmpdir(), 'orca-packs-'));
   try {
     const generated = generateDemoPacks(dir);
-    assert.equal(generated.length, 3);
+    assert.equal(generated.length, 5);
     for (const item of generated) {
       const html = readFileSync(item.path, 'utf8');
       assert.equal(/https?:\/\//i.test(html), false, `${item.kind} demo contains http(s) URL`);
+      assert.equal(html.includes('.625rem'), false, `${item.kind} must use Fluent 2 radius tokens, not .625rem`);
       for (const marker of [
         'orca:review:init',
         'orca:review:theme',
@@ -106,6 +107,78 @@ test('demo packs have zero external URLs and include exact postMessage contract 
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('decision_matrix rejects missing/filler counter_argument and escapes XSS in decision_matrix & diff_story', () => {
+  assert.throws(
+    () =>
+      generatePack('decision_matrix', {
+        title: 'Bad decision',
+        options: [
+          { id: 'a', label: 'A', summary: 'A', counterArgument: 'none', rollbackCost: 'fast', recommended: true },
+          { id: 'b', label: 'B', summary: 'B', counterArgument: 'Valid concrete downside over twenty-four characters', rollbackCost: 'fast' },
+        ],
+      }),
+    /counter_argument/,
+  );
+
+  const xss = '<svg onload=alert(1)></script><img src=x onerror=alert(2)>';
+  const dmHtml = generatePack('decision_matrix', {
+    title: xss,
+    tldr: xss,
+    options: [
+      {
+        id: 'opt-a',
+        label: xss,
+        summary: xss,
+        counterArgument: 'Concrete downside with injection attempt ' + xss,
+        rollbackCost: 'Feature flag rollback ' + xss,
+        recommended: true,
+      },
+      {
+        id: 'opt-b',
+        label: 'Option B',
+        summary: 'Alternative',
+        counterArgument: 'Concrete alternative downside over twenty-four chars',
+        rollbackCost: 'Revert commit',
+      },
+    ],
+  });
+  assert.equal(dmHtml.includes('<svg onload='), false);
+  assert.equal(dmHtml.includes('</script><img'), false);
+
+  const stHtml = generatePack('diff_story', {
+    title: xss,
+    tldr: xss,
+    coveragePct: 80,
+    chapters: [
+      {
+        title: xss,
+        summary: xss,
+        criticStatus: 'pass',
+        slices: [{ file: 'src/a.ts', startLine: 1, endLine: 2, lines: [{ t: '+', text: xss }] }],
+      },
+      {
+        title: 'Uncovered Changes — Auto-Attached by Daemon',
+        summary: 'Edited lines omitted from bot chapters.',
+        uncovered: true,
+        slices: [{ file: 'src/b.ts', startLine: 10, endLine: 12, lines: [{ t: '+', text: 'const x = 1;' }] }],
+      },
+    ],
+  });
+  assert.equal(stHtml.includes('<svg onload='), false);
+  assert.equal(stHtml.includes('</script><img'), false);
+  assert.equal(stHtml.includes('Auto-attached by daemon'), true);
+
+  const core = reviewCore({});
+  const norm = core.normalizeVerdict({
+    decision: 'request_changes',
+    pinnedComments: [],
+    lineComments: [{ file: 'src/a.ts', startLine: 10, endLine: 14, chapter: 2, note: 'Extract helper' }],
+  });
+  assert.equal(norm.lineComments.length, 1);
+  assert.equal(norm.lineComments[0].file, 'src/a.ts');
+  assert.equal(norm.lineComments[0].chapter, 2);
 });
 
 test('reviewCore enforces nonce, payload validation, and keyboard shortcut gating', () => {

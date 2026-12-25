@@ -1,3 +1,14 @@
+---
+name: ui-review-pack
+description: Generate self-contained ui-review.html before/after visual review packs with dual-viewport screenshots, diff heatmap, hotspots, and click-to-pin comments
+traits: [web, ui, frontend, review-pack, playwright]
+bot_roles: [worker, code-builder]
+path_globs: ["desktop/src/**", "web/**", "src/**/*.tsx", "src/**/*.css"]
+applies_when: Presenting visual frontend UI changes for CEO review with seeded desktop and mobile screenshots
+failure_boundary: Never embed production data or external http/https URLs; require both 1440x900 and 390x844 data:image/* URIs
+status: active
+---
+
 # Skill: `ui-review-pack`
 
 Generate a 100% self-contained `ui-review.html` artifact for `web` WorkItems using deterministic seeded fixtures.

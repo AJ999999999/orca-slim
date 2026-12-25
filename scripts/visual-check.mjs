@@ -61,7 +61,7 @@ function checkCssTokenCompliance() {
       if (/border-radius:\s*[0-9.]+(px|rem|%)\b/.test(trimmed)) {
         violations.push(`${path.basename(file)}:${idx + 1} raw border-radius -> ${trimmed}`)
       }
-      if (/(?:^|\s)(?:padding|margin|gap):\s*[0-9.]+px\b/.test(trimmed)) {
+      if (/(?:^|\s)(?:(?:padding|margin)(?:-(?:top|right|bottom|left|inline|block))?|gap|row-gap|column-gap):\s*[^;{}]*[1-9][0-9.]*px\b/.test(trimmed) && !trimmed.includes('calc(') && !trimmed.includes('env(')) {
         violations.push(`${path.basename(file)}:${idx + 1} raw spacing -> ${trimmed}`)
       }
     })
@@ -202,7 +202,11 @@ async function captureScenario(cdp, url, scenario) {
   })
   cdp.events = []
   await cdp.send('Page.reload', { ignoreCache: true })
-  await new Promise((r) => setTimeout(r, 1200))
+  await new Promise((r) => setTimeout(r, 900))
+  await cdp.send('Runtime.evaluate', {
+    awaitPromise: true,
+    expression: `document.fonts ? document.fonts.ready.then(() => true) : Promise.resolve(true)`,
+  })
 
   const evalRes = await cdp.send('Runtime.evaluate', {
     returnByValue: true,
@@ -215,6 +219,7 @@ async function captureScenario(cdp, url, scenario) {
       const topbar = document.querySelector('[data-testid="workbench-topbar"]')?.getBoundingClientRect();
       const rail = document.querySelector('[data-testid="workbench-rail"]')?.getBoundingClientRect();
       const shell = document.querySelector('[data-testid="workbench-shell"]')?.getBoundingClientRect();
+      const errorBoundaries = document.querySelectorAll('[data-testid="panel-error-boundary"]').length;
       const railBtns = Array.from(document.querySelectorAll('.wb-rail-btn')).map(el => {
         const r = el.getBoundingClientRect();
         return { w: Math.round(r.width), h: Math.round(r.height) };
@@ -232,6 +237,7 @@ async function captureScenario(cdp, url, scenario) {
         tokensOk,
         docOverflow,
         bodyOverflow,
+        errorBoundaries,
         shell: shell ? { w: Math.round(shell.width), h: Math.round(shell.height) } : null,
         topbar: topbar ? { w: Math.round(topbar.width), h: Math.round(topbar.height) } : null,
         rail: rail ? { x: Math.round(rail.x), y: Math.round(rail.y), w: Math.round(rail.width), h: Math.round(rail.height) } : null,
@@ -244,6 +250,15 @@ async function captureScenario(cdp, url, scenario) {
   const pageErrors = cdp.events
     .filter((e) => e.method === 'Runtime.exceptionThrown')
     .map((e) => e.params?.exceptionDetails?.text || 'exception')
+  const consoleErrors = cdp.events
+    .filter((e) => e.method === 'Runtime.consoleAPICalled' && e.params?.type === 'error')
+    .map((e) =>
+      (e.params?.args || [])
+        .map((a) => a.value ?? a.description ?? '')
+        .join(' ')
+        .trim(),
+    )
+    .filter((msg) => msg && !msg.includes('Electron bridge'))
 
   const shot = await cdp.send('Page.captureScreenshot', { format: 'png' })
   const outPath = path.join(OUT_DIR, `${scenario.name}.png`)
@@ -253,6 +268,9 @@ async function captureScenario(cdp, url, scenario) {
   if (!metrics.tokensOk) issues.push('missing required CSS design tokens on :root')
   if (metrics.docOverflow > 1 || metrics.bodyOverflow > 1) {
     issues.push(`horizontal overflow detected (doc=${metrics.docOverflow}px, body=${metrics.bodyOverflow}px)`)
+  }
+  if (metrics.errorBoundaries > 0) {
+    issues.push(`rendered ${metrics.errorBoundaries} PanelErrorBoundary fallback(s)`)
   }
   if (!metrics.topbar || metrics.topbar.h < 28) issues.push('topbar missing or collapsed')
   if (!metrics.rail || metrics.rail.w === 0 || metrics.rail.h === 0) issues.push('activity rail missing')
@@ -264,6 +282,9 @@ async function captureScenario(cdp, url, scenario) {
   }
   if (pageErrors.length > 0) {
     issues.push(`uncaught page errors: ${pageErrors.join('; ')}`)
+  }
+  if (consoleErrors.length > 0) {
+    issues.push(`console.error calls: ${consoleErrors.join('; ')}`)
   }
 
   return { name: scenario.name, outPath, metrics, issues }
@@ -329,6 +350,8 @@ async function main() {
       { name: 'compact-1024-dark-build', width: 1024, height: 768, theme: 'dark', workspace: 'build' },
       { name: 'mobile-390-dark-build', width: 390, height: 844, theme: 'dark', workspace: 'build', mobile: true },
       { name: 'mobile-390-light-fleet', width: 390, height: 844, theme: 'light', workspace: 'fleet', mobile: true },
+      { name: 'mobile-390-dark-triage', width: 390, height: 844, theme: 'dark', workspace: 'triage', mobile: true },
+      { name: 'mobile-390-dark-memory', width: 390, height: 844, theme: 'dark', workspace: 'memory', memoryTab: 'skills', mobile: true },
     ]
 
     for (const sc of scenarios) {
@@ -344,7 +367,9 @@ async function main() {
   } finally {
     if (cdp) cdp.close()
     try {
+      const exitPromise = new Promise((resolve) => browser.once('exit', resolve))
       browser.kill('SIGKILL')
+      await Promise.race([exitPromise, new Promise((r) => setTimeout(r, 2000))])
     } catch {
       // ignore
     }

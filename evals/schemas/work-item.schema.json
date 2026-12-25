@@ -27,7 +27,7 @@
     "title": { "type": "string", "minLength": 1, "maxLength": 240 },
     "state": {
       "type": "string",
-      "enum": ["queued", "leased", "executing", "eval_running", "critic_review", "review_ready", "decided", "distilled", "failed"]
+      "enum": ["queued", "leased", "executing", "waiting_for_answer", "eval_running", "critic_review", "review_ready", "decided", "distilled", "failed"]
     },
     "priority": { "type": "integer" },
     "attempt": { "type": "integer", "minimum": 0 },
@@ -40,6 +40,17 @@
     "critic_digest": { "type": ["string", "null"], "maxLength": 128 },
     "gate_digest": { "type": ["string", "null"], "maxLength": 128 },
     "pack_digest": { "type": ["string", "null"], "maxLength": 128 },
+    "lane": { "type": "string", "enum": ["ops", "campaign"] },
+    "campaign_id": { "type": ["string", "null"], "maxLength": 64 },
+    "wave_id": { "type": ["string", "null"], "maxLength": 64 },
+    "track": { "type": ["string", "null"], "enum": ["infra", "code", "data", "qa", null] },
+    "kernel_soul_sha": { "type": ["string", "null"], "maxLength": 128 },
+    "kernel_memory_sha": { "type": ["string", "null"], "maxLength": 128 },
+    "kernel_card_sha": { "type": ["string", "null"], "maxLength": 128 },
+    "model_id": { "type": ["string", "null"], "maxLength": 128 },
+    "contract_version": { "type": ["integer", "null"] },
+    "critic_wrong_count": { "type": ["integer", "null"] },
+    "critic_doubtful_count": { "type": ["integer", "null"] },
     "created_at": { "type": "integer" },
     "updated_at": { "type": "integer" }
   }

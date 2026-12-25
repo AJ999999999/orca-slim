@@ -247,7 +247,24 @@ pub fn migrate_work_items_phase2_waiting_and_dag(conn: &rusqlite::Connection) ->
               END,
               dedupe_key, title, state, priority,
               attempt, max_attempts, lease_owner, lease_expires_at, last_error,
-              payload_json, eval_digest, critic_digest, gate_digest, pack_digest,
+              CASE
+                WHEN owner_bot IN ('sre', 'triage', 'app', 'etl', 'cicd')
+                  AND json_valid(payload_json)
+                  AND json_extract(payload_json, '$.role_profile') IS NULL
+                THEN json_set(
+                  payload_json,
+                  '$.role_profile',
+                  CASE owner_bot
+                    WHEN 'sre' THEN 'readonly-diag'
+                    WHEN 'triage' THEN 'issue-triage'
+                    WHEN 'app' THEN 'code-builder'
+                    WHEN 'etl' THEN 'data-builder'
+                    WHEN 'cicd' THEN 'ci-builder'
+                  END
+                )
+                ELSE payload_json
+              END,
+              eval_digest, critic_digest, gate_digest, pack_digest,
               kernel_soul_sha, kernel_memory_sha, kernel_card_sha, model_id,
               contract_version, critic_wrong_count, critic_doubtful_count,
               created_at, updated_at, lane, campaign_id, wave_id, track
@@ -388,7 +405,24 @@ pub fn migrate_bot_ids_to_3_roles(conn: &rusqlite::Connection) -> StorageResult<
                   CASE owner_bot WHEN 'cos' THEN 'lead' WHEN 'lead' THEN 'lead' WHEN 'ea' THEN 'ea' ELSE 'worker' END,
                   dedupe_key, title, state, priority,
                   attempt, max_attempts, lease_owner, lease_expires_at, last_error,
-                  payload_json, eval_digest, critic_digest, gate_digest, pack_digest,
+                  CASE
+                    WHEN owner_bot IN ('sre', 'triage', 'app', 'etl', 'cicd')
+                      AND json_valid(payload_json)
+                      AND json_extract(payload_json, '$.role_profile') IS NULL
+                    THEN json_set(
+                      payload_json,
+                      '$.role_profile',
+                      CASE owner_bot
+                        WHEN 'sre' THEN 'readonly-diag'
+                        WHEN 'triage' THEN 'issue-triage'
+                        WHEN 'app' THEN 'code-builder'
+                        WHEN 'etl' THEN 'data-builder'
+                        WHEN 'cicd' THEN 'ci-builder'
+                      END
+                    )
+                    ELSE payload_json
+                  END,
+                  eval_digest, critic_digest, gate_digest, pack_digest,
                   kernel_soul_sha, kernel_memory_sha, kernel_card_sha, model_id,
                   contract_version, critic_wrong_count, critic_doubtful_count,
                   created_at, updated_at, lane, campaign_id, wave_id, track
@@ -513,6 +547,21 @@ pub fn migrate_bot_ids_to_3_roles(conn: &rusqlite::Connection) -> StorageResult<
     if has_table("work_items") {
         conn.execute_batch(
             r#"
+            UPDATE work_items
+            SET payload_json = json_set(
+                  payload_json,
+                  '$.role_profile',
+                  CASE owner_bot
+                    WHEN 'sre' THEN 'readonly-diag'
+                    WHEN 'triage' THEN 'issue-triage'
+                    WHEN 'app' THEN 'code-builder'
+                    WHEN 'etl' THEN 'data-builder'
+                    WHEN 'cicd' THEN 'ci-builder'
+                  END
+                )
+            WHERE owner_bot IN ('sre', 'triage', 'app', 'etl', 'cicd')
+              AND json_valid(payload_json)
+              AND json_extract(payload_json, '$.role_profile') IS NULL;
             UPDATE work_items SET owner_bot = 'lead' WHERE owner_bot = 'cos';
             UPDATE work_items SET owner_bot = 'worker' WHERE owner_bot IN ('sre', 'cicd', 'triage', 'app', 'etl');
             "#,
@@ -582,6 +631,27 @@ pub fn migrate_bot_ids_to_3_roles(conn: &rusqlite::Connection) -> StorageResult<
             r#"
             UPDATE skill_events SET bot_id = 'lead' WHERE bot_id = 'cos';
             UPDATE skill_events SET bot_id = 'worker' WHERE bot_id IN ('sre', 'cicd', 'triage', 'app', 'etl');
+            "#,
+        )?;
+    }
+    if has_table("bot_chat_threads") && has_table("bot_chat_messages") {
+        conn.execute_batch(
+            r#"
+            INSERT OR IGNORE INTO bot_chat_threads (id, kind, title, members_json, updated_at)
+            SELECT 'bot:lead', 'bot', 'Team Lead', '["lead"]', COALESCE(MAX(updated_at), 0)
+            FROM bot_chat_threads WHERE id = 'bot:cos';
+            INSERT OR IGNORE INTO bot_chat_threads (id, kind, title, members_json, updated_at)
+            SELECT 'bot:worker', 'bot', 'Worker', '["worker"]', COALESCE(MAX(updated_at), 0)
+            FROM bot_chat_threads WHERE id IN ('bot:sre', 'bot:cicd', 'bot:triage', 'bot:app', 'bot:etl');
+            UPDATE bot_chat_messages SET chat_id = 'bot:lead' WHERE chat_id = 'bot:cos';
+            UPDATE bot_chat_messages SET chat_id = 'bot:worker' WHERE chat_id IN ('bot:sre', 'bot:cicd', 'bot:triage', 'bot:app', 'bot:etl');
+            UPDATE bot_chat_messages SET author_bot = 'lead' WHERE author_bot = 'cos';
+            UPDATE bot_chat_messages SET author_bot = 'worker' WHERE author_bot IN ('sre', 'cicd', 'triage', 'app', 'etl');
+            DELETE FROM bot_chat_threads WHERE id IN ('bot:cos', 'bot:sre', 'bot:cicd', 'bot:triage', 'bot:app', 'bot:etl');
+            UPDATE bot_chat_threads
+            SET members_json = '["lead","worker","ea"]'
+            WHERE id = 'group:war-room'
+              AND (members_json LIKE '%"cos"%' OR members_json LIKE '%"sre"%' OR members_json LIKE '%"app"%');
             "#,
         )?;
     }
@@ -1979,6 +2049,7 @@ mod tests {
                 selected_option_id: None,
                 note: None,
                 pinned_comments: vec![],
+                line_comments: vec![],
                 save_as_golden: false,
                 decided_at: 1_200,
             },
@@ -2284,10 +2355,19 @@ mod tests {
         .unwrap();
 
         migrate_bot_ids_to_3_roles(&conn).unwrap();
-        let migrated_bot: String = conn
-            .query_row("SELECT owner_bot FROM work_items WHERE id = 'wi-legacy'", [], |r| r.get(0))
+        let (migrated_bot, migrated_payload): (String, String) = conn
+            .query_row(
+                "SELECT owner_bot, payload_json FROM work_items WHERE id = 'wi-legacy'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
             .unwrap();
         assert_eq!(migrated_bot, "worker");
+        let parsed_payload: serde_json::Value = serde_json::from_str(&migrated_payload).unwrap();
+        assert_eq!(
+            parsed_payload["role_profile"], "readonly-diag",
+            "legacy sre work item MUST backfill readonly-diag role_profile to prevent privilege escalation"
+        );
         let gate_bot: String = conn
             .query_row("SELECT owner_bot FROM decision_gates WHERE id = 'gate-legacy'", [], |r| r.get(0))
             .unwrap();

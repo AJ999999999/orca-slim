@@ -247,6 +247,7 @@ mod tests {
             selected_option_id: None,
             note: None,
             pinned_comments: vec![],
+            line_comments: vec![],
             save_as_golden: false,
             decided_at: now + 5,
         };

@@ -233,6 +233,22 @@ pub fn orca_work_tool_specs() -> Vec<OrcaWorkToolSpec> {
                 "additionalProperties": false
             }),
         },
+        OrcaWorkToolSpec {
+            name: "orca_present_artifact",
+            description: "Deterministically render a CSP-safe visual review artifact (decision_matrix, diff_story, ui, api, etl) from structured JSON and post a compact summary card in chat. Never accepts raw HTML or bot-authored diff lines.",
+            read_only: false,
+            input_schema: json!({
+                "type": "object",
+                "required": ["kind", "spec"],
+                "properties": {
+                    "work_item_id": { "type": "string" },
+                    "bot_id": { "type": "string", "enum": ["lead", "worker", "ea"] },
+                    "kind": { "type": "string", "enum": ["decision_matrix", "diff_story", "ui", "api", "etl"] },
+                    "spec": { "type": "object" }
+                },
+                "additionalProperties": false
+            }),
+        },
     ]
 }
 
@@ -581,6 +597,38 @@ pub fn translate_orca_work_tool(tool_name: &str, args: Value) -> Result<OrcaWork
                 params,
             })
         }
+        "orca_present_artifact" => {
+            let kind = obj
+                .get("kind")
+                .and_then(Value::as_str)
+                .filter(|s| matches!(*s, "decision_matrix" | "diff_story" | "ui" | "api" | "etl"))
+                .ok_or_else(|| "invalid or missing artifact kind".to_string())?;
+            let spec = obj
+                .get("spec")
+                .filter(|v| v.is_object())
+                .cloned()
+                .ok_or_else(|| "missing spec object".to_string())?;
+            let wi = obj
+                .get("work_item_id")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "missing work_item_id".to_string())?;
+            orca_protocol::validate_slug(wi)?;
+            let bot_id = obj
+                .get("bot_id")
+                .and_then(Value::as_str)
+                .and_then(orca_protocol::BotId::from_str)
+                .map(|b| b.as_str())
+                .ok_or_else(|| "invalid or missing bot_id".to_string())?;
+            Ok(OrcaWorkRpcCall {
+                rpc_method: "artifact.present".into(),
+                params: json!({
+                    "work_item_id": wi,
+                    "bot_id": bot_id,
+                    "kind": kind,
+                    "spec": spec,
+                }),
+            })
+        }
         other => Err(format!("unknown orca-work tool: {other}")),
     }
 }
@@ -591,7 +639,7 @@ mod tests {
 
     #[test]
     fn orca_work_tools_allowlist_and_reject_traversal() {
-        assert_eq!(orca_work_tool_specs().len(), 12);
+        assert_eq!(orca_work_tool_specs().len(), 13);
         assert!(translate_orca_work_tool(
             "orca_work_item_get",
             json!({ "work_item_id": "../secret" })

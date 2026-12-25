@@ -30,6 +30,22 @@
         }
       }
     },
+    "line_comments": {
+      "type": "array",
+      "maxItems": 50,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["file", "start_line", "end_line", "note"],
+        "properties": {
+          "file": { "type": "string", "minLength": 1, "maxLength": 300 },
+          "start_line": { "type": "integer", "minimum": 1 },
+          "end_line": { "type": "integer", "minimum": 1 },
+          "chapter": { "type": ["integer", "null"], "minimum": 1 },
+          "note": { "type": "string", "minLength": 1, "maxLength": 2000 }
+        }
+      }
+    },
     "save_as_golden": { "type": "boolean" },
     "decided_at": { "type": "integer" }
   }

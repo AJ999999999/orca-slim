@@ -157,7 +157,18 @@ const TurnRow = memo(function TurnRow({
     authorBot?: string
     gateId?: string | null
     handoffWorkItemId?: string | null
+    meta?: {
+      artifact_card?: {
+        kind: string
+        title: string
+        tldr?: string
+        work_item_id?: string
+        gate_id?: string
+        coverage_pct?: number | null
+      }
+    } | null
   }
+  const artifactCard = extTurn.meta?.artifact_card ?? null
   const fileLinks = useMemo(
     () => (onOpenFileLine && turn.text ? extractFileLinks(turn.text) : []),
     [onOpenFileLine, turn.text],
@@ -348,17 +359,63 @@ const TurnRow = memo(function TurnRow({
         turn.text && <MarkdownView content={turn.text} />
       )}
 
-      {extTurn.gateId && onOpenGate && (
-        <div style={{ display: 'flex', alignItems: 'center', gap: 'var(--space-1-5)', marginTop: 8 }}>
-          <button
-            type="button"
-            className="acp-btn acp-btn-primary acp-btn-xs"
-            onClick={() => onOpenGate(extTurn.gateId!)}
-          >
-            <Inbox size={11} />
-            <span>Review Gate ({extTurn.gateId})</span>
-          </button>
+      {artifactCard ? (
+        <div
+          data-testid="chat-artifact-card"
+          style={{
+            marginTop: 'var(--space-2)',
+            padding: 'var(--space-2-5) var(--space-3)',
+            border: 'var(--stroke-thin) solid var(--border)',
+            borderRadius: 'var(--radius-lg)',
+            background: 'var(--card)',
+            display: 'flex',
+            flexDirection: 'column',
+            gap: 'var(--space-1-5)',
+          }}
+        >
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 'var(--space-2)', flexWrap: 'wrap' }}>
+            <div className="row-tight" style={{ gap: 'var(--space-1-5)' }}>
+              <span className="badge badge-accent mono">{artifactCard.kind}</span>
+              <span style={{ fontWeight: 600, fontSize: 'var(--text-xs)' }}>{artifactCard.title}</span>
+            </div>
+            {typeof artifactCard.coverage_pct === 'number' && (
+              <span className={`badge mono ${artifactCard.coverage_pct < 100 ? 'badge-amber' : 'badge-green'}`}>
+                {artifactCard.coverage_pct}% diff coverage
+              </span>
+            )}
+          </div>
+          {artifactCard.tldr && (
+            <div className="muted-xs" style={{ lineHeight: 'var(--leading-snug)' }}>
+              {artifactCard.tldr}
+            </div>
+          )}
+          {(artifactCard.gate_id || extTurn.gateId) && onOpenGate && (
+            <div style={{ display: 'flex', alignItems: 'center', gap: 'var(--space-1-5)' }}>
+              <button
+                type="button"
+                className="acp-btn acp-btn-primary acp-btn-xs"
+                onClick={() => onOpenGate((artifactCard.gate_id || extTurn.gateId)!)}
+              >
+                <Inbox size={11} />
+                <span>Inspect Interactive Pack</span>
+              </button>
+            </div>
+          )}
         </div>
+      ) : (
+        extTurn.gateId &&
+        onOpenGate && (
+          <div style={{ display: 'flex', alignItems: 'center', gap: 'var(--space-1-5)', marginTop: 'var(--space-2)' }}>
+            <button
+              type="button"
+              className="acp-btn acp-btn-primary acp-btn-xs"
+              onClick={() => onOpenGate(extTurn.gateId!)}
+            >
+              <Inbox size={11} />
+              <span>Review Gate ({extTurn.gateId})</span>
+            </button>
+          </div>
+        )
       )}
 
       {fileLinks.length > 0 && onOpenFileLine && (

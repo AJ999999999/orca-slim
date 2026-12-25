@@ -1,3 +1,14 @@
+---
+name: api-review-pack
+description: Generate self-contained api-review.html packs with OpenAPI diffs, HTTP JSON comparisons, SQL rollback + EXPLAIN deltas, and p95 latency metrics
+traits: [service, backend, api, sql, openapi, review-pack]
+bot_roles: [worker, code-builder]
+path_globs: ["api/**", "migrations/**", "openapi/**", "crates/**"]
+applies_when: Presenting backend API, contract, or SQL migration changes for CEO DecisionGate review
+failure_boundary: Require non-empty rollback SQL and EXPLAIN before/after plans; flag breaking OpenAPI changes explicitly
+status: active
+---
+
 # Skill: `api-review-pack`
 
 Generate a 100% self-contained `api-review.html` artifact for `service` WorkItems using deterministic seeded database/HTTP fixtures.

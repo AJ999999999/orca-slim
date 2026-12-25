@@ -230,10 +230,10 @@ export function SkillsRegistryPanel() {
         </div>
       )}
 
-      <div style={{ flex: 1, display: 'flex', gap: 'var(--space-3)', overflow: 'hidden' }}>
+      <div className="skills-split" style={{ flex: 1, display: 'flex', gap: 'var(--space-3)', overflow: 'hidden' }}>
         <div style={{ flex: 1, overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: 'var(--space-2)' }}>
           {filtered.length === 0 ? (
-            <div className="empty-hint">
+            <div className="empty-hint" style={{ display: 'block', lineHeight: 'var(--leading-normal)' }}>
               No skills indexed yet. Add <code>SKILL.md</code> files under <code>skills/</code> or click Sync Skills.
             </div>
           ) : (
@@ -336,7 +336,7 @@ export function SkillsRegistryPanel() {
                   </div>
 
                   {alert && (
-                    <div className="muted-xs" style={{ color: 'var(--amber, #f59e0b)' }}>
+                    <div className="muted-xs" style={{ color: 'var(--status-warning-text)' }}>
                       Watchdog: {alert.reason}
                     </div>
                   )}
@@ -348,7 +348,7 @@ export function SkillsRegistryPanel() {
 
         {previewSkill && (
           <div
-            className="scorecard-card"
+            className="scorecard-card skills-preview"
             style={{ width: '42%', minWidth: 280, overflow: 'hidden', display: 'flex', flexDirection: 'column', gap: 'var(--space-2)' }}
           >
             <div className="row-tight" style={{ justifyContent: 'space-between' }}>

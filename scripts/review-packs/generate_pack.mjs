@@ -3,7 +3,9 @@ import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { buildApiDemoSpec, renderApiPack } from './lib/api_template.mjs';
+import { buildDecisionDemoSpec, renderDecisionPack } from './lib/decision_template.mjs';
 import { buildEtlDemoSpec, renderEtlPack } from './lib/etl_template.mjs';
+import { buildStoryDemoSpec, renderStoryPack } from './lib/story_template.mjs';
 import { buildUiDemoSpec, renderUiPack } from './lib/ui_template.mjs';
 
 export function generatePack(kind, spec) {
@@ -14,8 +16,14 @@ export function generatePack(kind, spec) {
       return renderEtlPack(spec);
     case 'api':
       return renderApiPack(spec);
+    case 'decision_matrix':
+      return renderDecisionPack(spec);
+    case 'diff_story':
+      return renderStoryPack(spec);
     default:
-      throw new Error(`Unsupported pack kind: ${kind} (expected ui | etl | api)`);
+      throw new Error(
+        `Unsupported pack kind: ${kind} (expected ui | etl | api | decision_matrix | diff_story)`,
+      );
   }
 }
 
@@ -26,6 +34,8 @@ export function generateDemoPacks(outDir) {
     { kind: 'ui', file: 'ui-review.html', spec: buildUiDemoSpec() },
     { kind: 'etl', file: 'etl-review.html', spec: buildEtlDemoSpec() },
     { kind: 'api', file: 'api-review.html', spec: buildApiDemoSpec() },
+    { kind: 'decision_matrix', file: 'decision-review.html', spec: buildDecisionDemoSpec() },
+    { kind: 'diff_story', file: 'story-review.html', spec: buildStoryDemoSpec() },
   ];
   return files.map((entry) => {
     const html = generatePack(entry.kind, entry.spec);
