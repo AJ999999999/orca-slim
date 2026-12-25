@@ -178,31 +178,10 @@ export function App() {
       },
       {
         id: 'workbench.toggleTheme',
-        title: 'Cycle Theme (Dark / Sanguo / Light)',
+        title: 'Toggle Light / Dark Theme',
         category: 'Appearance',
-        keywords: ['theme', 'dark', 'light', 'sanguo', 'mode', 'color', '三国'],
+        keywords: ['theme', 'dark', 'light', 'mode', 'color'],
         run: () => useLayoutStore.getState().toggleTheme(),
-      },
-      {
-        id: 'workbench.theme.sanguo',
-        title: 'Theme: Sanguo (Obsidian & Bronze)',
-        category: 'Appearance',
-        keywords: ['theme', 'sanguo', '三国', 'gold', 'bronze', 'obsidian'],
-        run: () => useLayoutStore.getState().setTheme('sanguo'),
-      },
-      {
-        id: 'workbench.theme.dark',
-        title: 'Theme: Dark',
-        category: 'Appearance',
-        keywords: ['theme', 'dark', 'mode'],
-        run: () => useLayoutStore.getState().setTheme('dark'),
-      },
-      {
-        id: 'workbench.theme.light',
-        title: 'Theme: Light',
-        category: 'Appearance',
-        keywords: ['theme', 'light', 'mode'],
-        run: () => useLayoutStore.getState().setTheme('light'),
       },
       {
         id: 'workbench.toggleEditor',

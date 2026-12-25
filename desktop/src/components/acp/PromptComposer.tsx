@@ -27,6 +27,8 @@ import {
   X,
 } from 'lucide-react'
 import type { AcpImageAttachment, QueuedMessage } from '../../stores/botChatStore'
+import { useLayoutStore } from '../../stores/layoutStore'
+import { SANGUO_ASSETS } from '../workbench/sanguoAssets'
 
 export type { AcpImageAttachment }
 
@@ -158,6 +160,8 @@ export function PromptComposer({
   footerLeft,
   footerRight,
 }: Props) {
+  const theme = useLayoutStore((s) => s.theme)
+  const isSanguo = theme === 'sanguo'
   const [text, setText] = useState(() => loadDraft(draftKey))
   const [attachments, setAttachments] = useState<ComposerAttachment[]>([])
   const [attachWarning, setAttachWarning] = useState<string | null>(null)
@@ -857,10 +861,14 @@ export function PromptComposer({
               type="submit"
               className="acp-btn acp-btn-primary acp-composer-send"
               disabled={disabled || (!text.trim() && attachments.length === 0)}
-              title="Send prompt (Enter)"
+              title={isSanguo ? '鸣箭出兵 (Enter)' : 'Send prompt (Enter)'}
               aria-label="Send prompt"
             >
-              <Send size={13} />
+              {isSanguo ? (
+                <img src={SANGUO_ASSETS.sendArrow} alt="" className="sanguo-send-arrow" />
+              ) : (
+                <Send size={13} />
+              )}
             </button>
           )}
         </div>

@@ -16,6 +16,7 @@ export function StatusBar() {
     })),
   )
   const bridgeStatus = useLayoutStore((s) => s.bridgeStatus)
+  const theme = useLayoutStore((s) => s.theme)
   const openBuildInspector = useLayoutStore((s) => s.openBuildInspector)
   const toggleTerminalDock = useLayoutStore((s) => s.toggleTerminalDock)
   const openTriage = useLayoutStore((s) => s.openTriage)
@@ -151,7 +152,7 @@ export function StatusBar() {
             title={health ? `Daemon v${health.version} · PID ${health.pid}` : 'Connected'}
           >
             <CheckCircle2 size={11} />
-            <span>Quiet · All clear</span>
+            <span>{theme === 'sanguo' ? '太平 · 无警' : 'Quiet · All clear'}</span>
           </span>
         )}
       </div>

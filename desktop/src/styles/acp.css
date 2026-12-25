@@ -11,6 +11,10 @@
   font-size: var(--text-sm);
 }
 
+.sanguo .acp-panel {
+  background: color-mix(in srgb, var(--chat-canvas) 68%, transparent);
+}
+
 /* Header & session strips (quiet hairlines on pane surface) */
 .acp-header {
   display: flex;
@@ -771,6 +775,10 @@
   background: var(--chat-canvas);
 }
 
+.sanguo .acp-composer-wrap {
+  background: transparent;
+}
+
 .acp-composer {
   width: 100%;
   max-width: var(--chat-content-max-width);
@@ -783,6 +791,30 @@
   border: 1px solid var(--chat-composer-border);
   border-radius: var(--radius-xl);
   transition: border-color 140ms ease, box-shadow 140ms ease;
+}
+
+/* Engraved bronze corner brackets (回纹角饰) in Sanguo campaign mode */
+.sanguo .acp-composer {
+  background-image:
+    linear-gradient(var(--primary), var(--primary)),
+    linear-gradient(var(--primary), var(--primary)),
+    linear-gradient(var(--primary), var(--primary)),
+    linear-gradient(var(--primary), var(--primary)),
+    linear-gradient(var(--primary), var(--primary)),
+    linear-gradient(var(--primary), var(--primary)),
+    linear-gradient(var(--primary), var(--primary)),
+    linear-gradient(var(--primary), var(--primary));
+  background-repeat: no-repeat;
+  background-size:
+    10px 1.5px, 1.5px 10px,
+    10px 1.5px, 1.5px 10px,
+    10px 1.5px, 1.5px 10px,
+    10px 1.5px, 1.5px 10px;
+  background-position:
+    top left, top left,
+    top right, top right,
+    bottom left, bottom left,
+    bottom right, bottom right;
 }
 
 .acp-composer:focus-within {

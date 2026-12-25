@@ -80,6 +80,82 @@
   border-color: var(--border);
 }
 
+/* Sanguo War Campaign Emblems, War-Map Backdrop & Antique Bronze Framing */
+.sanguo-war-map-bg {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  object-position: center;
+  opacity: 0.24;
+  pointer-events: none;
+  z-index: 0;
+  user-select: none;
+  filter: saturate(0.95) contrast(1.08);
+}
+
+.sanguo-rail-emblem {
+  width: 22px;
+  height: 22px;
+  object-fit: contain;
+  display: block;
+  filter: drop-shadow(0 1px 2px rgb(4 8 15 / 0.55));
+}
+
+.sanguo-inline-emblem {
+  width: 16px;
+  height: 16px;
+  object-fit: contain;
+  display: inline-block;
+  flex-shrink: 0;
+}
+
+.sanguo-send-arrow {
+  width: 18px;
+  height: 18px;
+  object-fit: contain;
+  display: block;
+}
+
+.sanguo-hero-emblem {
+  width: 56px;
+  height: 56px;
+  object-fit: cover;
+  border-radius: var(--radius-xl);
+  border: var(--stroke-thin) solid var(--border-strong);
+  box-shadow: var(--shadow-md);
+  display: block;
+}
+
+.sanguo .harmony-empty-icon {
+  width: auto;
+  height: auto;
+  background: transparent;
+  border: none;
+}
+
+.sanguo .wb-workspace-card {
+  border-color: var(--border-strong);
+  box-shadow: inset 0 0 0 var(--stroke-thin) var(--border-subtle);
+}
+
+.sanguo .ws-shell,
+.sanguo .ws-split,
+.sanguo .inbox-panel,
+.sanguo .scorecard-panel {
+  background: color-mix(in srgb, var(--background) 74%, transparent);
+}
+
+.sanguo .ws-master,
+.sanguo .scorecard-card {
+  background: color-mix(in srgb, var(--card) 82%, transparent);
+}
+
+.sanguo button.primary {
+  border: var(--stroke-thin) solid var(--border-strong);
+}
+
 .wb-rail-btn.active::before {
   content: '';
   position: absolute;
@@ -191,6 +267,65 @@
 }
 
 /* Slim Topbar Additions */
+.brand-mark-group {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-0-5);
+  flex-shrink: 0;
+}
+
+.brand-icon-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  flex-shrink: 0;
+  padding: var(--space-0);
+  border: var(--stroke-thin) solid transparent;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  cursor: pointer;
+  transition: background 120ms ease, border-color 120ms ease, transform 120ms ease;
+}
+
+.brand-icon-btn:hover {
+  background: var(--pill-hover-bg);
+  border-color: var(--border);
+}
+
+.brand-icon-btn:active {
+  transform: scale(0.94);
+}
+
+.brand-icon-btn.sanguo-active {
+  border-color: var(--border-strong);
+  background: var(--accent-soft);
+  box-shadow: var(--shadow-sm);
+}
+
+.brand-app-icon {
+  width: 18px;
+  height: 18px;
+  border-radius: var(--radius-xs);
+  object-fit: cover;
+  display: block;
+}
+
+.sanguo-crest-pill {
+  font-size: var(--text-3xs);
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  color: var(--primary);
+  background: var(--accent-soft);
+  border: var(--stroke-thin) solid var(--border);
+  border-radius: var(--radius-pill);
+  padding: var(--space-0) var(--space-1-5);
+  line-height: var(--leading-snug);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
 .brand-mark-btn {
   display: inline-flex;
   align-items: center;
@@ -203,6 +338,8 @@
   font-size: var(--text-sm);
   color: var(--foreground);
   letter-spacing: -0.02em;
+  white-space: nowrap;
+  flex-shrink: 0;
   cursor: pointer;
 }
 
@@ -231,6 +368,9 @@
   font-size: var(--text-xs);
   cursor: pointer;
   min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
   transition: background 100ms ease, border-color 100ms ease;
 }
 
@@ -1144,6 +1284,10 @@
 
   /* Hide desktop StatusBar on compact mobile to maximize vertical canvas */
   .wb-statusbar {
+    display: none;
+  }
+
+  .sanguo-crest-pill {
     display: none;
   }
 

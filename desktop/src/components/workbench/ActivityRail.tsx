@@ -1,4 +1,4 @@
-import { BookOpen, Bot, Flame, Inbox, Layers, Moon, Settings, Sun } from 'lucide-react'
+import { BookOpen, Bot, Inbox, Layers, Moon, Settings, Sun } from 'lucide-react'
 import { useAmbientStore } from '../../stores/ambientStore'
 import { useLayoutStore } from '../../stores/layoutStore'
 import { useReviewInboxStore } from '../../stores/reviewInboxStore'
@@ -11,6 +11,7 @@ import {
   loadTriageWorkspace,
   prefetchChunk,
 } from './lazyChunks'
+import { SANGUO_ASSETS } from './sanguoAssets'
 
 const isMac = typeof navigator !== 'undefined' && navigator.userAgent.includes('Mac')
 const modKey = isMac ? '⌘' : 'Ctrl+'
@@ -44,6 +45,8 @@ export function ActivityRail() {
   const items: Array<{
     id: WorkspaceMode
     label: string
+    sanguoLabel: string
+    sanguoIcon: string
     shortcut: string
     icon: typeof Layers
     badge?: number
@@ -53,12 +56,16 @@ export function ActivityRail() {
     {
       id: 'build',
       label: 'Build',
+      sanguoLabel: '营盘 · Build',
+      sanguoIcon: SANGUO_ASSETS.build,
       shortcut: `${modKey}1`,
       icon: Layers,
     },
     {
       id: 'triage',
       label: 'Triage',
+      sanguoLabel: '虎符 · Triage',
+      sanguoIcon: SANGUO_ASSETS.triage,
       shortcut: `${modKey}2`,
       icon: Inbox,
       badge: triageAttentionCount > 0 ? triageAttentionCount : undefined,
@@ -67,6 +74,8 @@ export function ActivityRail() {
     {
       id: 'fleet',
       label: 'Fleet',
+      sanguoLabel: '将台 · Fleet',
+      sanguoIcon: SANGUO_ASSETS.fleet,
       shortcut: `${modKey}3`,
       icon: Bot,
       dotTone: fleetActive ? 'active' : null,
@@ -75,6 +84,8 @@ export function ActivityRail() {
     {
       id: 'memory',
       label: 'Memory',
+      sanguoLabel: '兵书 · Memory',
+      sanguoIcon: SANGUO_ASSETS.memory,
       shortcut: `${modKey}4`,
       icon: BookOpen,
       dotTone: memoryAlert,
@@ -82,25 +93,32 @@ export function ActivityRail() {
     },
   ]
 
+  const isSanguo = theme === 'sanguo'
+
   return (
     <nav className="wb-rail" aria-label="Workspaces" data-testid="workbench-rail">
       <div className="wb-rail-group">
         {items.map((item) => {
           const Icon = item.icon
           const active = activeWorkspace === item.id
+          const displayLabel = isSanguo ? item.sanguoLabel : item.label
           return (
             <button
               key={item.id}
               type="button"
               className={`wb-rail-btn ${active ? 'active' : ''}`}
               aria-current={active ? 'page' : undefined}
-              aria-label={`${item.label} (${item.shortcut})`}
-              title={`${item.label} (${item.shortcut})`}
+              aria-label={`${displayLabel} (${item.shortcut})`}
+              title={`${displayLabel} (${item.shortcut})`}
               data-testid={`rail-${item.id}`}
               onMouseEnter={item.onHover}
               onClick={() => setActiveWorkspace(item.id)}
             >
-              <Icon size={17} strokeWidth={active ? 2 : 1.75} />
+              {isSanguo ? (
+                <img src={item.sanguoIcon} alt="" className="sanguo-rail-emblem" />
+              ) : (
+                <Icon size={17} strokeWidth={active ? 2 : 1.75} />
+              )}
               {item.badge !== undefined && (
                 <span className="wb-rail-badge mono" aria-label={`${item.badge} pending`}>
                   {item.badge > 99 ? '99+' : item.badge}
@@ -119,28 +137,10 @@ export function ActivityRail() {
           type="button"
           className="wb-rail-btn"
           onClick={toggleTheme}
-          title={
-            theme === 'dark'
-              ? 'Theme: Dark — switch to Sanguo'
-              : theme === 'sanguo'
-                ? 'Theme: Sanguo — switch to Light'
-                : 'Theme: Light — switch to Dark'
-          }
-          aria-label={
-            theme === 'dark'
-              ? 'Switch to Sanguo theme'
-              : theme === 'sanguo'
-                ? 'Switch to light theme'
-                : 'Switch to dark theme'
-          }
+          title={theme === 'light' ? 'Switch to dark theme' : 'Switch to light theme'}
+          aria-label={theme === 'light' ? 'Switch to dark theme' : 'Switch to light theme'}
         >
-          {theme === 'dark' ? (
-            <Flame size={16} />
-          ) : theme === 'sanguo' ? (
-            <Sun size={16} />
-          ) : (
-            <Moon size={16} />
-          )}
+          {theme === 'light' ? <Moon size={16} /> : <Sun size={16} />}
         </button>
         <button
           type="button"

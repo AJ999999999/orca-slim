@@ -15,6 +15,7 @@ import { workItemEscapeHatch } from '../../rpc'
 import { useAcpModalStore } from '../../stores/acpModalStore'
 import { useAmbientStore } from '../../stores/ambientStore'
 import { useLayoutStore } from '../../stores/layoutStore'
+import { SANGUO_ASSETS } from '../workbench/sanguoAssets'
 import { useReviewInboxStore } from '../../stores/reviewInboxStore'
 import type {
   ReviewDecision,
@@ -630,8 +631,12 @@ export function DecisionInboxPanel() {
                               : 'Approve (A)'
                         }
                       >
-                        <Check size={13} />
-                        Approve
+                        {theme === 'sanguo' ? (
+                          <img src={SANGUO_ASSETS.sealApprove} alt="" className="sanguo-inline-emblem" />
+                        ) : (
+                          <Check size={13} />
+                        )}
+                        {theme === 'sanguo' ? '准奏 · Approve' : 'Approve'}
                       </button>
                       <button
                         type="button"

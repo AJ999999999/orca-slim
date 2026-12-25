@@ -15,6 +15,7 @@ import {
 import { useLayoutStore } from '../../stores/layoutStore'
 import { useWorkspaceStore } from '../../stores/workspaceStore'
 import { Popover } from '../ui/Popover'
+import { SANGUO_ASSETS } from './sanguoAssets'
 import {
   loadBotHomeChatPanel,
   loadCommandPalette,
@@ -37,12 +38,14 @@ const WORKSPACE_LABELS: Record<string, string> = {
 
 export function Topbar() {
   const activeWorkspace = useLayoutStore((s) => s.activeWorkspace)
+  const theme = useLayoutStore((s) => s.theme)
   const sidebarOpen = useLayoutStore((s) => s.sidebarOpen)
   const buildInspectorOpen = useLayoutStore((s) => s.buildInspectorOpen)
   const buildInspectorTab = useLayoutStore((s) => s.buildInspectorTab)
   const terminalDockOpen = useLayoutStore((s) => s.terminalDockOpen)
   const bridgeStatus = useLayoutStore((s) => s.bridgeStatus)
   const setActiveWorkspace = useLayoutStore((s) => s.setActiveWorkspace)
+  const toggleSanguoTheme = useLayoutStore((s) => s.toggleSanguoTheme)
   const toggleSidebar = useLayoutStore((s) => s.toggleSidebar)
   const toggleBuildInspector = useLayoutStore((s) => s.toggleBuildInspector)
   const openBuildInspector = useLayoutStore((s) => s.openBuildInspector)
@@ -106,15 +109,27 @@ export function Topbar() {
           </button>
         )}
 
-        <button
-          type="button"
-          className="brand-mark-btn"
-          onClick={() => setActiveWorkspace('build')}
-          title="Orca Slim — Build Workspace"
-        >
-          <span className="brand-dot" aria-hidden="true" />
-          <span>Orca</span>
-        </button>
+        <div className="brand-mark-group">
+          <button
+            type="button"
+            className={`brand-icon-btn ${theme === 'sanguo' ? 'sanguo-active' : ''}`}
+            onClick={toggleSanguoTheme}
+            title={theme === 'sanguo' ? 'Orca Slim · 三国军机处' : 'Orca Slim'}
+            aria-label="Orca Slim app icon"
+            data-testid="brand-app-icon"
+          >
+            <img src={SANGUO_ASSETS.appIcon} alt="" className="brand-app-icon" />
+          </button>
+          <button
+            type="button"
+            className="brand-mark-btn"
+            onClick={() => setActiveWorkspace('build')}
+            title="Orca Slim — Build Workspace"
+          >
+            <span>Orca</span>
+            {theme === 'sanguo' && <span className="sanguo-crest-pill">军机处</span>}
+          </button>
+        </div>
 
         {activeWorkspace !== 'build' ? (
           <span className="topbar-crumb">

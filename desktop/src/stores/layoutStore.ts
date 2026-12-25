@@ -237,8 +237,10 @@ interface LayoutState extends PersistedLayoutV2 {
   requestConfirm: (req: ConfirmDialogRequest) => void
   closeConfirm: () => void
   setBridgeStatus: (status: BridgeStatusState) => void
+  lastStandardTheme: 'dark' | 'light'
   setTheme: (theme: ThemeMode) => void
   toggleTheme: () => void
+  toggleSanguoTheme: () => void
 }
 
 const initial = loadPersistedLayout()
@@ -281,6 +283,7 @@ function derivedCompat(partial: {
 
 export const useLayoutStore = create<LayoutState>((set, get) => ({
   ...initial,
+  lastStandardTheme: initial.theme === 'light' ? 'light' : 'dark',
   fleetSelection: 'overview',
   commandPaletteOpen: false,
   settingsOpen: false,
@@ -542,14 +545,30 @@ export const useLayoutStore = create<LayoutState>((set, get) => ({
   setBridgeStatus: (bridgeStatus) => set({ bridgeStatus }),
   setTheme: (theme) => {
     applyThemeClass(theme)
-    set({ theme })
+    set((s) => ({
+      theme,
+      lastStandardTheme: theme === 'sanguo' ? s.lastStandardTheme : theme,
+    }))
     persistFromState(get())
   },
   toggleTheme: () => {
     const cur = get().theme
-    const next: ThemeMode = cur === 'dark' ? 'sanguo' : cur === 'sanguo' ? 'light' : 'dark'
+    const next: 'dark' | 'light' =
+      cur === 'light' ? 'dark' : cur === 'dark' ? 'light' : get().lastStandardTheme === 'dark' ? 'light' : 'dark'
     applyThemeClass(next)
-    set({ theme: next })
+    set({ theme: next, lastStandardTheme: next })
+    persistFromState(get())
+  },
+  toggleSanguoTheme: () => {
+    const cur = get().theme
+    if (cur === 'sanguo') {
+      const restore = get().lastStandardTheme
+      applyThemeClass(restore)
+      set({ theme: restore })
+    } else {
+      applyThemeClass('sanguo')
+      set({ theme: 'sanguo', lastStandardTheme: cur })
+    }
     persistFromState(get())
   },
 }))

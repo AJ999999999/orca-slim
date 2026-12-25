@@ -4,7 +4,7 @@ import { installTsImportHooks } from './_ts-loader.mjs'
 
 installTsImportHooks()
 
-const { DEFAULT_LAYOUT_V2, migrateLayoutV1ToV2, parsePersistedLayoutV2 } = await import(
+const { DEFAULT_LAYOUT_V2, migrateLayoutV1ToV2, parsePersistedLayoutV2, useLayoutStore } = await import(
   '../src/stores/layoutStore.ts'
 )
 
@@ -59,5 +59,31 @@ describe('layoutStore v1 -> v2 persistence migration', () => {
       sidebarOpen: 'yes',
     })
     assert.deepEqual(parsed, DEFAULT_LAYOUT_V2)
+  })
+
+  it('keeps normal toggle strictly dark <-> light while app icon toggles hidden sanguo theme', () => {
+    useLayoutStore.getState().setTheme('dark')
+    assert.equal(useLayoutStore.getState().theme, 'dark')
+
+    useLayoutStore.getState().toggleTheme()
+    assert.equal(useLayoutStore.getState().theme, 'light')
+
+    useLayoutStore.getState().toggleTheme()
+    assert.equal(useLayoutStore.getState().theme, 'dark')
+
+    // Click app icon -> enters hidden Sanguo campaign mode, remembers 'dark'
+    useLayoutStore.getState().toggleSanguoTheme()
+    assert.equal(useLayoutStore.getState().theme, 'sanguo')
+
+    // Click app icon again -> restores 'dark'
+    useLayoutStore.getState().toggleSanguoTheme()
+    assert.equal(useLayoutStore.getState().theme, 'dark')
+
+    // Switch to light, enter Sanguo, exit Sanguo -> restores 'light'
+    useLayoutStore.getState().setTheme('light')
+    useLayoutStore.getState().toggleSanguoTheme()
+    assert.equal(useLayoutStore.getState().theme, 'sanguo')
+    useLayoutStore.getState().toggleSanguoTheme()
+    assert.equal(useLayoutStore.getState().theme, 'light')
   })
 })

@@ -23,6 +23,7 @@ import { PanelErrorBoundary } from './PanelErrorBoundary'
 import { Sidebar } from './Sidebar'
 import { StatusBar } from './StatusBar'
 import { Topbar } from './Topbar'
+import { SANGUO_ASSETS } from './sanguoAssets'
 
 interface Props {
   activeProjectId: string | null
@@ -41,6 +42,7 @@ export function WorkbenchLayout({
   centerPane,
 }: Props) {
   const activeWorkspace = useLayoutStore((s) => s.activeWorkspace)
+  const theme = useLayoutStore((s) => s.theme)
   const sidebarOpen = useLayoutStore((s) => s.sidebarOpen)
   const buildInspectorOpen = useLayoutStore((s) => s.buildInspectorOpen)
   const buildInspectorTab = useLayoutStore((s) => s.buildInspectorTab)
@@ -94,6 +96,10 @@ export function WorkbenchLayout({
 
   const isBuild = activeWorkspace === 'build'
   const showTerminal = isBuild && terminalDockOpen
+  const isSanguo = theme === 'sanguo'
+  const sanguoWarMap = isSanguo ? (
+    <img src={SANGUO_ASSETS.warMap} alt="" className="sanguo-war-map-bg" aria-hidden="true" />
+  ) : null
 
   return (
     <div className="wb-shell" data-testid="workbench-shell" data-workspace={activeWorkspace}>
@@ -127,6 +133,7 @@ export function WorkbenchLayout({
             {isCompactViewport ? (
               <div className="wb-workspace-slot" style={{ width: '100%' }}>
                 <div className="wb-workspace-card">
+                  {sanguoWarMap}
                   {buildInspectorOpen ? (
                     <div className="wb-right-pane">
                       <div className="right-pane-header">
@@ -222,6 +229,7 @@ export function WorkbenchLayout({
               <Panel id="workspace-card" minSize="42%" className="wb-panel">
                 <div className={`wb-workspace-slot ${sidebarOpen ? 'has-sidebar' : ''}`}>
                   <div className="wb-workspace-card">
+                    {sanguoWarMap}
                     <Group
                       key={innerLayoutId}
                       orientation="horizontal"
@@ -374,6 +382,7 @@ export function WorkbenchLayout({
           {!isBuild && (
             <div className="wb-workspace-slot wb-workspace-slot-full">
               <div className="wb-workspace-card">
+                {sanguoWarMap}
                 <PanelErrorBoundary key={activeWorkspace} label={`${activeWorkspace} workspace`}>
                   <Suspense fallback={<PanelSkeleton variant="workspace" label={`Loading ${activeWorkspace}`} />}>
                     {activeWorkspace === 'triage' ? (
