@@ -31,6 +31,7 @@ pub use prompt_ir::{
     TrustLevel, MAX_TRUSTED_KERNEL_BLOCK_BYTES,
 };
 pub use skills::{
-    discover_skills, load_skill_index, parse_skill_frontmatter, ParsedSkillFrontmatter, SkillEntry,
-    SkillIndex, SkillMetadata, MAX_SKILL_FILE_BYTES,
+    discover_skills, discover_skills_with_personal, load_skill_index, parse_skill_frontmatter,
+    resolve_personal_copilot_home, ParsedSkillFrontmatter, SkillEntry, SkillIndex, SkillMetadata,
+    MAX_SKILL_FILE_BYTES,
 };

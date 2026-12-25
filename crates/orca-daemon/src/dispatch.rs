@@ -929,13 +929,20 @@ async fn dispatch_inner(
             let now = Utc::now().timestamp_millis();
             let (ev_tx, ev_rx) = mpsc::unbounded_channel();
 
+            let orca_skills_dir = crate::work_engine::resolve_config_root().join("skills");
+            let interactive_skill_dirs = if orca_skills_dir.is_dir() {
+                vec![orca_skills_dir]
+            } else {
+                vec![]
+            };
+
             let acp = AcpTransportSession::start(
                 AcpLaunchOptions {
                     session_id: session_id.clone(),
                     agent,
                     cwd: wt_path,
                     additional_dirs: vec![],
-                    skill_dirs: vec![],
+                    skill_dirs: interactive_skill_dirs,
                     permission_mode,
                     model: requested_model.clone(),
                     effort: requested_effort,
@@ -946,6 +953,7 @@ async fn dispatch_inner(
                     mcp_servers,
                     require_pinned_model: false,
                     pool_role: None,
+                    bot_role: None,
                     command_override: None,
                 },
                 ev_tx.clone(),

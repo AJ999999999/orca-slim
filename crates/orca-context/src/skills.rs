@@ -249,10 +249,48 @@ fn scan_skill_collection(
     }
 }
 
+/// Resolves the user's personal Copilot home (`$COPILOT_HOME` or `~/.copilot`) when present.
+/// Returns `None` if disabled via `ORCA_DISABLE_PERSONAL_SKILLS=1` or when no `skills/` dir exists.
+pub fn resolve_personal_copilot_home() -> Option<PathBuf> {
+    if std::env::var("ORCA_DISABLE_PERSONAL_SKILLS")
+        .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+        .unwrap_or(false)
+    {
+        return None;
+    }
+    let home = std::env::var("COPILOT_HOME")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var("HOME")
+                .or_else(|_| std::env::var("USERPROFILE"))
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .map(|h| PathBuf::from(h).join(".copilot"))
+        })?;
+    if home.join("skills").is_dir() {
+        Some(home)
+    } else {
+        None
+    }
+}
+
 /// Discovers all structured skills across `config_root/skills/` (flat, `roles/<bot>/`,
-/// `stacks/<trait>/`, `library/`) and any repo-local `.agents/skills` / `.claude/skills`
-/// directories, rejecting symlinks and path traversal via `open_contained_regular_file`.
+/// `stacks/<trait>/`, `library/`) and any repo-local `.github/skills`, `.agents/skills`,
+/// or `.claude/skills` directories, rejecting symlinks and path traversal via
+/// `open_contained_regular_file`.
 pub fn discover_skills(config_root: &Path, repo_roots: &[PathBuf]) -> Vec<SkillMetadata> {
+    discover_skills_with_personal(config_root, repo_roots, None)
+}
+
+/// Same as `discover_skills`, additionally indexing the user's personal Copilot skills
+/// under `<personal_copilot_home>/skills/` (source: `"personal"`).
+pub fn discover_skills_with_personal(
+    config_root: &Path,
+    repo_roots: &[PathBuf],
+    personal_copilot_home: Option<&Path>,
+) -> Vec<SkillMetadata> {
     let mut seen: HashMap<String, SkillMetadata> = HashMap::new();
 
     if config_root.is_dir() {
@@ -302,13 +340,26 @@ pub fn discover_skills(config_root: &Path, repo_roots: &[PathBuf]) -> Vec<SkillM
         }
     }
 
+    if let Some(copilot_home) = personal_copilot_home {
+        if copilot_home.join("skills").is_dir() {
+            scan_skill_collection(
+                copilot_home,
+                Path::new("skills"),
+                "personal",
+                None,
+                None,
+                &mut seen,
+            );
+        }
+    }
+
     let mut seen_roots = BTreeSet::new();
     for root in repo_roots {
         let canon = fs::canonicalize(root).unwrap_or_else(|_| root.clone());
         if !seen_roots.insert(canon.clone()) {
             continue;
         }
-        for rel_dir in [".agents/skills", ".claude/skills"] {
+        for rel_dir in [".github/skills", ".agents/skills", ".claude/skills"] {
             scan_skill_collection(&canon, Path::new(rel_dir), "repo", None, None, &mut seen);
         }
     }
@@ -350,7 +401,7 @@ pub fn load_skill_index(
 
     for root in &unique_roots {
         let mut proj_chars = 0usize;
-        for rel_dir in [".agents/skills", ".claude/skills"] {
+        for rel_dir in [".github/skills", ".agents/skills", ".claude/skills"] {
             let skills_dir = root.join(rel_dir);
             let Ok(read_dir) = fs::read_dir(&skills_dir) else {
                 continue;
@@ -459,5 +510,26 @@ mod tests {
 
         let local = found.iter().find(|s| s.id == "repo-local").unwrap();
         assert_eq!(local.source, "repo");
+
+        // Personal ~/.copilot/skills + repo .github/skills also unify cleanly.
+        let copilot_home = dir.path().join("copilot-home");
+        fs::create_dir_all(copilot_home.join("skills/investigate")).unwrap();
+        fs::write(
+            copilot_home.join("skills/investigate/SKILL.md"),
+            "---\nname: investigate\ndescription: Forensic read-only investigation\n---\n# Investigate\n",
+        )
+        .unwrap();
+        let repo_gh = dir.path().join("repo-gh");
+        fs::create_dir_all(repo_gh.join(".github/skills/gh-deploy")).unwrap();
+        fs::write(
+            repo_gh.join(".github/skills/gh-deploy/SKILL.md"),
+            "---\nname: gh-deploy\ndescription: Repo GitHub skill\n---\n# GH Deploy\n",
+        )
+        .unwrap();
+        let unified = discover_skills_with_personal(&cfg, &[repo_gh], Some(&copilot_home));
+        let inv = unified.iter().find(|s| s.id == "investigate").unwrap();
+        assert_eq!(inv.source, "personal");
+        let gh = unified.iter().find(|s| s.id == "gh-deploy").unwrap();
+        assert_eq!(gh.source, "repo");
     }
 }

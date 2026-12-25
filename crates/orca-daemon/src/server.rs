@@ -331,6 +331,7 @@ rl.on('line', (line) => {
                 mcp_servers: vec![],
                 require_pinned_model: false,
                 pool_role: None,
+                bot_role: None,
                 command_override: Some((
                     "node".into(),
                     vec![script.to_string_lossy().into_owned()],

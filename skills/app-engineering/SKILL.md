@@ -12,6 +12,7 @@ status: active
 # Skill: `app-engineering`
 
 ## Rules
+0. **Composition**: Pairs with personal craft skill `build` (reuse-first grep, anti-slop gate, honest-seam `fails_on_base.py` proofs); this skill adds Orca's isolated worktree and seeded review-pack (`ui-review.html`/`api-review.html`) contracts.
 1. **Isolated Execution**: Implement scoped changes in your assigned `bot/worker-*` worktree and verify every claim with deterministic seeded checks after the final edit.
 2. **Web UI**: Capture deterministic seeded screenshots (`1440x900` and `390x844`) with 0 console/network errors and generate `ui-review.html` via `scripts/review-packs/generate_pack.mjs`.
 3. **Services & SQL**: Include `oasdiff` contract diff, HTTP request/response JSON diff, rollback SQL + `EXPLAIN` plan delta, and `api-review.html`.

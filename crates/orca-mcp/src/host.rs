@@ -43,6 +43,7 @@ pub fn seal_mcp_child_env(
         project_env: server_env,
         extra_scrub_keys,
         session_id: None,
+        bot_role: None,
         role: ChildEnvRole::SharedToolServer,
         case_insensitive_keys,
     })

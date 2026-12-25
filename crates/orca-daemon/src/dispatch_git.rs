@@ -373,6 +373,7 @@ async fn handle_hooks_run(state: &Arc<DaemonState>, params: Value) -> Result<Val
         project_env: project.config.env_vars.clone(),
         extra_scrub_keys: Vec::new(),
         session_id: None,
+        bot_role: None,
         role: ChildEnvRole::SharedToolServer,
         case_insensitive_keys: cfg!(windows),
     });

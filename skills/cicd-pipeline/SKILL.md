@@ -12,6 +12,7 @@ status: active
 # Skill: `cicd-pipeline`
 
 ## Rules
+0. **Composition**: Pairs with personal craft skill `deploy` (live parity, reference inventory, single-digest promotion); this skill adds Orca's worktree triage, secret redaction, and `DecisionGate` boundaries.
 1. **Separate Flake from Regression**: Check the last 5 default-branch pipeline runs for the same job signature before attributing failure to a code diff.
 2. **Reproduce Locally**: Reproduce deterministic build/lint/test failures inside the isolated worktree before proposing `.gitlab-ci.yml` or lockfile pins.
 3. **No Secret Exposure**: Never print or copy masked CI variables, `.npmrc`/`.pypirc` tokens, or deploy keys into `handoff.json` or `review.html`.

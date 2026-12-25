@@ -22,6 +22,9 @@ pub struct SealedEnvRequest {
     pub project_env: BTreeMap<String, String>,
     pub extra_scrub_keys: Vec<String>,
     pub session_id: Option<String>,
+    /// Optional headless Orca bot role (`"lead"`, `"worker"`, `"ea"`, `"critic"`, `"probe"`).
+    /// Stamped as `ORCA_BOT_ROLE` only for `StructuredAgent` sessions; `None` for interactive chat.
+    pub bot_role: Option<String>,
     pub role: ChildEnvRole,
     /// Explicit override for testing Windows case-folding on any OS.
     pub case_insensitive_keys: bool,
@@ -38,6 +41,7 @@ impl SealedEnvRequest {
             project_env,
             extra_scrub_keys: Vec::new(),
             session_id: Some(session_id.into()),
+            bot_role: None,
             role: ChildEnvRole::StructuredAgent,
             case_insensitive_keys: cfg!(windows),
         }
@@ -115,6 +119,9 @@ pub fn build_sealed_child_env(req: &SealedEnvRequest) -> BTreeMap<String, String
         if let Some(sid) = &req.session_id {
             out.insert("ORCA_AGENT_SESSION_ID".into(), sid.clone());
         }
+        if let Some(role) = req.bot_role.as_deref().map(str::trim).filter(|r| !r.is_empty()) {
+            out.insert("ORCA_BOT_ROLE".into(), role.to_ascii_lowercase());
+        }
     }
 
     out
@@ -130,6 +137,7 @@ pub fn seal_shared_tool_env(
         project_env: BTreeMap::new(),
         extra_scrub_keys,
         session_id: None,
+        bot_role: None,
         role: ChildEnvRole::SharedToolServer,
         case_insensitive_keys: cfg!(windows),
     })
@@ -151,6 +159,7 @@ mod tests {
 
         let mut proj = BTreeMap::new();
         proj.insert("orca_mcp_token".into(), "resurrected".into());
+        proj.insert("ORCA_BOT_ROLE".into(), "critic".into());
         proj.insert("path".into(), "C:\\Custom".into());
         proj.insert("APP_MODE".into(), "dev".into());
 
@@ -159,6 +168,7 @@ mod tests {
             project_env: proj,
             extra_scrub_keys: vec!["copilot_allow_all".into()],
             session_id: Some("sess-42".into()),
+            bot_role: Some("worker".into()),
             role: ChildEnvRole::StructuredAgent,
             case_insensitive_keys: true,
         });
@@ -167,13 +177,16 @@ mod tests {
             let up = k.to_ascii_uppercase();
             if up.starts_with("ORCA_") {
                 assert!(
-                    up == "ORCA_STRUCTURED_SESSION" || up == "ORCA_AGENT_SESSION_ID",
+                    up == "ORCA_STRUCTURED_SESSION"
+                        || up == "ORCA_AGENT_SESSION_ID"
+                        || up == "ORCA_BOT_ROLE",
                     "unexpected ORCA_* key survived: {k}"
                 );
             }
             assert_ne!(up, "COPILOT_ALLOW_ALL");
         }
         assert_eq!(sealed.get("ORCA_AGENT_SESSION_ID").map(String::as_str), Some("sess-42"));
+        assert_eq!(sealed.get("ORCA_BOT_ROLE").map(String::as_str), Some("worker"));
         assert_eq!(sealed.get("APP_MODE").map(String::as_str), Some("dev"));
         // Win32 case-folded overlay replaced PATH cleanly without duplicating keys.
         let path_keys: Vec<_> = sealed

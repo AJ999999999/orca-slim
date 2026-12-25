@@ -1,6 +1,6 @@
 use crate::transport::{
-    cleanup_copilot_session_state, resolve_spawn_plan, AcpEvent, AcpLaunchOptions,
-    AcpTransportSession, InitializedAcpProcess,
+    cleanup_copilot_session_state, client_capabilities_for, resolve_spawn_plan, AcpEvent,
+    AcpLaunchOptions, AcpTransportSession, InitializedAcpProcess,
 };
 use crate::AcpResult;
 use orca_protocol::{AgentKind, PermissionMode};
@@ -148,12 +148,14 @@ impl WarmAcpPool {
             }
         }
 
+        let client_caps = client_capabilities_for(&opts);
         let proc = InitializedAcpProcess::spawn_and_initialize(
             profile,
             &bin,
             &args,
             &opts.cwd,
             &sealed_env,
+            client_caps,
             None,
         )
         .await?;
@@ -388,6 +390,7 @@ rl.on('line', (line) => {
             mcp_servers: vec![json!({ "name": "orca-work", "command": "orca-cli", "args": [], "env": [] })],
             require_pinned_model: false,
             pool_role: role.map(ToOwned::to_owned),
+            bot_role: role.map(ToOwned::to_owned),
             command_override: Some((
                 "node".into(),
                 vec![script.to_string_lossy().into_owned()],

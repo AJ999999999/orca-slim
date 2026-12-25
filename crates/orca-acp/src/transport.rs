@@ -131,6 +131,9 @@ pub struct AcpLaunchOptions {
     /// Optional role partition tag (`"writer"`, `"critic"`, `"consult"`) included in
     /// `WarmPoolKey` so Critic turns never share an OS process with Writer turns.
     pub pool_role: Option<String>,
+    /// Optional headless Orca bot role (`"lead"`, `"worker"`, `"ea"`, `"critic"`, `"probe"`).
+    /// `None` marks an interactive human-driven Workbench chat session.
+    pub bot_role: Option<String>,
     /// Optional binary/args override for deterministic tests.
     pub command_override: Option<(String, Vec<String>)>,
 }
@@ -156,6 +159,7 @@ impl InitializedAcpProcess {
         args: &[String],
         cwd: &std::path::Path,
         sealed_env: &BTreeMap<String, String>,
+        client_capabilities: Value,
         initial_sink: Option<mpsc::UnboundedSender<AcpEvent>>,
     ) -> AcpResult<Arc<Self>> {
         let mut cmd = build_acp_command(bin, args, sealed_env);
@@ -272,7 +276,7 @@ impl InitializedAcpProcess {
                 "initialize",
                 json!({
                     "protocolVersion": 1,
-                    "clientCapabilities": { "elicitation": { "form": {} } }
+                    "clientCapabilities": client_capabilities
                 }),
             )
             .await
@@ -360,16 +364,47 @@ impl InitializedAcpProcess {
     }
 }
 
+pub(crate) fn client_capabilities_for(opts: &AcpLaunchOptions) -> Value {
+    if opts.bot_role.is_none() {
+        json!({
+            "elicitation": { "form": {} },
+            "_meta": {
+                "github.com/copilot": {
+                    "interactive": true
+                }
+            }
+        })
+    } else {
+        // Headless Orca bot turns omit `elicitation.form` so Copilot uses `orca_question_ask`
+        // instead of hitting `-32001` on `ask_user`, and auto-approve read-only shell probes
+        // on Ask-mode roles (`lead`, `ea`, `critic`, `readonly-diag`).
+        let approve_ro_shell = opts.permission_mode == PermissionMode::Ask;
+        json!({
+            "_meta": {
+                "github.com/copilot": {
+                    "interactive": false,
+                    "approveReadOnlyShellCommands": approve_ro_shell
+                }
+            }
+        })
+    }
+}
+
 pub(crate) fn resolve_spawn_plan(
     opts: &AcpLaunchOptions,
     include_session_id_in_env: bool,
 ) -> (AcpProviderProfile, String, Vec<String>, BTreeMap<String, String>) {
     let profile = profile_for(opts.agent);
+    let isolate_critic = opts.bot_role.as_deref() == Some("critic");
     let (bin, args) = match &opts.command_override {
         Some((b, a)) => (b.clone(), a.clone()),
         None => (
             profile.binary.to_string(),
-            profile.build_spawn_args(opts.permission_mode, &opts.additional_dirs),
+            profile.build_spawn_args_for_role(
+                opts.permission_mode,
+                &opts.additional_dirs,
+                isolate_critic,
+            ),
         ),
     };
 
@@ -387,12 +422,13 @@ pub(crate) fn resolve_spawn_plan(
         } else {
             None
         },
+        bot_role: opts.bot_role.clone(),
         role: ChildEnvRole::StructuredAgent,
         case_insensitive_keys: cfg!(windows),
     });
     // Stamp provider-managed env keys AFTER sealing so project_env/base_env can never
-    // leak or case-fold-overwrite `COPILOT_SKILLS_DIRS` (especially on Critic/Consult turns).
-    for (k, v) in profile.extra_spawn_env(&opts.skill_dirs) {
+    // leak or case-fold-overwrite `COPILOT_SKILLS_DIRS` / `COPILOT_PLUGIN_DIR_ONLY`.
+    for (k, v) in profile.extra_spawn_env_for_role(&opts.skill_dirs, isolate_critic) {
         sealed_env.insert(k, v);
     }
 
@@ -416,12 +452,14 @@ impl AcpTransportSession {
         events_tx: mpsc::UnboundedSender<AcpEvent>,
     ) -> AcpResult<Arc<Self>> {
         let (profile, bin, args, sealed_env) = resolve_spawn_plan(&opts, true);
+        let client_caps = client_capabilities_for(&opts);
         let proc = InitializedAcpProcess::spawn_and_initialize(
             profile,
             &bin,
             &args,
             &opts.cwd,
             &sealed_env,
+            client_caps,
             Some(events_tx.clone()),
         )
         .await?;
@@ -745,6 +783,7 @@ pub async fn discover_agent_capabilities(
                 mcp_servers: vec![],
                 require_pinned_model: false,
                 pool_role: None,
+                bot_role: Some("probe".into()),
                 command_override,
             },
             ev_tx,
@@ -1184,6 +1223,7 @@ rl.on('line', (line) => {
                 })],
                 require_pinned_model: false,
                 pool_role: None,
+                bot_role: None,
                 command_override: Some((
                     "node".into(),
                     vec![script.to_string_lossy().into_owned()],
@@ -1242,6 +1282,61 @@ rl.on('line', (line) => {
         assert!(saw_usage, "expected UsageUpdate");
 
         session.close().await.unwrap();
+    }
+
+    #[test]
+    fn spawn_plan_and_capabilities_keep_copilot_craft_for_workers_and_isolate_only_critic() {
+        let base_opts = |bot_role: Option<&str>, perm: PermissionMode| AcpLaunchOptions {
+            session_id: "s-role".into(),
+            agent: AgentKind::Copilot,
+            cwd: PathBuf::from("."),
+            additional_dirs: vec![],
+            skill_dirs: vec![PathBuf::from("d:/Workspace/orca-slim/skills")],
+            permission_mode: perm,
+            model: None,
+            effort: None,
+            context_window: None,
+            instructions_text: None,
+            resume_native_id: None,
+            project_env: BTreeMap::new(),
+            mcp_servers: vec![],
+            require_pinned_model: false,
+            pool_role: bot_role.map(ToOwned::to_owned),
+            bot_role: bot_role.map(ToOwned::to_owned),
+            command_override: None,
+        };
+
+        // Interactive Workbench chat: keeps custom instructions, interactive=true, elicitation form ON.
+        let inter = base_opts(None, PermissionMode::Ask);
+        let (_, _, inter_args, inter_env) = resolve_spawn_plan(&inter, true);
+        assert!(!inter_args.iter().any(|a| a == "--no-custom-instructions"));
+        assert!(!inter_env.contains_key("ORCA_BOT_ROLE"));
+        assert!(!inter_env.contains_key("COPILOT_PLUGIN_DIR_ONLY"));
+        let inter_caps = client_capabilities_for(&inter);
+        assert_eq!(inter_caps["_meta"]["github.com/copilot"]["interactive"], json!(true));
+        assert!(inter_caps.get("elicitation").is_some());
+
+        // Headless worker: keeps custom instructions + Skill Map, sets ORCA_BOT_ROLE=worker, interactive=false, no elicitation.
+        let worker = base_opts(Some("worker"), PermissionMode::Auto);
+        let (_, _, worker_args, worker_env) = resolve_spawn_plan(&worker, false);
+        assert!(!worker_args.iter().any(|a| a == "--no-custom-instructions"));
+        assert_eq!(worker_env.get("ORCA_BOT_ROLE").map(String::as_str), Some("worker"));
+        assert!(worker_env.contains_key("COPILOT_SKILLS_DIRS"));
+        assert!(!worker_env.contains_key("COPILOT_PLUGIN_DIR_ONLY"));
+        let worker_caps = client_capabilities_for(&worker);
+        assert_eq!(worker_caps["_meta"]["github.com/copilot"]["interactive"], json!(false));
+        assert!(worker_caps.get("elicitation").is_none());
+
+        // Stateless adversarial Critic: isolated with --no-custom-instructions + COPILOT_PLUGIN_DIR_ONLY=true + approveReadOnlyShellCommands=true.
+        let critic = base_opts(Some("critic"), PermissionMode::Ask);
+        let (_, _, critic_args, critic_env) = resolve_spawn_plan(&critic, false);
+        assert!(critic_args.iter().any(|a| a == "--no-custom-instructions"));
+        assert_eq!(critic_env.get("ORCA_BOT_ROLE").map(String::as_str), Some("critic"));
+        assert_eq!(critic_env.get("COPILOT_PLUGIN_DIR_ONLY").map(String::as_str), Some("true"));
+        assert!(!critic_env.contains_key("COPILOT_SKILLS_DIRS"));
+        let critic_caps = client_capabilities_for(&critic);
+        assert_eq!(critic_caps["_meta"]["github.com/copilot"]["interactive"], json!(false));
+        assert_eq!(critic_caps["_meta"]["github.com/copilot"]["approveReadOnlyShellCommands"], json!(true));
     }
 
     #[test]
@@ -1388,6 +1483,7 @@ for line in sys.stdin:
                 mcp_servers: vec![],
                 require_pinned_model: false,
                 pool_role: None,
+                bot_role: None,
                 command_override: Some((
                     "python".into(),
                     vec![
@@ -1457,6 +1553,7 @@ rl.on('line', (line) => {
                 mcp_servers: vec![],
                 require_pinned_model: false,
                 pool_role: None,
+                bot_role: None,
                 command_override: Some((
                     "node".into(),
                     vec![script.to_string_lossy().into_owned()],

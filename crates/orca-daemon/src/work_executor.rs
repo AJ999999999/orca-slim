@@ -8,9 +8,10 @@ use crate::work_engine::{
 use chrono::Utc;
 use orca_acp::{AcpEvent, AcpLaunchOptions};
 use orca_context::{
-    build_bot_kernel_blocks, compile_prompt_ir, discover_skills, fence_quoted_text, is_quota_error,
-    load_skill_index, next_fallback_model, resolve_project_config, sanitize_inline_untrusted,
-    BotDefinition, BotRegistry, CacheTier, PromptBlock, TrustLevel,
+    build_bot_kernel_blocks, compile_prompt_ir, discover_skills_with_personal, fence_quoted_text,
+    is_quota_error, load_skill_index, next_fallback_model, resolve_personal_copilot_home,
+    resolve_project_config, sanitize_inline_untrusted, BotDefinition, BotRegistry, CacheTier,
+    PromptBlock, TrustLevel,
 };
 use orca_workspace::fs_ops::open_contained_regular_file;
 use orca_protocol::{
@@ -134,6 +135,44 @@ impl WorkAgentRunner for AcpWorkAgentRunner {
             } else {
                 "writer"
             };
+            // Real Critic turns (`is_critic && hop_depth == 0`) run isolated as `bot_role = "critic"`.
+            // Peer consults (`hop_depth > 0`) keep their target bot role (`lead`/`ea`/`worker`).
+            let bot_role = if req.hop_depth > 0 {
+                req.owner_bot
+                    .map(|b| b.as_str().to_string())
+                    .unwrap_or_else(|| "lead".into())
+            } else if req.is_critic {
+                "critic".to_string()
+            } else {
+                req.owner_bot
+                    .map(|b| b.as_str().to_string())
+                    .unwrap_or_else(|| "worker".into())
+            };
+            // Expose the stable Orca `skills/` catalog root so Copilot sees the full unified
+            // Skill Map (personal `~/.copilot/skills` + Orca skills + repo skills) via native
+            // dynamic retrieval while keeping WarmAcpPool seal keys stable across turns.
+            let mounted_skill_dirs = if bot_role == "critic" {
+                vec![]
+            } else {
+                let mut dirs: Vec<PathBuf> = Vec::new();
+                let orca_skills_root = resolve_config_root().join("skills");
+                let canon_orca_skills = std::fs::canonicalize(&orca_skills_root).ok();
+                if let Some(ref root) = canon_orca_skills {
+                    if root.is_dir() {
+                        dirs.push(root.clone());
+                    }
+                }
+                for dir in req.skill_dirs {
+                    let canon = std::fs::canonicalize(&dir).unwrap_or(dir);
+                    let covered_by_root = canon_orca_skills
+                        .as_deref()
+                        .is_some_and(|root| canon.parent() == Some(root));
+                    if !covered_by_root && !dirs.contains(&canon) {
+                        dirs.push(canon);
+                    }
+                }
+                dirs
+            };
             let turn = state
                 .acp_pool
                 .checkout(
@@ -142,11 +181,7 @@ impl WorkAgentRunner for AcpWorkAgentRunner {
                         agent: req.agent,
                         cwd: req.cwd,
                         additional_dirs: vec![],
-                        skill_dirs: if req.is_critic {
-                            vec![]
-                        } else {
-                            req.skill_dirs
-                        },
+                        skill_dirs: mounted_skill_dirs,
                         permission_mode: req.permission_mode,
                         model: req.model,
                         effort: None,
@@ -157,6 +192,7 @@ impl WorkAgentRunner for AcpWorkAgentRunner {
                         mcp_servers,
                         require_pinned_model: req.require_pinned_model,
                         pool_role: Some(pool_role.to_string()),
+                        bot_role: Some(bot_role),
                         command_override: None,
                     },
                     ev_tx,
@@ -1694,8 +1730,8 @@ pub fn evaluate_critic_policy(input: &CriticPolicyInput<'_>) -> (CriticPolicyDec
     )
 }
 
-/// Syncs discovered `SKILL.md` files from `config_root/skills` + repo roots into
-/// `orca-core.db` (`skill_registry`) and `orca-index.db` (`skills_fts`).
+/// Syncs discovered `SKILL.md` files from `config_root/skills` + personal `~/.copilot/skills`
+/// + repo roots into `orca-core.db` (`skill_registry`) and `orca-index.db` (`skills_fts`).
 pub(crate) fn sync_skills_from_disk(
     state: &DaemonState,
     config_root: &Path,
@@ -1708,7 +1744,13 @@ pub(crate) fn sync_skills_from_disk(
             roots.push(PathBuf::from(p.root_path));
         }
     }
-    let discovered = discover_skills(config_root, &roots);
+    // Keep unit tests deterministic by omitting host `~/.copilot/skills` unless explicitly tested.
+    let personal_home = if cfg!(test) {
+        None
+    } else {
+        resolve_personal_copilot_home()
+    };
+    let discovered = discover_skills_with_personal(config_root, &roots, personal_home.as_deref());
     let mut synced = Vec::with_capacity(discovered.len());
     for s in discovered {
         let Ok(rec) = state.core_db.upsert_skill_record(&orca_storage::UpsertSkillInput {
@@ -1794,6 +1836,9 @@ pub(crate) fn resolve_turn_skills(
         .unwrap_or_default()
         .into_iter()
         .filter(|s| is_skill_allowed_for_repo_roots(s, &allowed_repo_roots))
+        // Personal `critic` (explicit-human-only) and `wrap` (interactive ledger wrap) are
+        // governed by Orca's Critic/memory pipeline and should not be auto-suggested to bots.
+        .filter(|s| !(s.source == "personal" && matches!(s.id.as_str(), "critic" | "wrap")))
         .collect();
     if active.is_empty() {
         return (Vec::new(), Vec::new(), None);
@@ -1892,9 +1937,9 @@ pub(crate) fn resolve_turn_skills(
     let mut lines = Vec::new();
     if !mounted_skills.is_empty() {
         let names: Vec<&str> = mounted_skills.iter().map(|(id, _)| id.as_str()).collect();
-        lines.push(format!("Mounted active skills: {}", names.join(", ")));
+        lines.push(format!("Suggested skills for this task: {}", names.join(", ")));
     }
-    for (_, s) in scored.iter().take(6) {
+    for (_, s) in scored.iter().take(10) {
         lines.push(format!(
             "- {} ({}): {}",
             s.id,
@@ -1902,11 +1947,11 @@ pub(crate) fn resolve_turn_skills(
             sanitize_inline_untrusted(&s.description, 140)
         ));
     }
-    lines.push("Use `orca_skill_search` / `orca_skill_load` if you need additional specialized skills on demand.".into());
+    lines.push("Think through the task context first; load only the skills that genuinely fit from Copilot's native skill map or via `orca_skill_search` / `orca_skill_load`.".into());
 
     let block = PromptBlock {
         id: "skills.routed".into(),
-        label: "Routed Skills (TurnDelta)".into(),
+        label: "Unified Skill Map (TurnDelta)".into(),
         trust: TrustLevel::UntrustedRepo,
         cache_tier: CacheTier::TurnDelta,
         max_bytes: Some(4 * 1024),

@@ -32,7 +32,20 @@ impl AcpProviderProfile {
         permission_mode: PermissionMode,
         additional_dirs: &[PathBuf],
     ) -> Vec<String> {
+        self.build_spawn_args_for_role(permission_mode, additional_dirs, false)
+    }
+
+    pub fn build_spawn_args_for_role(
+        &self,
+        permission_mode: PermissionMode,
+        additional_dirs: &[PathBuf],
+        isolate_critic: bool,
+    ) -> Vec<String> {
         let mut args: Vec<String> = self.base_args.iter().map(|s| (*s).to_string()).collect();
+        if self.agent == AgentKind::Copilot && isolate_critic {
+            // Keep Copilot's global v7 craft kernel ON for lead/worker/ea; isolate only stateless JSON Critic.
+            args.push("--no-custom-instructions".into());
+        }
         if self.agent == AgentKind::Antigravity && permission_mode == PermissionMode::FullAccess {
             args.push("--yolo".into());
         }
@@ -44,16 +57,28 @@ impl AcpProviderProfile {
     }
 
     pub fn extra_spawn_env(&self, skill_dirs: &[PathBuf]) -> BTreeMap<String, String> {
+        self.extra_spawn_env_for_role(skill_dirs, false)
+    }
+
+    pub fn extra_spawn_env_for_role(
+        &self,
+        skill_dirs: &[PathBuf],
+        isolate_critic: bool,
+    ) -> BTreeMap<String, String> {
         let mut env = BTreeMap::new();
         match self.agent {
             AgentKind::Copilot => {
-                let safe_dirs: Vec<String> = skill_dirs
-                    .iter()
-                    .map(|p| p.to_string_lossy().into_owned())
-                    .filter(|s| !s.is_empty() && !s.contains(','))
-                    .collect();
-                if !safe_dirs.is_empty() {
-                    env.insert("COPILOT_SKILLS_DIRS".into(), safe_dirs.join(","));
+                if isolate_critic {
+                    env.insert("COPILOT_PLUGIN_DIR_ONLY".into(), "true".into());
+                } else {
+                    let safe_dirs: Vec<String> = skill_dirs
+                        .iter()
+                        .map(|p| p.to_string_lossy().into_owned())
+                        .filter(|s| !s.is_empty() && !s.contains(','))
+                        .collect();
+                    if !safe_dirs.is_empty() {
+                        env.insert("COPILOT_SKILLS_DIRS".into(), safe_dirs.join(","));
+                    }
                 }
             }
             AgentKind::Antigravity => {
@@ -108,6 +133,7 @@ pub fn profile_for(agent: AgentKind) -> AcpProviderProfile {
                 "COPILOT_ALLOW_ALL",
                 "COPILOT_ASSISTED_APPROVAL",
                 "COPILOT_SKILLS_DIRS",
+                "COPILOT_PLUGIN_DIR_ONLY",
             ],
             compaction_custom_instructions: true,
             compaction_usage_is_stale: false,
