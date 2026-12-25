@@ -162,8 +162,15 @@ impl InitializedAcpProcess {
         client_capabilities: Value,
         initial_sink: Option<mpsc::UnboundedSender<AcpEvent>>,
     ) -> AcpResult<Arc<Self>> {
+        let effective_cwd = normalize_spawn_cwd(cwd);
+        if !effective_cwd.is_dir() {
+            return Err(AcpError::Protocol(format!(
+                "working directory does not exist or is not a folder: {}",
+                effective_cwd.display()
+            )));
+        }
         let mut cmd = build_acp_command(bin, args, sealed_env);
-        cmd.current_dir(cwd)
+        cmd.current_dir(&effective_cwd)
             .env_clear()
             .envs(sealed_env)
             .stdin(Stdio::piped())
@@ -435,12 +442,54 @@ pub(crate) fn resolve_spawn_plan(
     (profile, bin, args, sealed_env)
 }
 
+/// Maps a requested reasoning effort tier onto the active model's advertised choices.
+/// Preserves exact matches (e.g. full 5-tier `low/medium/high/xhigh/max` on Copilot),
+/// and clamps cleanly by monotonic rank (`none < minimal < low < medium < high < xhigh < max`)
+/// when a model only supports a 3-tier subset (`low/medium/high`).
+pub fn map_effort_to_supported(requested: &str, supported: &[AcpConfigChoice]) -> String {
+    let req = requested.trim();
+    if supported.is_empty() {
+        return req.to_string();
+    }
+    if let Some(exact) = supported.iter().find(|c| c.value.eq_ignore_ascii_case(req)) {
+        return exact.value.clone();
+    }
+    fn rank(level: &str) -> Option<i32> {
+        match level.trim().to_ascii_lowercase().as_str() {
+            "none" | "off" => Some(0),
+            "minimal" | "min" => Some(1),
+            "low" => Some(2),
+            "medium" | "med" | "normal" | "balanced" => Some(3),
+            "high" => Some(4),
+            "xhigh" | "extra_high" | "very_high" => Some(5),
+            "max" | "maximum" => Some(6),
+            _ => None,
+        }
+    }
+    let Some(req_rank) = rank(req) else {
+        return req.to_string();
+    };
+    let mut best: Option<(i32, i32, &str)> = None;
+    for choice in supported {
+        if let Some(r) = rank(&choice.value) {
+            let dist = (r - req_rank).abs();
+            // On equal distance, prefer the lower/safer tier (e.g. `minimal` -> `low`).
+            let cand = (dist, r, choice.value.as_str());
+            if best.is_none_or(|b| (cand.0, cand.1) < (b.0, b.1)) {
+                best = Some(cand);
+            }
+        }
+    }
+    best.map(|(_, _, v)| v.to_string())
+        .unwrap_or_else(|| req.to_string())
+}
+
 /// Single-protocol ACP JSON-RPC stdio transport supporting `copilot --acp` and `agy acp`.
 pub struct AcpTransportSession {
     pub session_id: String,
     pub native_session_id: String,
     pub profile: AcpProviderProfile,
-    pub capabilities: AcpSessionCapabilities,
+    capabilities: StdMutex<AcpSessionCapabilities>,
     instructions_text: Option<String>,
     sent_instructions: AtomicBool,
     pub(crate) proc: Arc<InitializedAcpProcess>,
@@ -538,7 +587,15 @@ impl AcpTransportSession {
                 )
                 .await
             {
-                Ok(_) => {
+                Ok(resp) => {
+                    if resp.get("configOptions").is_some() || resp.get("models").is_some() {
+                        let refreshed = parse_session_capabilities(&resp);
+                        let prev_models = std::mem::take(&mut capabilities.models);
+                        capabilities = refreshed;
+                        if capabilities.models.is_empty() {
+                            capabilities.models = prev_models;
+                        }
+                    }
                     capabilities.current_model = Some(requested.to_string());
                 }
                 Err(err) if opts.require_pinned_model => {
@@ -556,17 +613,22 @@ impl AcpTransportSession {
             }
         }
         if let Some(ref effort) = opts.effort.as_deref().filter(|s| !s.trim().is_empty()) {
+            let mapped = map_effort_to_supported(effort, &capabilities.effort_options);
+            let default_cfg_id = match profile.agent {
+                AgentKind::Copilot => "reasoning_effort",
+                AgentKind::Antigravity => "thought_level",
+            };
             let cfg_id = capabilities
                 .effort_config_id
                 .as_deref()
-                .unwrap_or("reasoning_effort");
+                .unwrap_or(default_cfg_id);
             let _ = proc
                 .request(
                     "session/set_config_option",
-                    json!({ "sessionId": native_id, "configId": cfg_id, "value": effort }),
+                    json!({ "sessionId": native_id, "configId": cfg_id, "value": mapped }),
                 )
                 .await;
-            capabilities.current_effort = Some((*effort).to_string());
+            capabilities.current_effort = Some(mapped);
         }
         if let Some(cw) = opts.context_window {
             let cfg_id = capabilities
@@ -591,7 +653,7 @@ impl AcpTransportSession {
             session_id: opts.session_id.clone(),
             native_session_id: native_id,
             profile,
-            capabilities,
+            capabilities: StdMutex::new(capabilities),
             instructions_text: opts
                 .instructions_text
                 .clone()
@@ -599,6 +661,22 @@ impl AcpTransportSession {
             sent_instructions: AtomicBool::new(false),
             proc,
         }))
+    }
+
+    pub fn capabilities(&self) -> AcpSessionCapabilities {
+        self.capabilities
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn update_capabilities(&self, mut next: AcpSessionCapabilities) {
+        if let Ok(mut guard) = self.capabilities.lock() {
+            if next.models.is_empty() && !guard.models.is_empty() {
+                next.models = guard.models.clone();
+            }
+            *guard = next;
+        }
     }
 
     pub async fn prompt(&self, text: &str) -> AcpResult<Value> {
@@ -653,7 +731,8 @@ impl AcpTransportSession {
     }
 
     pub async fn set_config_option(&self, config_id: &str, value: Value) -> AcpResult<Value> {
-        self.proc
+        let res = self
+            .proc
             .request(
                 "session/set_config_option",
                 json!({
@@ -662,7 +741,11 @@ impl AcpTransportSession {
                     "value": value,
                 }),
             )
-            .await
+            .await?;
+        if res.get("configOptions").is_some() || res.get("models").is_some() {
+            self.update_capabilities(parse_session_capabilities(&res));
+        }
+        Ok(res)
     }
 
     /// Profile-aware ACP compaction respecting `compaction_custom_instructions`
@@ -793,7 +876,7 @@ pub async fn discover_agent_capabilities(
 
     let res = match start_res {
         Ok(Ok(sess)) => {
-            let caps = sess.capabilities.clone();
+            let caps = sess.capabilities();
             let native_id = sess.native_session_id.clone();
             let _ = sess.delete_session().await;
             let _ = sess.close().await;
@@ -989,6 +1072,22 @@ pub fn parse_session_capabilities(created: &Value) -> AcpSessionCapabilities {
     }
 
     caps
+}
+
+/// Strips Windows `\\?\` verbatim prefixes (which cause `cmd.exe` / child tools to fail with
+/// `ERROR_DIRECTORY (267)` when passed as `current_dir`).
+fn normalize_spawn_cwd(cwd: &std::path::Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let raw = cwd.to_string_lossy();
+        if let Some(stripped) = raw.strip_prefix(r"\\?\UNC\") {
+            return PathBuf::from(format!(r"\\{stripped}"));
+        }
+        if let Some(stripped) = raw.strip_prefix(r"\\?\") {
+            return PathBuf::from(stripped);
+        }
+    }
+    cwd.to_path_buf()
 }
 
 fn build_acp_command(bin: &str, args: &[String], env: &BTreeMap<String, String>) -> Command {
@@ -1419,6 +1518,37 @@ rl.on('line', (line) => {
             copilot_caps.effort_config_id.as_deref(),
             Some("reasoning_effort")
         );
+    }
+
+    #[test]
+    fn effort_tier_mapping_preserves_5_tiers_and_clamps_to_3_tier_models() {
+        let choice = |v: &str| AcpConfigChoice {
+            value: v.into(),
+            label: v.into(),
+        };
+        let five_tier = vec![
+            choice("low"),
+            choice("medium"),
+            choice("high"),
+            choice("xhigh"),
+            choice("max"),
+        ];
+        // 5-tier model: every native tier passes through verbatim.
+        for tier in ["low", "medium", "high", "xhigh", "max"] {
+            assert_eq!(map_effort_to_supported(tier, &five_tier), tier);
+        }
+        assert_eq!(map_effort_to_supported("none", &five_tier), "low");
+        assert_eq!(map_effort_to_supported("minimal", &five_tier), "low");
+
+        // 3-tier model: 5-tier requests clamp cleanly to nearest supported tier.
+        let three_tier = vec![choice("low"), choice("medium"), choice("high")];
+        assert_eq!(map_effort_to_supported("none", &three_tier), "low");
+        assert_eq!(map_effort_to_supported("minimal", &three_tier), "low");
+        assert_eq!(map_effort_to_supported("low", &three_tier), "low");
+        assert_eq!(map_effort_to_supported("medium", &three_tier), "medium");
+        assert_eq!(map_effort_to_supported("high", &three_tier), "high");
+        assert_eq!(map_effort_to_supported("xhigh", &three_tier), "high");
+        assert_eq!(map_effort_to_supported("max", &three_tier), "high");
     }
 
     #[test]

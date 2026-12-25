@@ -13,7 +13,7 @@ model_policy:
   effort: high
   upgrade_policy: propose_after_eval
   fallback_models:
-    - magpie/workbuddy-ai/hy4flash-free
+    - magpie/workbuddy-ai/hy4.1-flash
     - magpie/copilot/auto
   on_missing_pin: fail_closed
 review_pipeline:

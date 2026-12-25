@@ -818,7 +818,9 @@ export function AgentChatPanel({ projectId, worktreeId }: Props) {
                   <select
                     className="composer-pill-select"
                     value={activeEffort}
-                    onChange={(e) => void setOption('effort', e.target.value)}
+                    onChange={(e) =>
+                      void setOption(activeCaps?.effort_config_id || 'effort', e.target.value)
+                    }
                     aria-label="Reasoning effort"
                     title="Reasoning effort"
                   >

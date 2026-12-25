@@ -28,7 +28,7 @@ review_pipeline:
     - role: reviewer
       provider: copilot
       family: hy4flash
-      pinned_model: magpie/workbuddy-ai/hy4flash-free
+      pinned_model: magpie/workbuddy-ai/hy4.1-flash
       effort: high
       upgrade_policy: propose_after_eval
       shared_chat_history: false

@@ -9,7 +9,7 @@ auto_promote_min_clean_streak: 20
 model_policy:
   provider: copilot
   family: hy4flash
-  pinned_model: magpie/workbuddy-ai/hy4flash-free
+  pinned_model: magpie/workbuddy-ai/hy4.1-flash
   effort: low
   upgrade_policy: auto_after_eval
   fallback_models:

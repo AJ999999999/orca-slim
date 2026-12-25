@@ -973,20 +973,19 @@ async fn dispatch_inner(
                 }
             }
 
-            let resolved_model = acp
-                .capabilities
+            let initial_caps = acp.capabilities();
+            let resolved_model = initial_caps
                 .current_model
                 .clone()
                 .or(requested_model);
-            let initial_usage = acp
-                .capabilities
+            let initial_usage = initial_caps
                 .current_context_window
                 .or(requested_context_window)
                 .map(|cw| orca_protocol::ContextUsage {
                     context_window: Some(cw),
                     ..Default::default()
                 });
-            let caps_json = serde_json::to_value(&acp.capabilities).map_err(internal)?;
+            let caps_json = serde_json::to_value(&initial_caps).map_err(internal)?;
 
             let rec = AgentSessionRecord {
                 id: session_id.clone(),
@@ -1209,13 +1208,36 @@ async fn dispatch_inner(
                 .get(&session_id)
                 .cloned()
                 .ok_or_else(|| (-32004, format!("session not live: {session_id}")))?;
-            let resolved_config_id = if config_id == "effort" || config_id == "reasoning_effort" {
-                acp.capabilities
-                    .effort_config_id
-                    .clone()
-                    .unwrap_or(config_id.clone())
+            let live_caps = acp.capabilities();
+            let mut resolved_value = value.clone();
+            let resolved_config_id = if matches!(
+                config_id.as_str(),
+                "effort" | "reasoning_effort" | "thought_level"
+            ) {
+                if let Some(req_effort) = value.as_str() {
+                    let mapped =
+                        orca_acp::map_effort_to_supported(req_effort, &live_caps.effort_options);
+                    resolved_value = Value::String(mapped);
+                }
+                live_caps.effort_config_id.clone().unwrap_or_else(|| {
+                    match acp.profile.agent {
+                        AgentKind::Copilot => "reasoning_effort".to_string(),
+                        AgentKind::Antigravity => "thought_level".to_string(),
+                    }
+                })
+            } else if config_id == "permission_mode" {
+                if let Some(pm) = value.as_str().and_then(PermissionMode::from_db) {
+                    if let Some((cfg_id, cfg_val)) = acp.profile.permission_config_option(pm) {
+                        resolved_value = Value::String(cfg_val.to_string());
+                        cfg_id.to_string()
+                    } else {
+                        config_id.clone()
+                    }
+                } else {
+                    config_id.clone()
+                }
             } else if config_id == "context_window" {
-                acp.capabilities
+                live_caps
                     .context_window_config_id
                     .clone()
                     .unwrap_or(config_id.clone())
@@ -1223,7 +1245,7 @@ async fn dispatch_inner(
                 config_id.clone()
             };
             let acp_result = acp
-                .set_config_option(&resolved_config_id, value.clone())
+                .set_config_option(&resolved_config_id, resolved_value)
                 .await
                 .map_err(internal)?;
 
@@ -1397,7 +1419,7 @@ async fn dispatch_inner(
                 .lock()
                 .await
                 .get(&session_id)
-                .map(|acp| acp.capabilities.clone());
+                .map(|acp| acp.capabilities());
             Ok(serde_json::to_value(caps).map_err(internal)?)
         }
         "session.close" => {

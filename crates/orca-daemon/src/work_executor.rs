@@ -316,27 +316,76 @@ pub(crate) fn resolve_execution_target(
     state: &DaemonState,
     item: &WorkItem,
 ) -> Result<(Option<String>, PathBuf), String> {
+    let mut missing_explicit: Option<String> = None;
+
     if let Some(wt_id) = item.payload.get("worktree_id").and_then(|v| v.as_str()) {
         if let Ok(Some(wt)) = state.core_db.get_worktree(wt_id) {
-            return Ok((Some(wt.project_id), PathBuf::from(wt.path)));
+            let p = PathBuf::from(&wt.path);
+            if p.is_dir() {
+                return Ok((Some(wt.project_id), p));
+            }
+            missing_explicit = Some(wt.path.clone());
+            // Worktree folder may have been deleted while its parent project still exists.
+            if let Ok(Some(proj)) = state.core_db.get_project(&wt.project_id) {
+                let root = PathBuf::from(&proj.root_path);
+                if root.is_dir() {
+                    return Ok((Some(proj.id), root));
+                }
+            }
         }
     }
     if let Some(proj_id) = item.payload.get("project_id").and_then(|v| v.as_str()) {
         if let Ok(Some(proj)) = state.core_db.get_project(proj_id) {
-            return Ok((Some(proj.id), PathBuf::from(proj.root_path)));
+            let root = PathBuf::from(&proj.root_path);
+            if root.is_dir() {
+                return Ok((Some(proj.id), root));
+            }
+            if missing_explicit.is_none() {
+                missing_explicit = Some(proj.root_path.clone());
+            }
         }
     }
+
+    // Never silently redirect a mutating Worker to a different repository when its explicit
+    // target directory was deleted; read-only cross-workspace bots (EA / Lead) can safely fall
+    // back to another existing workspace so they can audit/report the stale project/worktree.
+    if let Some(missing_path) = &missing_explicit {
+        if !matches!(item.owner_bot, BotId::Ea | BotId::Lead) {
+            return Err(format!(
+                "execution directory does not exist on disk: {missing_path} (switch active workspace or remove the stale project/worktree)"
+            ));
+        }
+    }
+
     if let Ok(wts) = state.core_db.list_worktrees(None) {
-        if let Some(wt) = wts.into_iter().find(|w| w.archived_at.is_none()) {
+        if let Some(wt) = wts
+            .into_iter()
+            .find(|w| w.archived_at.is_none() && Path::new(&w.path).is_dir())
+        {
             return Ok((Some(wt.project_id), PathBuf::from(wt.path)));
         }
     }
     if let Ok(projects) = state.core_db.list_projects() {
-        if let Some(proj) = projects.into_iter().next() {
+        if let Some(proj) = projects
+            .into_iter()
+            .find(|p| Path::new(&p.root_path).is_dir())
+        {
             return Ok((Some(proj.id), PathBuf::from(proj.root_path)));
         }
     }
-    Err("no registered project or worktree available for work item execution".into())
+    if matches!(item.owner_bot, BotId::Ea | BotId::Lead) {
+        if let Ok(cwd) = std::env::current_dir() {
+            if cwd.is_dir() {
+                return Ok((None, cwd));
+            }
+        }
+    }
+    if let Some(missing_path) = missing_explicit {
+        return Err(format!(
+            "execution directory does not exist on disk: {missing_path} (switch active workspace or remove the stale project/worktree)"
+        ));
+    }
+    Err("no existing registered project or worktree available on disk for work item execution".into())
 }
 
 fn resolve_agent_provider(provider: Option<&str>, fallback: AgentKind) -> AgentKind {
@@ -4990,6 +5039,81 @@ review_pipeline:
             resolve_turn_skills(&state, &cfg, &repo_a, Some(&repo_a), &item, &[], 1_100);
         let ids: Vec<&str> = mounted.iter().map(|(id, _)| id.as_str()).collect();
         assert_eq!(ids, vec!["skill-a"], "Repo B's skill must NEVER mount in Repo A");
+    }
+
+    #[test]
+    fn resolve_execution_target_falls_back_for_ea_and_fails_closed_for_worker_on_missing_dir() {
+        let dir = tempdir().unwrap();
+        let live_repo = dir.path().join("live-repo");
+        std::fs::create_dir_all(&live_repo).unwrap();
+        let deleted_repo = dir.path().join("deleted-testorca");
+        let state = setup_state(&live_repo);
+        state
+            .core_db
+            .upsert_project(&ProjectRecord {
+                id: "proj-stale".into(),
+                name: "TestOrca".into(),
+                root_path: deleted_repo.to_string_lossy().into_owned(),
+                config: ProjectConfig::default(),
+                updated_at: 2,
+            })
+            .unwrap();
+        state
+            .core_db
+            .upsert_worktree(&WorktreeRecord {
+                id: "wt-stale".into(),
+                project_id: "proj-stale".into(),
+                branch: None,
+                path: deleted_repo.to_string_lossy().into_owned(),
+                kind: WorktreeKind::GitWorktree,
+                members: vec![],
+                archived_at: None,
+                created_at: 2,
+            })
+            .unwrap();
+
+        let ea_item = state
+            .core_db
+            .enqueue_work_item(&EnqueueWorkItemInput {
+                id: "wi-ea-stale".into(),
+                app_id: "testorca".into(),
+                app_kind: AppKind::Web,
+                owner_bot: BotId::Ea,
+                dedupe_key: "k-ea-stale".into(),
+                title: "List worktrees".into(),
+                priority: 1,
+                payload: json!({ "project_id": "proj-stale", "worktree_id": "wt-stale" }),
+                now_ms: 100,
+                lane: WorkLane::Ops,
+                campaign_id: None,
+                wave_id: None,
+                track: None,
+            })
+            .unwrap();
+        let (ea_proj, ea_cwd) = resolve_execution_target(&state, &ea_item).unwrap();
+        assert_eq!(ea_proj.as_deref(), Some("proj-1"));
+        assert_eq!(ea_cwd, live_repo);
+
+        let worker_item = state
+            .core_db
+            .enqueue_work_item(&EnqueueWorkItemInput {
+                id: "wi-worker-stale".into(),
+                app_id: "testorca".into(),
+                app_kind: AppKind::Web,
+                owner_bot: BotId::Worker,
+                dedupe_key: "k-worker-stale".into(),
+                title: "Edit code".into(),
+                priority: 1,
+                payload: json!({ "project_id": "proj-stale", "worktree_id": "wt-stale" }),
+                now_ms: 100,
+                lane: WorkLane::Ops,
+                campaign_id: None,
+                wave_id: None,
+                track: None,
+            })
+            .unwrap();
+        let err = resolve_execution_target(&state, &worker_item).unwrap_err();
+        assert!(err.contains("does not exist on disk"), "unexpected error: {err}");
     }
 
     #[tokio::test]
