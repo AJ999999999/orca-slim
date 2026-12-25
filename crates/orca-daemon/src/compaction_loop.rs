@@ -221,6 +221,12 @@ mod tests {
             self_writes: Arc::new(orca_workspace::fs_ops::SelfWriteRegistry::new()),
             ledger_dir: crate::ledger::resolve_ledger_dir(),
             hmac_secret: b"secret".to_vec(),
+            consult_semaphores: [
+                Arc::new(tokio::sync::Semaphore::new(2)),
+                Arc::new(tokio::sync::Semaphore::new(2)),
+            ],
+            consult_counts: Mutex::new(HashMap::new()),
+            acp_pool: Arc::new(orca_acp::WarmAcpPool::default()),
             shutdown: Arc::new(Notify::new()),
         });
 

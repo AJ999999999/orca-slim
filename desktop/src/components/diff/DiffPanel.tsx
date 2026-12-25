@@ -1,10 +1,14 @@
 import { lazy, Suspense, useEffect, useMemo, useState } from 'react'
-import { Columns2, GitCompare, Layers, List, Loader2, RefreshCw } from 'lucide-react'
+import { Bot, Columns2, GitCompare, Layers, List, Loader2, RefreshCw } from 'lucide-react'
+import { useShallow } from 'zustand/react/shallow'
 import { copyToClipboard } from '../../rpc'
+import { isBotId, useBotChatStore } from '../../stores/botChatStore'
 import { useEditorStore } from '../../stores/editorStore'
 import { useGitStore } from '../../stores/gitStore'
 import { useLayoutStore } from '../../stores/layoutStore'
 import { useSessionStore } from '../../stores/sessionStore'
+import { useWorkspaceStore } from '../../stores/workspaceStore'
+import type { BotId } from '../../types/workbench'
 import { ChangedFilesList } from './ChangedFilesList'
 import { SendNotesButton, buildReviewNotesPrompt } from './SendNotesButton'
 import { ShikiUnifiedDiff, parseUnifiedDiff } from './ShikiUnifiedDiff'
@@ -44,15 +48,64 @@ export function DiffPanel({ worktreeId }: Props) {
     resolveComment,
     deleteComment,
     subscribeWorktree,
-  } = useGitStore()
+  } = useGitStore(
+    useShallow((s) => ({
+      status: s.status,
+      diff: s.diff,
+      comments: s.comments,
+      refs: s.refs,
+      selectedFilePath: s.selectedFilePath,
+      scope: s.scope,
+      viewMode: s.viewMode,
+      baseRef: s.baseRef,
+      loadingStatus: s.loadingStatus,
+      loadingDiff: s.loadingDiff,
+      error: s.error,
+      setWorktreeId: s.setWorktreeId,
+      selectFileAndScope: s.selectFileAndScope,
+      setScope: s.setScope,
+      setViewMode: s.setViewMode,
+      setBaseRef: s.setBaseRef,
+      loadAll: s.loadAll,
+      refreshDiff: s.refreshDiff,
+      stageFiles: s.stageFiles,
+      unstageFiles: s.unstageFiles,
+      applyHunk: s.applyHunk,
+      createComment: s.createComment,
+      resolveComment: s.resolveComment,
+      deleteComment: s.deleteComment,
+      subscribeWorktree: s.subscribeWorktree,
+    })),
+  )
 
   const activeSessionId = useSessionStore((s) => s.activeSessionId)
   const sendPrompt = useSessionStore((s) => s.sendPrompt)
   const openFile = useEditorStore((s) => s.openFile)
   const setRightPaneTab = useLayoutStore((s) => s.setRightPaneTab)
+  const worktrees = useWorkspaceStore((s) => s.worktrees)
+  const dispatchToBot = useBotChatStore((s) => s.dispatchToBot)
+  const appendBotMessage = useBotChatStore((s) => s.appendMessage)
 
+  const activeWorktree = useMemo(
+    () => worktrees.find((w) => w.id === worktreeId) ?? null,
+    [worktrees, worktreeId],
+  )
+  const detectedBranchBot: BotId = useMemo(() => {
+    const branch = activeWorktree?.branch
+    if (branch && branch.startsWith('bot/')) {
+      const slug = branch.split('/')[1]
+      if (slug && isBotId(slug)) return slug
+    }
+    return 'worker'
+  }, [activeWorktree?.branch])
+
+  const [reviseBot, setReviseBot] = useState<BotId>(detectedBranchBot)
   const [sendingNotes, setSendingNotes] = useState(false)
   const [notesToast, setNotesToast] = useState<string | null>(null)
+
+  useEffect(() => {
+    setReviseBot(detectedBranchBot)
+  }, [detectedBranchBot])
 
   useEffect(() => {
     setWorktreeId(worktreeId)
@@ -91,6 +144,24 @@ export function DiffPanel({ worktreeId }: Props) {
       await sendPrompt(prompt)
       setNotesToast(`Sent ${unresolvedComments.length} note(s) to agent.`)
       setTimeout(() => setNotesToast(null), 2400)
+    } finally {
+      setSendingNotes(false)
+    }
+  }
+
+  const handleSendNotesToBot = async () => {
+    const prompt = buildReviewNotesPrompt(unresolvedComments)
+    if (!prompt) return
+    setSendingNotes(true)
+    try {
+      const chatId = `bot:${reviseBot}`
+      appendBotMessage(chatId, { role: 'user', authorBot: 'user', text: prompt })
+      await dispatchToBot(chatId, reviseBot, prompt, null, {
+        isolateWorktree: false,
+        worktreeId,
+      })
+      setNotesToast(`Sent ${unresolvedComments.length} diff-anchored note(s) to @${reviseBot}.`)
+      setTimeout(() => setNotesToast(null), 2800)
     } finally {
       setSendingNotes(false)
     }
@@ -135,6 +206,32 @@ export function DiffPanel({ worktreeId }: Props) {
             sending={sendingNotes}
             onSend={() => void handleSendNotes()}
           />
+          {unresolvedComments.length > 0 && (
+            <div className="row-tight" style={{ gap: 'var(--space-1)' }}>
+              <select
+                className="acp-select"
+                style={{ fontSize: 'var(--text-2xs)', padding: 'var(--space-0-5) var(--space-1)' }}
+                value={reviseBot}
+                aria-label="Target bot for diff revision"
+                onChange={(e) => setReviseBot(e.target.value as BotId)}
+              >
+                <option value="worker">@worker</option>
+                <option value="lead">@lead</option>
+                <option value="ea">@ea</option>
+              </select>
+              <button
+                type="button"
+                className="pill-btn"
+                data-testid="send-notes-to-bot-btn"
+                disabled={sendingNotes}
+                onClick={() => void handleSendNotesToBot()}
+                title={`Dispatch ${unresolvedComments.length} diff-anchored note(s) to @${reviseBot} on this worktree`}
+              >
+                <Bot size={11} />
+                <span>Revise</span>
+              </button>
+            </div>
+          )}
 
           <div className="segmented-control">
             <button
@@ -240,7 +337,7 @@ export function DiffPanel({ worktreeId }: Props) {
 
         {!loadingDiff &&
           (isSelectedUntracked && selectedFilePath ? (
-            <div className="empty-hint" style={{ flexDirection: 'column', gap: 8 }}>
+            <div className="empty-hint" style={{ flexDirection: 'column', gap: 'var(--space-2)' }}>
               <span>
                 <span className="mono">{selectedFilePath}</span> is untracked. Stage it to inspect its diff.
               </span>

@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
+import { useShallow } from 'zustand/react/shallow'
 import { defaultKeymap, history, historyKeymap, indentWithTab } from '@codemirror/commands'
 import { bracketMatching, foldGutter, indentOnInput } from '@codemirror/language'
 import { highlightSelectionMatches, search, searchKeymap } from '@codemirror/search'
@@ -147,7 +148,7 @@ const orcaEditorTheme = (isDark: boolean) =>
       },
       '.cm-content': {
         caretColor: 'var(--foreground)',
-        padding: '8px 0',
+        padding: 'var(--space-2) 0',
       },
       '.cm-gutters': {
         backgroundColor: 'var(--editor-surface)',
@@ -276,7 +277,33 @@ export function FileEditorPanel({ worktreeId }: Props) {
     keepLocalContent,
     clearReveal,
     subscribeFsChanged,
-  } = useEditorStore()
+  } = useEditorStore(
+    useShallow((s) => ({
+      tabs: s.tabs,
+      activePath: s.activePath,
+      explorerOpen: s.explorerOpen,
+      blameEnabled: s.blameEnabled,
+      blameByPath: s.blameByPath,
+      compareOpen: s.compareOpen,
+      revealTarget: s.revealTarget,
+      error: s.error,
+      setWorktreeId: s.setWorktreeId,
+      toggleExplorer: s.toggleExplorer,
+      toggleBlame: s.toggleBlame,
+      setCompareOpen: s.setCompareOpen,
+      loadDir: s.loadDir,
+      selectTab: s.selectTab,
+      closeTab: s.closeTab,
+      updateContent: s.updateContent,
+      toggleMarkdownPreview: s.toggleMarkdownPreview,
+      saveFile: s.saveFile,
+      formatFile: s.formatFile,
+      reloadFromDisk: s.reloadFromDisk,
+      keepLocalContent: s.keepLocalContent,
+      clearReveal: s.clearReveal,
+      subscribeFsChanged: s.subscribeFsChanged,
+    })),
+  )
 
   const theme = useLayoutStore((s) => s.theme)
   const isDark = theme === 'dark'
@@ -467,7 +494,7 @@ export function FileEditorPanel({ worktreeId }: Props) {
             <>
               <button
                 className={`pane-tab ${blameEnabled ? 'active' : ''}`}
-                style={{ height: 22, padding: '0 7px', fontSize: 11 }}
+                style={{ height: 22, padding: '0 var(--space-2)', fontSize: 'var(--text-2xs)' }}
                 onClick={toggleBlame}
                 title="Toggle inline git blame"
               >
@@ -476,7 +503,7 @@ export function FileEditorPanel({ worktreeId }: Props) {
               </button>
               <button
                 className="pane-tab"
-                style={{ height: 22, padding: '0 7px', fontSize: 11 }}
+                style={{ height: 22, padding: '0 var(--space-2)', fontSize: 'var(--text-2xs)' }}
                 onClick={() => void formatFile(activeTab.path)}
                 title="Format with project stdin/stdout formatter"
               >
@@ -486,7 +513,7 @@ export function FileEditorPanel({ worktreeId }: Props) {
               {isMarkdown && (
                 <button
                   className={`pane-tab ${activeTab.markdownPreview ? 'active' : ''}`}
-                  style={{ height: 22, padding: '0 7px', fontSize: 11 }}
+                  style={{ height: 22, padding: '0 var(--space-2)', fontSize: 'var(--text-2xs)' }}
                   onClick={() => toggleMarkdownPreview(activeTab.path)}
                   title="Toggle Markdown preview"
                 >
@@ -496,7 +523,7 @@ export function FileEditorPanel({ worktreeId }: Props) {
               )}
               <button
                 className="primary"
-                style={{ height: 22, padding: '0 9px', fontSize: 11 }}
+                style={{ height: 22, padding: '0 9px', fontSize: 'var(--text-2xs)' }}
                 disabled={!activeTab.dirty || activeTab.saving}
                 onClick={() => void saveFile(activeTab.path)}
                 title="Save (Ctrl+S)"
@@ -552,7 +579,7 @@ export function FileEditorPanel({ worktreeId }: Props) {
           )}
 
           {(error || activeTab?.error) && (
-            <div className="error-banner compact" style={{ margin: '6px 8px 0' }}>
+            <div className="error-banner compact" style={{ margin: 'var(--space-1-5) var(--space-2) 0' }}>
               <span>{activeTab?.error ?? error}</span>
             </div>
           )}

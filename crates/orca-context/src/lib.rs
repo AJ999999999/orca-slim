@@ -30,4 +30,7 @@ pub use prompt_ir::{
     is_quota_error, next_fallback_model, sanitize_inline_untrusted, CacheTier, PromptBlock,
     TrustLevel, MAX_TRUSTED_KERNEL_BLOCK_BYTES,
 };
-pub use skills::{load_skill_index, SkillEntry, SkillIndex};
+pub use skills::{
+    discover_skills, load_skill_index, parse_skill_frontmatter, ParsedSkillFrontmatter, SkillEntry,
+    SkillIndex, SkillMetadata, MAX_SKILL_FILE_BYTES,
+};

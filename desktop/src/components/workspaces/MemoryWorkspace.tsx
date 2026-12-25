@@ -1,9 +1,10 @@
-import { Activity, BookOpen, CalendarClock, Database } from 'lucide-react'
+import { Activity, BookOpen, CalendarClock, Database, Sparkles } from 'lucide-react'
 import { useAmbientStore } from '../../stores/ambientStore'
 import { useLayoutStore } from '../../stores/layoutStore'
 import { useWorkspaceStore } from '../../stores/workspaceStore'
 import type { MemoryTab } from '../../types/workbench'
 import { MemoryWorkbenchPanel } from '../MemoryWorkbenchPanel'
+import { SkillsRegistryPanel } from '../SkillsRegistryPanel'
 import { VaultInsightsPanel } from '../VaultInsightsPanel'
 import { PanelErrorBoundary } from '../workbench/PanelErrorBoundary'
 
@@ -22,6 +23,7 @@ export function MemoryWorkspace() {
     badgeTone?: 'amber' | 'red'
   }> = [
     { id: 'rules', label: 'Ledger Rules', icon: BookOpen },
+    { id: 'skills', label: 'Skills', icon: Sparkles },
     { id: 'vault', label: 'Vault & Insights', icon: Database },
     {
       id: 'briefings',
@@ -76,11 +78,13 @@ export function MemoryWorkspace() {
         <span className="muted-xs ws-header-hint">
           {memoryTab === 'rules'
             ? 'Curate long-term ledger rules · click any row to inspect or promote'
-            : memoryTab === 'vault'
-              ? 'FTS5 transcript search & STC synaptic insight graph'
-              : memoryTab === 'briefings'
-                ? '9–5 Boot, Wrap-up & Dreaming briefings'
-                : '0-LLM Watchdog checks, ledger sync & governance friction telemetry'}
+            : memoryTab === 'skills'
+              ? 'Manage Copilot skill library, ROI telemetry, & EA bot-worktree hygiene'
+              : memoryTab === 'vault'
+                ? 'FTS5 transcript search & STC synaptic insight graph'
+                : memoryTab === 'briefings'
+                  ? '9–5 Boot, Wrap-up & Dreaming briefings'
+                  : '0-LLM Watchdog checks, ledger sync & governance friction telemetry'}
         </span>
       </div>
 
@@ -88,6 +92,8 @@ export function MemoryWorkspace() {
         <PanelErrorBoundary key={memoryTab} label={`Memory ${memoryTab}`}>
           {memoryTab === 'vault' ? (
             <VaultInsightsPanel activeProjectId={activeProjectId} />
+          ) : memoryTab === 'skills' ? (
+            <SkillsRegistryPanel />
           ) : (
             <MemoryWorkbenchPanel section={memoryTab} />
           )}

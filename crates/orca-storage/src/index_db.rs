@@ -128,7 +128,58 @@ CREATE TRIGGER IF NOT EXISTS knowledge_au AFTER UPDATE ON knowledge_index BEGIN
   INSERT INTO knowledge_fts(rowid, title, body)
     VALUES (new.rowid, new.title, new.body);
 END;
+
+CREATE TABLE IF NOT EXISTS skills_index (
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  description TEXT NOT NULL,
+  traits TEXT NOT NULL DEFAULT '',
+  bot_roles TEXT NOT NULL DEFAULT '',
+  applies_when TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL DEFAULT 'active',
+  updated_at INTEGER NOT NULL
+);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS skills_fts USING fts5(
+  name,
+  description,
+  traits,
+  bot_roles,
+  applies_when,
+  content='skills_index',
+  content_rowid='rowid',
+  tokenize='unicode61'
+);
+
+CREATE TRIGGER IF NOT EXISTS skills_ai AFTER INSERT ON skills_index BEGIN
+  INSERT INTO skills_fts(rowid, name, description, traits, bot_roles, applies_when)
+    VALUES (new.rowid, new.name, new.description, new.traits, new.bot_roles, new.applies_when);
+END;
+
+CREATE TRIGGER IF NOT EXISTS skills_ad AFTER DELETE ON skills_index BEGIN
+  INSERT INTO skills_fts(skills_fts, rowid, name, description, traits, bot_roles, applies_when)
+    VALUES('delete', old.rowid, old.name, old.description, old.traits, old.bot_roles, old.applies_when);
+END;
+
+CREATE TRIGGER IF NOT EXISTS skills_au AFTER UPDATE ON skills_index BEGIN
+  INSERT INTO skills_fts(skills_fts, rowid, name, description, traits, bot_roles, applies_when)
+    VALUES('delete', old.rowid, old.name, old.description, old.traits, old.bot_roles, old.applies_when);
+  INSERT INTO skills_fts(rowid, name, description, traits, bot_roles, applies_when)
+    VALUES (new.rowid, new.name, new.description, new.traits, new.bot_roles, new.applies_when);
+END;
 "#;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SkillFtsHit {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    pub traits: String,
+    pub bot_roles: String,
+    pub applies_when: String,
+    pub status: String,
+    pub updated_at: i64,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct KnowledgeFtsHit {
@@ -1027,6 +1078,85 @@ impl IndexDb {
     ) -> StorageResult<Vec<KnowledgeFtsHit>> {
         let escaped = format!("\"{}\"", query.replace('"', "\"\""));
         self.search_knowledge_fts_raw(&escaped, active_only, limit)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn upsert_skill_fts(
+        &self,
+        id: &str,
+        name: &str,
+        description: &str,
+        traits: &str,
+        bot_roles: &str,
+        applies_when: &str,
+        status: &str,
+        updated_at: i64,
+    ) -> StorageResult<()> {
+        let conn = self.conn.lock().expect("index db lock poisoned");
+        conn.execute(
+            "INSERT INTO skills_index
+               (id, name, description, traits, bot_roles, applies_when, status, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             ON CONFLICT(id) DO UPDATE SET
+               name = excluded.name,
+               description = excluded.description,
+               traits = excluded.traits,
+               bot_roles = excluded.bot_roles,
+               applies_when = excluded.applies_when,
+               status = excluded.status,
+               updated_at = excluded.updated_at",
+            params![id, name, description, traits, bot_roles, applies_when, status, updated_at],
+        )?;
+        Ok(())
+    }
+
+    pub fn search_skills_fts(
+        &self,
+        query: &str,
+        active_only: bool,
+        limit: usize,
+    ) -> StorageResult<Vec<SkillFtsHit>> {
+        let tokens: Vec<String> = query
+            .split(|c: char| !c.is_alphanumeric() && c != '_' && c != '-')
+            .filter(|t| t.len() >= 2)
+            .take(10)
+            .map(|t| format!("\"{}\"", t.replace('"', "")))
+            .collect();
+        if tokens.is_empty() {
+            return Ok(Vec::new());
+        }
+        let fts_query = tokens.join(" OR ");
+        let conn = self.conn.lock().expect("index db lock poisoned");
+        let lim = limit.clamp(1, 50) as i64;
+        let status_clause = if active_only {
+            "AND s.status = 'active'"
+        } else {
+            ""
+        };
+        let sql = format!(
+            "SELECT s.id, s.name, s.description, s.traits, s.bot_roles, s.applies_when, s.status, s.updated_at
+             FROM skills_fts f
+             JOIN skills_index s ON s.rowid = f.rowid
+             WHERE skills_fts MATCH ?1 {status_clause}
+             ORDER BY rank
+             LIMIT ?2"
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt
+            .query_map(params![fts_query, lim], |r| {
+                Ok(SkillFtsHit {
+                    id: r.get(0)?,
+                    name: r.get(1)?,
+                    description: r.get(2)?,
+                    traits: r.get(3)?,
+                    bot_roles: r.get(4)?,
+                    applies_when: r.get(5)?,
+                    status: r.get(6)?,
+                    updated_at: r.get(7)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
     }
 
     /// Tokenizes a natural-language query into a bounded OR expression so work-item

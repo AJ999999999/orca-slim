@@ -45,7 +45,7 @@ function extractExitCode(output: unknown): number | null {
 function InlineDiffPreview({ diff }: { diff: string }) {
   const lines = diff.split(/\r?\n/).slice(0, 120)
   return (
-    <pre className="acp-tool-pre" style={{ padding: '6px 0', overflowX: 'auto' }}>
+    <pre className="acp-tool-pre" style={{ padding: 'var(--space-1-5) 0', overflowX: 'auto' }}>
       {lines.map((line, i) => {
         const isAdd = line.startsWith('+') && !line.startsWith('+++')
         const isDel = line.startsWith('-') && !line.startsWith('---')
@@ -54,7 +54,7 @@ function InlineDiffPreview({ diff }: { diff: string }) {
           <div
             key={i}
             style={{
-              padding: '0 8px',
+              padding: '0 var(--space-2)',
               background: isAdd
                 ? 'var(--diff-add-bg, rgba(34,197,94,0.12))'
                 : isDel
@@ -74,7 +74,7 @@ function InlineDiffPreview({ diff }: { diff: string }) {
         )
       })}
       {diff.split(/\r?\n/).length > 120 && (
-        <div className="muted-xs" style={{ padding: '4px 8px' }}>
+        <div className="muted-xs" style={{ padding: 'var(--space-1) var(--space-2)' }}>
           … truncated (open Diff tab for full file)
         </div>
       )}
@@ -125,7 +125,7 @@ export function ToolCallCard({ tool }: Props) {
             <span className="acp-pill purple">child:{tool.childAgentId.slice(0, 8)}</span>
           )}
         </span>
-        <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+        <span style={{ display: 'inline-flex', alignItems: 'center', gap: 'var(--space-1-5)' }}>
           {exitCode !== null && (
             <span
               className={`acp-pill ${exitCode === 0 ? 'green' : 'red'} mono`}
@@ -135,7 +135,7 @@ export function ToolCallCard({ tool }: Props) {
             </span>
           )}
           {duration && (
-            <span className="mono" style={{ color: 'var(--muted-foreground)', fontSize: 11 }}>
+            <span className="mono" style={{ color: 'var(--muted-foreground)', fontSize: 'var(--text-2xs)' }}>
               {duration}
             </span>
           )}
@@ -167,7 +167,7 @@ export function ToolCallCard({ tool }: Props) {
             </div>
           )}
           {tool.input === undefined && tool.output === undefined && !tool.diff && (
-            <div style={{ color: 'var(--muted-foreground)', fontSize: 11 }}>
+            <div style={{ color: 'var(--muted-foreground)', fontSize: 'var(--text-2xs)' }}>
               Waiting for tool output (call_id: {tool.callId})...
             </div>
           )}

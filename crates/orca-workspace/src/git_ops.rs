@@ -17,7 +17,14 @@ pub struct GitDirs {
 }
 
 pub fn run_git(cwd: &Path, args: &[&str]) -> WorkspaceResult<String> {
-    let output = Command::new("git").current_dir(cwd).args(args).output()?;
+    let mut cmd = Command::new("git");
+    cmd.current_dir(cwd).args(args);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    let output = cmd.output()?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
         return Err(WorkspaceError::Git(format!(

@@ -17,7 +17,7 @@ export function ChildAgentCard({ child }: Props) {
         onClick={() => setExpanded((v) => !v)}
         aria-expanded={expanded}
       >
-        <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, minWidth: 0 }}>
+        <span style={{ display: 'inline-flex', alignItems: 'center', gap: 'var(--space-1-5)', minWidth: 0 }}>
           {expanded ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
           <Brain size={13} style={{ color: 'var(--purple)', flexShrink: 0 }} />
           <strong>AGY Brain</strong>
@@ -45,7 +45,7 @@ export function ChildAgentCard({ child }: Props) {
               ) : (
                 <GitCommitHorizontal size={11} style={{ color: 'var(--muted)', flexShrink: 0 }} />
               )}
-              <span className="acp-pill" style={{ padding: '0 5px', fontSize: 10 }}>
+              <span className="acp-pill" style={{ padding: '0 var(--space-1-5)', fontSize: 'var(--text-3xs)' }}>
                 {step.kind}
               </span>
               {step.path && <span className="acp-child-step-path">{step.path}</span>}

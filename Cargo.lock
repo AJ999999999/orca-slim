@@ -693,6 +693,7 @@ name = "orca-acp"
 version = "0.1.0"
 dependencies = [
  "chrono",
+ "hex",
  "notify",
  "orca-context",
  "orca-protocol",
@@ -700,6 +701,7 @@ dependencies = [
  "orca-workspace",
  "serde",
  "serde_json",
+ "sha2",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
@@ -713,6 +715,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
+ "orca-mcp",
  "orca-protocol",
  "serde_json",
  "tokio",

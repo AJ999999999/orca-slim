@@ -1,4 +1,5 @@
 import { useState } from 'react'
+import { useShallow } from 'zustand/react/shallow'
 import {
   ChevronDown,
   FileCode2,
@@ -9,11 +10,13 @@ import {
   PanelLeft,
   Search,
   TerminalSquare,
+  Users,
 } from 'lucide-react'
 import { useLayoutStore } from '../../stores/layoutStore'
 import { useWorkspaceStore } from '../../stores/workspaceStore'
 import { Popover } from '../ui/Popover'
 import {
+  loadBotHomeChatPanel,
   loadCommandPalette,
   loadDiffPanel,
   loadFileEditorPanel,
@@ -56,7 +59,19 @@ export function Topbar() {
     selectProject,
     selectWorktree,
     pickAndRegisterProject,
-  } = useWorkspaceStore()
+  } = useWorkspaceStore(
+    useShallow((s) => ({
+      health: s.health,
+      projects: s.projects,
+      worktrees: s.worktrees,
+      activeProjectId: s.activeProjectId,
+      activeWorktreeId: s.activeWorktreeId,
+      gitSummaries: s.gitSummaries,
+      selectProject: s.selectProject,
+      selectWorktree: s.selectWorktree,
+      pickAndRegisterProject: s.pickAndRegisterProject,
+    })),
+  )
 
   const [switcherOpen, setSwitcherOpen] = useState(false)
 
@@ -151,7 +166,7 @@ export function Topbar() {
               <div className="switcher-section">
                 <div className="switcher-label">Projects</div>
                 {projects.length === 0 ? (
-                  <div className="muted-xs" style={{ padding: '4px 6px' }}>
+                  <div className="muted-xs" style={{ padding: 'var(--space-1) var(--space-1-5)' }}>
                     No projects yet.
                   </div>
                 ) : (
@@ -256,6 +271,16 @@ export function Topbar() {
             >
               <FileCode2 size={13} />
               <span>Editor</span>
+            </button>
+            <button
+              type="button"
+              className={`topbar-toggle ${buildInspectorOpen && buildInspectorTab === 'war-room' ? 'active' : ''}`}
+              onMouseEnter={() => prefetchChunk('war-room', loadBotHomeChatPanel)}
+              onClick={() => toggleBuildInspector('war-room')}
+              title="Toggle Build + War Room Split Pane"
+            >
+              <Users size={13} />
+              <span>War Room</span>
             </button>
             <button
               type="button"

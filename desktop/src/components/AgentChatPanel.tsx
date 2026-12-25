@@ -1,4 +1,5 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useShallow } from 'zustand/react/shallow'
 import {
   AlertTriangle,
   ArrowRightLeft,
@@ -27,7 +28,8 @@ import { useWorkspaceStore } from '../stores/workspaceStore'
 import { EmptyState } from './ui/EmptyState'
 import { Popover } from './ui/Popover'
 import { MessageList } from './acp/MessageList'
-import { PromptComposer } from './acp/PromptComposer'
+import { PromptComposer, type AcpImageAttachment } from './acp/PromptComposer'
+import { BuildWorkerStrip } from './bots/BuildWorkerStrip'
 
 const PERMISSION_MODES: { value: PermissionMode; label: string }[] = [
   { value: 'ask', label: 'Ask' },
@@ -82,7 +84,36 @@ export function AgentChatPanel({ projectId, worktreeId }: Props) {
     compactSession,
     restoreCheckpoint,
     clearError,
-  } = useSessionStore()
+  } = useSessionStore(
+    useShallow((s) => ({
+      sessions: s.sessions,
+      activeSessionId: s.activeSessionId,
+      capabilitiesBySession: s.capabilitiesBySession,
+      effortBySession: s.effortBySession,
+      catalogByAgent: s.catalogByAgent,
+      discoveringAgent: s.discoveringAgent,
+      discoveryErrorByAgent: s.discoveryErrorByAgent,
+      turns: s.turns,
+      checkpoints: s.checkpoints,
+      usage: s.usage,
+      compaction: s.compaction,
+      busy: s.busy,
+      promptInFlight: s.promptInFlight,
+      restoringCheckpointId: s.restoringCheckpointId,
+      error: s.error,
+      loadForWorktree: s.loadForWorktree,
+      selectSession: s.selectSession,
+      discoverModels: s.discoverModels,
+      startSession: s.startSession,
+      closeSession: s.closeSession,
+      sendPrompt: s.sendPrompt,
+      cancelSession: s.cancelSession,
+      setOption: s.setOption,
+      compactSession: s.compactSession,
+      restoreCheckpoint: s.restoreCheckpoint,
+      clearError: s.clearError,
+    })),
+  )
 
   const pickAndRegisterProject = useWorkspaceStore((s) => s.pickAndRegisterProject)
   const pendingCount = useAcpModalStore((s) => s.promptQueue.length)
@@ -107,6 +138,7 @@ export function AgentChatPanel({ projectId, worktreeId }: Props) {
   const sessionQueue = queues[queueKey] ?? []
 
   const [quoteSnippet, setQuoteSnippet] = useState<{ nonce: number; text: string } | null>(null)
+  const [delegationToast, setDelegationToast] = useState<string | null>(null)
   const [contextPopoverOpen, setContextPopoverOpen] = useState(false)
   const [rewindPopoverOpen, setRewindPopoverOpen] = useState(false)
   const [confirmCheckpointId, setConfirmCheckpointId] = useState<string | null>(null)
@@ -184,23 +216,26 @@ export function AgentChatPanel({ projectId, worktreeId }: Props) {
   useEffect(() => {
     if (!promptInFlight && activeSessionId && sessionQueue.length > 0) {
       const next = popNextQueuedMessage(queueKey)
-      if (next) void sendPrompt(next.text)
+      if (next) void sendPrompt(next.text, undefined, next.images)
     }
   }, [promptInFlight, activeSessionId, sessionQueue.length, popNextQueuedMessage, queueKey, sendPrompt])
 
-  const handleOpenFileLine = (path: string, line: number) => {
-    if (!worktreeId) return
-    void useEditorStore.getState().openFile(worktreeId, path, line)
-    openBuildInspector('editor')
-  }
+  const handleOpenFileLine = useCallback(
+    (path: string, line: number) => {
+      if (!worktreeId) return
+      void useEditorStore.getState().openFile(worktreeId, path, line)
+      openBuildInspector('editor')
+    },
+    [worktreeId, openBuildInspector],
+  )
 
-  const handleQuote = (snippet: string) => {
+  const handleQuote = useCallback((snippet: string) => {
     const quoted = snippet
       .split(/\r?\n/)
       .map((l) => `> ${l}`)
       .join('\n')
     setQuoteSnippet({ nonce: Date.now(), text: `${quoted}\n\n` })
-  }
+  }, [])
 
   const handleSlashCommand = (cmdId: string): boolean => {
     if (cmdId === 'compact' && activeSessionId) {
@@ -217,7 +252,7 @@ export function AgentChatPanel({ projectId, worktreeId }: Props) {
       for (const t of turns) {
         appendBotMessage(forkId, {
           role: t.role,
-          authorBot: t.role === 'user' ? 'user' : 'cos',
+          authorBot: t.role === 'user' ? 'user' : 'lead',
           text: t.text,
           createdAt: t.createdAt,
         })
@@ -241,6 +276,11 @@ export function AgentChatPanel({ projectId, worktreeId }: Props) {
       openBotChat(GROUP_CHAT_ID)
       return true
     }
+    if (cmdId === 'split') {
+      useLayoutStore.setState({ activeBotChatId: GROUP_CHAT_ID })
+      openBuildInspector('war-room')
+      return true
+    }
     return false
   }
 
@@ -253,27 +293,37 @@ export function AgentChatPanel({ projectId, worktreeId }: Props) {
     })
   }
 
-  // Zero-friction type-to-start: auto-launches session if user sends a prompt with no active live session
-  const sendWithBotMentions = async (text: string) => {
-    const mentioned = extractMentions(text).filter(isBotId)
-    if (mentioned.length > 0 && !activeSessionId) {
-      const target = mentioned[0]
-      appendBotMessage(`bot:${target}`, { role: 'user', authorBot: 'user', text })
-      void dispatchToBot(`bot:${target}`, target, text)
-      openBotChat(`bot:${target}`)
-      return
+  // Zero-friction type-to-start + mid-session `@bot` side-delegation without leaving Build!
+  const sendWithBotMentions = async (text: string, images?: AcpImageAttachment[]) => {
+    const hasImages = Boolean(images && images.length > 0)
+    const leadingBot = !hasImages ? /^@(cos|sre|cicd|triage|app|etl)\b/i.exec(text.trim()) : null
+    if (leadingBot) {
+      const mentioned = extractMentions(text).filter(isBotId)
+      const targets = mentioned.length > 0 ? mentioned : [leadingBot[1].toLowerCase() as ReturnType<typeof extractMentions>[number]].filter(isBotId)
+      if (targets.length > 0) {
+        const targetChat = targets.length > 1 ? GROUP_CHAT_ID : `bot:${targets[0]}`
+        appendBotMessage(targetChat, { role: 'user', authorBot: 'user', text })
+        for (const t of targets) {
+          void dispatchToBot(targetChat, t, text, null, { isolateWorktree: true })
+        }
+        setDelegationToast(
+          `Delegated in background to ${targets.map((t) => `@${t}`).join(', ')} (Build session untouched)`,
+        )
+        window.setTimeout(() => setDelegationToast(null), 4500)
+        return
+      }
     }
 
     if (!activeSessionId || activeSession?.status === 'closed') {
       if (!projectId || !worktreeId) return
       const created = await handleStartNewSession()
       if (created) {
-        await sendPrompt(text, created.id)
+        await sendPrompt(text, created.id, images)
       }
       return
     }
 
-    await sendPrompt(text)
+    await sendPrompt(text, undefined, images)
   }
 
   const handleCloseOrDeleteSession = (s: { id: string; agent_kind: string; status: string }) => {
@@ -409,6 +459,42 @@ export function AgentChatPanel({ projectId, worktreeId }: Props) {
           >
             <RefreshCw size={12} />
           </button>
+        </div>
+      )}
+
+      {/* Docked Build Worker Strip: live background bots, 1-click Take Over & Hand Back */}
+      <BuildWorkerStrip projectId={projectId} worktreeId={worktreeId} />
+
+      {delegationToast && (
+        <div
+          className="acp-error-banner"
+          style={{
+            background: 'var(--card)',
+            borderColor: 'var(--accent)',
+            color: 'var(--foreground)',
+          }}
+        >
+          <span>{delegationToast}</span>
+          <div className="row-tight">
+            <button
+              type="button"
+              className="acp-btn acp-btn-ghost acp-btn-xs"
+              onClick={() => {
+                useLayoutStore.setState({ activeBotChatId: GROUP_CHAT_ID })
+                openBuildInspector('war-room')
+              }}
+            >
+              Split War Room
+            </button>
+            <button
+              type="button"
+              className="icon-btn"
+              onClick={() => setDelegationToast(null)}
+              aria-label="Dismiss delegation notice"
+            >
+              <X size={12} />
+            </button>
+          </div>
         </div>
       )}
 
@@ -612,7 +698,7 @@ export function AgentChatPanel({ projectId, worktreeId }: Props) {
           for (const t of idx >= 0 ? turns.slice(0, idx + 1) : turns) {
             appendBotMessage(forkId, {
               role: t.role,
-              authorBot: t.role === 'user' ? 'user' : 'cos',
+              authorBot: t.role === 'user' ? 'user' : 'lead',
               text: t.text,
               createdAt: t.createdAt,
             })
@@ -635,8 +721,8 @@ export function AgentChatPanel({ projectId, worktreeId }: Props) {
         }
         queuedMessages={sessionQueue}
         appendSnippet={quoteSnippet}
-        onSend={(text) => void sendWithBotMentions(text)}
-        onQueue={(text) => enqueueMessage(queueKey, text)}
+        onSend={(text, images) => void sendWithBotMentions(text, images)}
+        onQueue={(text, images) => enqueueMessage(queueKey, text, images)}
         onCancel={() => void cancelSession()}
         onSlashCommand={handleSlashCommand}
         onEditQueued={(id, t) => updateQueuedMessage(queueKey, id, t)}
@@ -644,7 +730,7 @@ export function AgentChatPanel({ projectId, worktreeId }: Props) {
         onRemoveQueued={(id) => removeQueuedMessage(queueKey, id)}
         onSendQueuedNow={(q) => {
           removeQueuedMessage(queueKey, q.id)
-          void sendWithBotMentions(q.text)
+          void sendWithBotMentions(q.text, q.images)
         }}
         footerLeft={
           <>

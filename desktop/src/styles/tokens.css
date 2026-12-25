@@ -1,4 +1,6 @@
-/* Orca Slim design tokens — derived from Orca's canonical main.css (monochrome & quiet). */
+/* Orca Slim Design Tokens — Single Source of Truth (see root DESIGN.md)
+   Primary foundation: Microsoft Fluent 2 (4px spatial grid, corner radius ramp, 1px strokes, 6-tier breakpoints)
+   Scoped layout principles: Apple HIG (hierarchy, progressive disclosure, whitespace restraint, safe areas) */
 
 @font-face {
   font-family: 'Geist';
@@ -9,43 +11,97 @@
 }
 
 :root {
-  /* Layout & geometry */
-  --app-header-height: 36px;
-  --topbar-height: 36px;
-  --shell-card-inset: 6px;
-  --shell-card-radius: 8px;
-  --pill-height: 26px;
-  --pane-card-header-height: 28px;
-  --chat-content-max-width: 46rem;
-  --radius: 0.625rem;
-  --radius-sm: calc(var(--radius) * 0.6);
-  --radius-md: calc(var(--radius) * 0.8);
-  --radius-lg: var(--radius);
-  --radius-xl: calc(var(--radius) * 1.4);
-  --radius-pill: 999px;
-
-  /* Spacing */
+  /* -----------------------------------------------------------------------
+     Spacing Scale (Fluent 2 4px base unit + 2/6/10px icon-alignment steps)
+     ----------------------------------------------------------------------- */
+  --space-0: 0px;
+  --space-0-5: 2px;
   --space-1: 4px;
+  --space-1-5: 6px;
   --space-2: 8px;
+  --space-2-5: 10px;
   --space-3: 12px;
   --space-4: 16px;
   --space-5: 20px;
+  --space-6: 24px;
+  --space-8: 32px;
+  --space-10: 40px;
+  --space-12: 48px;
 
-  /* Typography */
-  --font-sans: 'Geist', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+  /* -----------------------------------------------------------------------
+     Corner Radius Ramp (Fluent 2)
+     ----------------------------------------------------------------------- */
+  --radius-none: 0px;
+  --radius-xs: 2px;
+  --radius-sm: 4px;
+  --radius-md: 6px;
+  --radius-lg: 8px;
+  --radius-xl: 12px;
+  --radius: var(--radius-lg);
+  --radius-pill: 999px;
+
+  /* -----------------------------------------------------------------------
+     Stroke Widths (Fluent 2)
+     ----------------------------------------------------------------------- */
+  --stroke-thin: 1px;
+  --stroke-thick: 2px;
+
+  /* -----------------------------------------------------------------------
+     Control Heights & Shell Geometry
+     ----------------------------------------------------------------------- */
+  --control-h-xs: 22px;
+  --control-h-sm: 26px;
+  --control-h-md: 32px;
+  --control-h-lg: 36px;
+
+  --app-header-height: var(--control-h-lg);
+  --topbar-height: var(--control-h-lg);
+  --rail-width: 44px;
+  --statusbar-height: 24px;
+  --shell-card-inset: var(--space-1-5);
+  --shell-card-radius: var(--radius-lg);
+  --pill-height: var(--control-h-sm);
+  --pane-card-header-height: 28px;
+  --grid-card-min: 280px;
+  --chat-content-max-width: 46rem;
+
+  /* Safe-area insets (Apple HIG) */
+  --safe-top: env(safe-area-inset-top, 0px);
+  --safe-right: env(safe-area-inset-right, 0px);
+  --safe-bottom: env(safe-area-inset-bottom, 0px);
+  --safe-left: env(safe-area-inset-left, 0px);
+
+  /* Reference breakpoints (Fluent 2 6-tier) */
+  --bp-sm: 480px;
+  --bp-md: 640px;
+  --bp-lg: 1024px;
+  --bp-xl: 1366px;
+  --bp-2xl: 1920px;
+
+  /* -----------------------------------------------------------------------
+     Typography Scale & Line Heights
+     ----------------------------------------------------------------------- */
+  --font-sans: 'Geist', 'Segoe UI Variable', 'Segoe UI', -apple-system, BlinkMacSystemFont, sans-serif;
   --font-mono:
-    'SF Mono', SFMono-Regular, 'Cascadia Mono', 'Cascadia Code', Menlo, Consolas, 'Liberation Mono',
+    'Cascadia Mono', 'Cascadia Code', 'SF Mono', SFMono-Regular, Menlo, Consolas, 'Liberation Mono',
     ui-monospace, monospace;
   --text-3xs: 10px;
   --text-2xs: 11px;
   --text-xs: 12px;
   --text-sm: 13px;
-  --text-base: 13px;
-  --text-md: 14px;
-  --text-lg: 15px;
+  --text-base: 14px;
+  --text-md: 15px;
+  --text-lg: 18px;
+  --text-xl: 22px;
+
+  --leading-tight: 1.25;
+  --leading-snug: 1.35;
+  --leading-normal: 1.45;
+  --leading-relaxed: 1.55;
 
   /* Z-index layers */
   --z-panel: 10;
+  --z-drawer: 30;
   --z-popover: 40;
   --z-modal: 60;
   --z-palette: 80;

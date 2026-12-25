@@ -10,6 +10,7 @@ import { WorkbenchLayout } from './components/workbench/WorkbenchLayout'
 import { eventBus } from './events/eventBus'
 import { revealInExplorer } from './rpc'
 import { initAmbientSync, useAmbientStore } from './stores/ambientStore'
+import { initBotChatEventSync } from './stores/botChatStore'
 import { initBotScorecardSync } from './stores/botScorecardStore'
 import { registerCommands, useCommandRegistry } from './stores/commandRegistry'
 import { useEditorStore } from './stores/editorStore'
@@ -21,19 +22,17 @@ import { useTerminalStore } from './stores/terminalStore'
 import { initWorkspaceEventSync, useWorkspaceStore } from './stores/workspaceStore'
 
 export function App() {
-  const {
-    worktrees,
-    activeProjectId,
-    activeWorktreeId,
-    error,
-    clearError,
-    refresh,
-  } = useWorkspaceStore()
+  const activeProjectId = useWorkspaceStore((s) => s.activeProjectId)
+  const activeWorktreeId = useWorkspaceStore((s) => s.activeWorktreeId)
+  const activeWorktreePath = useWorkspaceStore(
+    (s) => s.worktrees.find((w) => w.id === s.activeWorktreeId)?.path ?? null,
+  )
+  const error = useWorkspaceStore((s) => s.error)
+  const clearError = useWorkspaceStore((s) => s.clearError)
+  const refresh = useWorkspaceStore((s) => s.refresh)
 
   const commandPaletteOpen = useLayoutStore((s) => s.commandPaletteOpen)
   const settingsOpen = useLayoutStore((s) => s.settingsOpen)
-
-  const activeWorktree = worktrees.find((w) => w.id === activeWorktreeId) ?? null
 
   useEffect(() => {
     // Wave 1 (Critical Path): workspace & daemon health + lightweight push subscriptions
@@ -42,6 +41,7 @@ export function App() {
     const stopWorkspaceSync = initWorkspaceEventSync()
     const stopInboxSync = initReviewInboxSync()
     const stopBotSync = initBotScorecardSync()
+    const stopBotChatSync = initBotChatEventSync()
     const stopSchedulerSync = initSchedulerEventSync()
     const stopAmbientSync = initAmbientSync()
     const stopMenuSync = eventBus.subscribe('menu.command', ({ id }) => {
@@ -76,6 +76,7 @@ export function App() {
       stopWorkspaceSync()
       stopInboxSync()
       stopBotSync()
+      stopBotChatSync()
       stopSchedulerSync()
       stopAmbientSync()
       stopMenuSync()
@@ -440,7 +441,7 @@ export function App() {
       <WorkbenchLayout
         activeProjectId={activeProjectId}
         activeWorktreeId={activeWorktreeId}
-        activeWorktreePath={activeWorktree?.path ?? null}
+        activeWorktreePath={activeWorktreePath}
         error={error}
         onClearError={clearError}
         centerPane={<AgentChatPanel projectId={activeProjectId} worktreeId={activeWorktreeId} />}

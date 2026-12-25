@@ -1,6 +1,12 @@
 import { create } from 'zustand'
 import { eventBus, TOPIC_WORK_ITEM_CHANGED } from '../events/eventBus'
-import { reviewGetPack, reviewList, verdictSubmit } from '../rpc'
+import {
+  reviewGetPack,
+  reviewList,
+  verdictBatchApprove,
+  verdictSubmit,
+  type BatchApproveEligibleGate,
+} from '../rpc'
 import { useLayoutStore } from './layoutStore'
 import type {
   DaemonReviewVerdict,
@@ -23,9 +29,14 @@ interface ReviewInboxState {
   daemonUnavailable: boolean
   packUnavailableReason: string | null
   error: string | null
+  batchEligible: BatchApproveEligibleGate[]
+  batchSkippedCount: number
+  batchApproving: boolean
   clearError: () => void
   refreshListOnly: () => Promise<void>
   refresh: () => Promise<void>
+  refreshBatchPreview: () => Promise<void>
+  batchApproveGreen: (gateIds?: string[]) => Promise<number>
   selectGate: (gateId: string | null) => Promise<void>
   selectRelativeGate: (delta: -1 | 1) => Promise<void>
   submitVerdict: (verdict: ReviewVerdict) => Promise<boolean>
@@ -65,6 +76,9 @@ export const useReviewInboxStore = create<ReviewInboxState>((set, get) => ({
   daemonUnavailable: false,
   packUnavailableReason: null,
   error: null,
+  batchEligible: [],
+  batchSkippedCount: 0,
+  batchApproving: false,
 
   clearError: () => set({ error: null }),
 
@@ -106,6 +120,7 @@ export const useReviewInboxStore = create<ReviewInboxState>((set, get) => ({
         loadingList: false,
         daemonUnavailable: false,
       })
+      void get().refreshBatchPreview()
 
       if (nextActive) {
         await get().selectGate(nextActive)
@@ -192,6 +207,32 @@ export const useReviewInboxStore = create<ReviewInboxState>((set, get) => ({
     }
   },
 
+  refreshBatchPreview: async () => {
+    try {
+      const res = await verdictBatchApprove({ dry_run: true })
+      set({
+        batchEligible: Array.isArray(res.eligible) ? res.eligible : [],
+        batchSkippedCount: Array.isArray(res.skipped) ? res.skipped.length : 0,
+      })
+    } catch {
+      set({ batchEligible: [], batchSkippedCount: 0 })
+    }
+  },
+
+  batchApproveGreen: async (gateIds) => {
+    set({ batchApproving: true, error: null })
+    try {
+      const res = await verdictBatchApprove({ gate_ids: gateIds, dry_run: false })
+      await get().refresh()
+      return res.approved.length
+    } catch (err) {
+      set({ error: err instanceof Error ? err.message : String(err) })
+      return 0
+    } finally {
+      set({ batchApproving: false })
+    }
+  },
+
   selectRelativeGate: async (delta) => {
     const { gates, activeGateId, selectGate } = get()
     if (gates.length === 0) return
@@ -229,6 +270,7 @@ export const useReviewInboxStore = create<ReviewInboxState>((set, get) => ({
         activeGateId: nextGate?.id ?? null,
         submitting: false,
       })
+      void get().refreshBatchPreview()
       if (nextGate) {
         await get().selectGate(nextGate.id)
       } else {

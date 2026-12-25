@@ -32,7 +32,7 @@ export function BotStatusStrip() {
           <span>Bots &amp; Fleet</span>
           <span className="sidebar-count">{bots.length}</span>
         </button>
-        <div style={{ display: 'inline-flex', alignItems: 'center', gap: 2 }}>
+        <div style={{ display: 'inline-flex', alignItems: 'center', gap: 'var(--space-0-5)' }}>
           <button
             type="button"
             className="icon-btn"
@@ -65,8 +65,9 @@ export function BotStatusStrip() {
               {bots.map((bot) => {
                 const targetId = `bot:${bot.bot_id}`
                 const isActive = activeBotChatId === targetId
+                const roleTag = bot.bot_id === 'worker' ? 'dynamic skills' : 'read-only'
                 const hoverDetails = [
-                  `${bot.display_name} (@${bot.bot_id}) · read-only`,
+                  `${bot.display_name} (@${bot.bot_id}) · ${roleTag}`,
                   `${bot.active_items} active · ${bot.review_ready_count} ready`,
                   bot.review_pair ? `Model: ${bot.review_pair}` : null,
                   bot.pending_upgrade ? `Upgrade: ${bot.pending_upgrade.candidate_model}` : null,
@@ -105,7 +106,9 @@ export function BotStatusStrip() {
                         {bot.review_ready_count}
                       </span>
                     ) : (
-                      <span className="badge badge-muted">ro</span>
+                      <span className="badge badge-muted">
+                        {bot.bot_id === 'worker' ? 'pool' : 'ro'}
+                      </span>
                     )}
                   </button>
                 )

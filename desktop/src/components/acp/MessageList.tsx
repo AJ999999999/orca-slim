@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   ArrowDown,
   ArrowUp,
@@ -8,6 +8,7 @@ import {
   ChevronRight,
   Copy,
   GitFork,
+  Inbox,
   Pencil,
   Quote,
   RotateCcw,
@@ -74,7 +75,7 @@ function renderHighlightedText(text: string, query: string) {
               {lead}
               <span
                 className="badge badge-accent mono"
-                style={{ fontSize: 11, padding: '1px 5px', verticalAlign: 'baseline' }}
+                style={{ fontSize: 'var(--text-2xs)', padding: '1px var(--space-1-5)', verticalAlign: 'baseline' }}
               >
                 {trimmed}
               </span>
@@ -99,6 +100,303 @@ function renderHighlightedText(text: string, query: string) {
   )
 }
 
+interface TurnRowProps {
+  turn: ChatTurnItem
+  agentKind?: string | null
+  assistantLabel?: string
+  findQuery: string
+  isFindMatch: boolean
+  isEditing: boolean
+  editDraft: string
+  isCopied: boolean
+  isConfirmingRewind: boolean
+  setTurnRef: (id: string, el: HTMLDivElement | null) => void
+  onStartEdit: (turn: ChatTurnItem) => void
+  onChangeEditDraft: (val: string) => void
+  onCancelEdit: () => void
+  onSubmitEdit: (turn: ChatTurnItem) => void
+  onCopy: (id: string, text: string) => void
+  onRequestRewind: (id: string) => void
+  onCancelRewind: () => void
+  onConfirmRewind: (turn: ChatTurnItem) => void
+  onForkFrom?: (turn: ChatTurnItem) => void
+  onQuote?: (snippet: string) => void
+  onOpenFileLine?: (path: string, line: number) => void
+  onOpenGate?: (gateId: string) => void
+  hasEditResend: boolean
+  hasRewind: boolean
+}
+
+const TurnRow = memo(function TurnRow({
+  turn,
+  agentKind,
+  assistantLabel,
+  findQuery,
+  isFindMatch,
+  isEditing,
+  editDraft,
+  isCopied,
+  isConfirmingRewind,
+  setTurnRef,
+  onStartEdit,
+  onChangeEditDraft,
+  onCancelEdit,
+  onSubmitEdit,
+  onCopy,
+  onRequestRewind,
+  onCancelRewind,
+  onConfirmRewind,
+  onForkFrom,
+  onQuote,
+  onOpenFileLine,
+  onOpenGate,
+  hasEditResend,
+  hasRewind,
+}: TurnRowProps) {
+  const extTurn = turn as ChatTurnItem & {
+    authorBot?: string
+    gateId?: string | null
+    handoffWorkItemId?: string | null
+  }
+  const fileLinks = useMemo(
+    () => (onOpenFileLine && turn.text ? extractFileLinks(turn.text) : []),
+    [onOpenFileLine, turn.text],
+  )
+
+  if (turn.role === 'system') {
+    return (
+      <div
+        ref={(el) => setTurnRef(turn.id, el)}
+        className="acp-turn system"
+      >
+        {turn.text}
+      </div>
+    )
+  }
+
+  const isUser = turn.role === 'user'
+  const timeStr = new Date(turn.createdAt).toLocaleTimeString([], {
+    hour: '2-digit',
+    minute: '2-digit',
+  })
+  const resolvedLabel = isUser
+    ? 'You'
+    : extTurn.authorBot && extTurn.authorBot !== 'user' && extTurn.authorBot !== 'system'
+      ? `@${extTurn.authorBot}`
+      : assistantLabel || (agentKind === 'antigravity' ? 'Antigravity' : 'Copilot')
+
+  return (
+    <div
+      ref={(el) => setTurnRef(turn.id, el)}
+      className={`acp-turn ${turn.role}`}
+      style={
+        isFindMatch
+          ? { outline: '1px solid var(--ring)', borderRadius: 'var(--radius-md)' }
+          : undefined
+      }
+    >
+      <div className="acp-turn-meta">
+        <span style={{ display: 'inline-flex', alignItems: 'center', gap: 'var(--space-1-5)' }}>
+          {isUser ? <User size={12} /> : <Bot size={12} />}
+          <span className="acp-turn-role">{resolvedLabel}</span>
+          {turn.streaming && <span className="acp-streaming-dot" title="Streaming" />}
+        </span>
+        <span style={{ display: 'inline-flex', alignItems: 'center', gap: 'var(--space-1)' }}>
+          <span style={{ marginRight: 4 }}>
+            epoch {turn.epoch} · {timeStr}
+          </span>
+          {onQuote && turn.text && (
+            <button
+              type="button"
+              className="icon-btn"
+              style={{ width: 20, height: 20 }}
+              title="Quote message into composer"
+              aria-label="Quote message"
+              onClick={() => onQuote(turn.text.slice(0, 600))}
+            >
+              <Quote size={11} />
+            </button>
+          )}
+          {turn.text && (
+            <button
+              type="button"
+              className="icon-btn"
+              style={{ width: 20, height: 20 }}
+              title="Copy message"
+              aria-label="Copy message"
+              onClick={() => onCopy(turn.id, turn.text)}
+            >
+              {isCopied ? <Check size={11} /> : <Copy size={11} />}
+            </button>
+          )}
+          {isUser && hasEditResend && !isEditing && (
+            <button
+              type="button"
+              className="icon-btn"
+              style={{ width: 20, height: 20 }}
+              title="Edit and resend"
+              aria-label="Edit and resend"
+              onClick={() => onStartEdit(turn)}
+            >
+              <Pencil size={11} />
+            </button>
+          )}
+          {isUser && hasRewind && !isEditing && (
+            <button
+              type="button"
+              className="icon-btn"
+              style={{ width: 20, height: 20 }}
+              title="Rewind to this turn"
+              aria-label="Rewind to this turn"
+              onClick={() => onRequestRewind(turn.id)}
+            >
+              <RotateCcw size={11} />
+            </button>
+          )}
+          {onForkFrom && !isEditing && (
+            <button
+              type="button"
+              className="icon-btn"
+              style={{ width: 20, height: 20 }}
+              title="Fork conversation from here"
+              aria-label="Fork conversation from here"
+              onClick={() => onForkFrom(turn)}
+            >
+              <GitFork size={11} />
+            </button>
+          )}
+        </span>
+      </div>
+
+      {isConfirmingRewind && hasRewind && (
+        <div
+          style={{
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            gap: 'var(--space-2)',
+            padding: 'var(--space-1-5) var(--space-2)',
+            marginBottom: 6,
+            borderRadius: 'var(--radius-sm)',
+            border: '1px solid var(--status-warning, #f59e0b)',
+            background: 'var(--card)',
+            fontSize: 'var(--text-xs)',
+          }}
+        >
+          <span>Rewind workspace/thread to this turn?</span>
+          <div style={{ display: 'flex', gap: 'var(--space-1-5)' }}>
+            <button
+              type="button"
+              className="acp-btn acp-btn-xs"
+              onClick={onCancelRewind}
+            >
+              Cancel
+            </button>
+            <button
+              type="button"
+              className="acp-btn acp-btn-primary acp-btn-xs"
+              onClick={() => onConfirmRewind(turn)}
+            >
+              Confirm Rewind
+            </button>
+          </div>
+        </div>
+      )}
+
+      {!isUser && turn.thinking && (
+        <ThinkingBlock text={turn.thinking} streaming={turn.streaming} />
+      )}
+
+      {isEditing ? (
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 'var(--space-1-5)' }}>
+          <textarea
+            className="acp-composer-input"
+            rows={3}
+            value={editDraft}
+            autoFocus
+            onChange={(e) => onChangeEditDraft(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
+                e.preventDefault()
+                onSubmitEdit(turn)
+              } else if (e.key === 'Escape') {
+                onCancelEdit()
+              }
+            }}
+          />
+          <div style={{ display: 'flex', gap: 'var(--space-1-5)', justifyContent: 'flex-end' }}>
+            <button
+              type="button"
+              className="acp-btn acp-btn-xs"
+              onClick={onCancelEdit}
+            >
+              <X size={11} /> Cancel
+            </button>
+            <button
+              type="button"
+              className="acp-btn acp-btn-primary acp-btn-xs"
+              disabled={!editDraft.trim()}
+              onClick={() => onSubmitEdit(turn)}
+            >
+              <Send size={11} /> Resend
+            </button>
+          </div>
+        </div>
+      ) : isUser && turn.text ? (
+        renderHighlightedText(turn.text, findQuery)
+      ) : (
+        turn.text && <MarkdownView content={turn.text} />
+      )}
+
+      {extTurn.gateId && onOpenGate && (
+        <div style={{ display: 'flex', alignItems: 'center', gap: 'var(--space-1-5)', marginTop: 8 }}>
+          <button
+            type="button"
+            className="acp-btn acp-btn-primary acp-btn-xs"
+            onClick={() => onOpenGate(extTurn.gateId!)}
+          >
+            <Inbox size={11} />
+            <span>Review Gate ({extTurn.gateId})</span>
+          </button>
+        </div>
+      )}
+
+      {fileLinks.length > 0 && onOpenFileLine && (
+        <div style={{ display: 'flex', flexWrap: 'wrap', gap: 'var(--space-1)', marginTop: 6 }}>
+          {fileLinks.map((fl) => (
+            <button
+              key={fl.raw}
+              type="button"
+              className="badge badge-muted mono"
+              style={{ border: 'none', cursor: 'pointer', fontSize: 'var(--text-2xs)' }}
+              title={`Open ${fl.path} at line ${fl.line}`}
+              onClick={() => onOpenFileLine(fl.path, fl.line)}
+            >
+              {fl.raw}
+            </button>
+          ))}
+        </div>
+      )}
+
+      {turn.tools.length > 0 && (
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 'var(--space-1-5)' }}>
+          {turn.tools.map((tool) => (
+            <ToolCallCard key={tool.callId} tool={tool} />
+          ))}
+        </div>
+      )}
+
+      {turn.childAgents.length > 0 && (
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 'var(--space-1-5)' }}>
+          {turn.childAgents.map((child) => (
+            <ChildAgentCard key={child.childId} child={child} />
+          ))}
+        </div>
+      )}
+    </div>
+  )
+})
+
 interface Props {
   turns: ChatTurnItem[]
   hasActiveSession: boolean
@@ -109,6 +407,7 @@ interface Props {
   onForkFrom?: (turn: ChatTurnItem) => void
   onQuote?: (snippet: string) => void
   onOpenFileLine?: (path: string, line: number) => void
+  onOpenGate?: (gateId: string) => void
 }
 
 export function MessageList({
@@ -121,6 +420,7 @@ export function MessageList({
   onForkFrom,
   onQuote,
   onOpenFileLine,
+  onOpenGate,
 }: Props) {
   const scrollRef = useRef<HTMLDivElement | null>(null)
   const turnRefs = useRef<Record<string, HTMLDivElement | null>>({})
@@ -182,11 +482,52 @@ export function MessageList({
     turnRefs.current[matchTurnIds[wrapped]]?.scrollIntoView({ block: 'center', behavior: 'smooth' })
   }
 
-  const handleCopy = (id: string, text: string) => {
+  const callbacksRef = useRef({ onEditResend, onRewindTo, onForkFrom, editDraft })
+  callbacksRef.current = { onEditResend, onRewindTo, onForkFrom, editDraft }
+
+  const handleCopy = useCallback((id: string, text: string) => {
     void navigator.clipboard?.writeText(text)
     setCopiedId(id)
     setTimeout(() => setCopiedId((cur) => (cur === id ? null : cur)), 1200)
-  }
+  }, [])
+
+  const setTurnRef = useCallback((id: string, el: HTMLDivElement | null) => {
+    turnRefs.current[id] = el
+  }, [])
+
+  const handleStartEdit = useCallback((turn: ChatTurnItem) => {
+    setEditingId(turn.id)
+    setEditDraft(turn.text)
+  }, [])
+
+  const handleCancelEdit = useCallback(() => {
+    setEditingId(null)
+  }, [])
+
+  const handleSubmitEdit = useCallback((turn: ChatTurnItem) => {
+    const draft = callbacksRef.current.editDraft.trim()
+    if (draft) {
+      callbacksRef.current.onEditResend?.(turn, draft)
+      setEditingId(null)
+    }
+  }, [])
+
+  const handleRequestRewind = useCallback((id: string) => {
+    setConfirmRewindId(id)
+  }, [])
+
+  const handleCancelRewind = useCallback(() => {
+    setConfirmRewindId(null)
+  }, [])
+
+  const handleConfirmRewind = useCallback((turn: ChatTurnItem) => {
+    setConfirmRewindId(null)
+    callbacksRef.current.onRewindTo?.(turn)
+  }, [])
+
+  const handleForkFromStable = useCallback((turn: ChatTurnItem) => {
+    callbacksRef.current.onForkFrom?.(turn)
+  }, [])
 
   const handleMouseUp = () => {
     if (!onQuote) return
@@ -221,8 +562,8 @@ export function MessageList({
           style={{
             display: 'flex',
             alignItems: 'center',
-            gap: 6,
-            padding: '6px 12px',
+            gap: 'var(--space-1-5)',
+            padding: 'var(--space-1-5) var(--space-3)',
             borderBottom: '1px solid var(--border)',
             background: 'var(--card)',
           }}
@@ -288,247 +629,35 @@ export function MessageList({
         tabIndex={-1}
       >
         <div className="acp-messages-inner">
-          {turns.map((turn) => {
-            if (turn.role === 'system') {
-              return (
-                <div
-                  key={turn.id}
-                  ref={(el) => {
-                    turnRefs.current[turn.id] = el
-                  }}
-                  className="acp-turn system"
-                >
-                  {turn.text}
-                </div>
-              )
-            }
-
-            const isUser = turn.role === 'user'
-            const isEditing = editingId === turn.id
-            const isFindMatch = matchTurnIds[findMatchIdx] === turn.id
-            const timeStr = new Date(turn.createdAt).toLocaleTimeString([], {
-              hour: '2-digit',
-              minute: '2-digit',
-            })
-            const fileLinks = onOpenFileLine && turn.text ? extractFileLinks(turn.text) : []
-
-            return (
-              <div
-                key={turn.id}
-                ref={(el) => {
-                  turnRefs.current[turn.id] = el
-                }}
-                className={`acp-turn ${turn.role}`}
-                style={
-                  isFindMatch
-                    ? { outline: '1px solid var(--ring)', borderRadius: 'var(--radius-md)' }
-                    : undefined
-                }
-              >
-                <div className="acp-turn-meta">
-                  <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
-                    {isUser ? <User size={12} /> : <Bot size={12} />}
-                    <span className="acp-turn-role">
-                      {isUser
-                        ? 'You'
-                        : assistantLabel || (agentKind === 'antigravity' ? 'Antigravity' : 'Copilot')}
-                    </span>
-                    {turn.streaming && <span className="acp-streaming-dot" title="Streaming" />}
-                  </span>
-                  <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
-                    <span style={{ marginRight: 4 }}>
-                      epoch {turn.epoch} · {timeStr}
-                    </span>
-                    {onQuote && turn.text && (
-                      <button
-                        type="button"
-                        className="icon-btn"
-                        style={{ width: 20, height: 20 }}
-                        title="Quote message into composer"
-                        aria-label="Quote message"
-                        onClick={() => onQuote(turn.text.slice(0, 600))}
-                      >
-                        <Quote size={11} />
-                      </button>
-                    )}
-                    {turn.text && (
-                      <button
-                        type="button"
-                        className="icon-btn"
-                        style={{ width: 20, height: 20 }}
-                        title="Copy message"
-                        aria-label="Copy message"
-                        onClick={() => handleCopy(turn.id, turn.text)}
-                      >
-                        {copiedId === turn.id ? <Check size={11} /> : <Copy size={11} />}
-                      </button>
-                    )}
-                    {isUser && onEditResend && !isEditing && (
-                      <button
-                        type="button"
-                        className="icon-btn"
-                        style={{ width: 20, height: 20 }}
-                        title="Edit and resend"
-                        aria-label="Edit and resend"
-                        onClick={() => {
-                          setEditingId(turn.id)
-                          setEditDraft(turn.text)
-                        }}
-                      >
-                        <Pencil size={11} />
-                      </button>
-                    )}
-                    {isUser && onRewindTo && !isEditing && (
-                      <button
-                        type="button"
-                        className="icon-btn"
-                        style={{ width: 20, height: 20 }}
-                        title="Rewind to this turn"
-                        aria-label="Rewind to this turn"
-                        onClick={() => setConfirmRewindId(turn.id)}
-                      >
-                        <RotateCcw size={11} />
-                      </button>
-                    )}
-                    {onForkFrom && !isEditing && (
-                      <button
-                        type="button"
-                        className="icon-btn"
-                        style={{ width: 20, height: 20 }}
-                        title="Fork conversation from here"
-                        aria-label="Fork conversation from here"
-                        onClick={() => onForkFrom(turn)}
-                      >
-                        <GitFork size={11} />
-                      </button>
-                    )}
-                  </span>
-                </div>
-
-                {confirmRewindId === turn.id && onRewindTo && (
-                  <div
-                    style={{
-                      display: 'flex',
-                      alignItems: 'center',
-                      justifyContent: 'space-between',
-                      gap: 8,
-                      padding: '6px 8px',
-                      marginBottom: 6,
-                      borderRadius: 'var(--radius-sm)',
-                      border: '1px solid var(--status-warning, #f59e0b)',
-                      background: 'var(--card)',
-                      fontSize: 12,
-                    }}
-                  >
-                    <span>Rewind workspace/thread to this turn?</span>
-                    <div style={{ display: 'flex', gap: 6 }}>
-                      <button
-                        type="button"
-                        className="acp-btn acp-btn-xs"
-                        onClick={() => setConfirmRewindId(null)}
-                      >
-                        Cancel
-                      </button>
-                      <button
-                        type="button"
-                        className="acp-btn acp-btn-primary acp-btn-xs"
-                        onClick={() => {
-                          setConfirmRewindId(null)
-                          onRewindTo(turn)
-                        }}
-                      >
-                        Confirm Rewind
-                      </button>
-                    </div>
-                  </div>
-                )}
-
-                {!isUser && turn.thinking && (
-                  <ThinkingBlock text={turn.thinking} streaming={turn.streaming} />
-                )}
-
-                {isEditing ? (
-                  <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-                    <textarea
-                      className="acp-composer-input"
-                      rows={3}
-                      value={editDraft}
-                      autoFocus
-                      onChange={(e) => setEditDraft(e.target.value)}
-                      onKeyDown={(e) => {
-                        if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
-                          e.preventDefault()
-                          if (editDraft.trim()) {
-                            onEditResend?.(turn, editDraft.trim())
-                            setEditingId(null)
-                          }
-                        } else if (e.key === 'Escape') {
-                          setEditingId(null)
-                        }
-                      }}
-                    />
-                    <div style={{ display: 'flex', gap: 6, justifyContent: 'flex-end' }}>
-                      <button
-                        type="button"
-                        className="acp-btn acp-btn-xs"
-                        onClick={() => setEditingId(null)}
-                      >
-                        <X size={11} /> Cancel
-                      </button>
-                      <button
-                        type="button"
-                        className="acp-btn acp-btn-primary acp-btn-xs"
-                        disabled={!editDraft.trim()}
-                        onClick={() => {
-                          onEditResend?.(turn, editDraft.trim())
-                          setEditingId(null)
-                        }}
-                      >
-                        <Send size={11} /> Resend
-                      </button>
-                    </div>
-                  </div>
-                ) : isUser && turn.text ? (
-                  renderHighlightedText(turn.text, findQuery)
-                ) : (
-                  turn.text && <MarkdownView content={turn.text} />
-                )}
-
-                {fileLinks.length > 0 && onOpenFileLine && (
-                  <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4, marginTop: 6 }}>
-                    {fileLinks.map((fl) => (
-                      <button
-                        key={fl.raw}
-                        type="button"
-                        className="badge badge-muted mono"
-                        style={{ border: 'none', cursor: 'pointer', fontSize: 11 }}
-                        title={`Open ${fl.path} at line ${fl.line}`}
-                        onClick={() => onOpenFileLine(fl.path, fl.line)}
-                      >
-                        {fl.raw}
-                      </button>
-                    ))}
-                  </div>
-                )}
-
-                {turn.tools.length > 0 && (
-                  <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-                    {turn.tools.map((tool) => (
-                      <ToolCallCard key={tool.callId} tool={tool} />
-                    ))}
-                  </div>
-                )}
-
-                {turn.childAgents.length > 0 && (
-                  <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-                    {turn.childAgents.map((child) => (
-                      <ChildAgentCard key={child.childId} child={child} />
-                    ))}
-                  </div>
-                )}
-              </div>
-            )
-          })}
+          {turns.map((turn) => (
+            <TurnRow
+              key={turn.id}
+              turn={turn}
+              agentKind={agentKind}
+              assistantLabel={assistantLabel}
+              findQuery={findQuery}
+              isFindMatch={matchTurnIds[findMatchIdx] === turn.id}
+              isEditing={editingId === turn.id}
+              editDraft={editingId === turn.id ? editDraft : ''}
+              isCopied={copiedId === turn.id}
+              isConfirmingRewind={confirmRewindId === turn.id}
+              setTurnRef={setTurnRef}
+              onStartEdit={handleStartEdit}
+              onChangeEditDraft={setEditDraft}
+              onCancelEdit={handleCancelEdit}
+              onSubmitEdit={handleSubmitEdit}
+              onCopy={handleCopy}
+              onRequestRewind={handleRequestRewind}
+              onCancelRewind={handleCancelRewind}
+              onConfirmRewind={handleConfirmRewind}
+              onForkFrom={onForkFrom ? handleForkFromStable : undefined}
+              onQuote={onQuote}
+              onOpenFileLine={onOpenFileLine}
+              onOpenGate={onOpenGate}
+              hasEditResend={Boolean(onEditResend)}
+              hasRewind={Boolean(onRewindTo)}
+            />
+          ))}
         </div>
       </div>
     </div>

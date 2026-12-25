@@ -3,6 +3,7 @@ import { lazy } from 'react'
 // Lazy-loaded feature chunks for progressive loading (Stage 2)
 export const loadDiffPanel = () => import('../diff/DiffPanel')
 export const loadFileEditorPanel = () => import('../editor/FileEditorPanel')
+export const loadBotHomeChatPanel = () => import('../bots/BotHomeChatPanel')
 export const loadVisibleTerminalPanel = () => import('../VisibleTerminalPanel')
 export const loadTriageWorkspace = () => import('../workspaces/TriageWorkspace')
 export const loadFleetWorkspace = () => import('../workspaces/FleetWorkspace')
@@ -18,6 +19,10 @@ export const LazyDiffPanel = lazy(async () => ({
 
 export const LazyFileEditorPanel = lazy(async () => ({
   default: (await loadFileEditorPanel()).FileEditorPanel,
+}))
+
+export const LazyBotHomeChatPanel = lazy(async () => ({
+  default: (await loadBotHomeChatPanel()).BotHomeChatPanel,
 }))
 
 export const LazyVisibleTerminalPanel = lazy(async () => ({

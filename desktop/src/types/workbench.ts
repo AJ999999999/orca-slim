@@ -1,9 +1,9 @@
 import type { McpServerConfig } from '../rpc'
 
 export type WorkspaceMode = 'build' | 'triage' | 'fleet' | 'memory'
-export type BuildInspectorTab = 'diff' | 'editor'
+export type BuildInspectorTab = 'diff' | 'editor' | 'war-room'
 export type TriageTab = 'gates' | 'outbox' | 'queue'
-export type MemoryTab = 'rules' | 'vault' | 'briefings' | 'health'
+export type MemoryTab = 'rules' | 'skills' | 'vault' | 'briefings' | 'health'
 export type FleetOverviewTab = 'bots' | 'apps' | 'campaigns'
 
 export type RightPaneTab =
@@ -126,6 +126,7 @@ export type WorkItemState =
   | 'queued'
   | 'leased'
   | 'executing'
+  | 'waiting_for_answer'
   | 'eval_running'
   | 'critic_review'
   | 'review_ready'
@@ -133,8 +134,80 @@ export type WorkItemState =
   | 'distilled'
   | 'failed'
 
+export interface PendingQuestionOption {
+  id: string
+  label: string
+  description?: string | null
+  recommended: boolean
+}
+
+export interface PendingQuestionRecord {
+  id: string
+  work_item_id: string
+  owner_bot: BotId
+  chat_id?: string | null
+  question: string
+  options: PendingQuestionOption[]
+  recommended_option?: string | null
+  status: 'open' | 'answered' | 'dismissed' | string
+  answer_text?: string | null
+  answered_by?: string | null
+  created_at: number
+  answered_at?: number | null
+}
+
+export interface SkillRecord {
+  id: string
+  name: string
+  description: string
+  traits: string[]
+  bot_roles: string[]
+  path_globs: string[]
+  applies_when?: string | null
+  failure_boundary?: string | null
+  dir_path: string
+  skill_file: string
+  source: string
+  status: 'active' | 'candidate' | 'retired' | string
+  manual_override: boolean
+  assigned_count: number
+  invoked_count: number
+  helped_count: number
+  harmed_count: number
+  last_used_at?: number | null
+  content_sha256: string
+  updated_at: number
+}
+
+export interface SkillHealthAlert {
+  skill_id: string
+  name: string
+  reason: string
+  assigned_count: number
+  invoked_count: number
+  helped_count: number
+  harmed_count: number
+}
+
+export interface BotWorktreeCleanupResult {
+  dry_run: boolean
+  candidates: Array<{
+    worktree_id: string
+    project_id: string
+    branch: string
+    path: string
+    created_at: number
+  }>
+  cleaned: string[]
+  skipped: Array<{
+    worktree_id: string
+    branch: string
+    reason: string
+  }>
+}
+
 export type AppKind = 'web' | 'service' | 'etl' | 'openshift'
-export type BotId = 'cos' | 'sre' | 'cicd' | 'triage' | 'app' | 'etl'
+export type BotId = 'lead' | 'worker' | 'ea'
 
 export type ReviewDecision = 'approve' | 'approve_with_note' | 'request_changes' | 'skip' | 'reject'
 export type ReviewViewport = 'desktop' | 'mobile' | string

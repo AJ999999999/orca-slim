@@ -1,3 +1,4 @@
+use crate::formatter::matches_glob_pattern;
 use crate::fs_ops::{
     create_dir_link, create_file_link, open_contained_regular_file, remove_symlink_or_junction,
 };
@@ -7,10 +8,190 @@ use crate::{WorkspaceError, WorkspaceResult};
 use orca_protocol::TaskFolderMemberRecord;
 use std::collections::HashSet;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
+
+fn validate_safe_rel(rel: &str) -> WorkspaceResult<PathBuf> {
+    if rel.trim().is_empty() || rel.contains('\0') {
+        return Err(WorkspaceError::Containment(format!(
+            "empty or NUL materialize path rejected: {rel}"
+        )));
+    }
+    let bytes = rel.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        return Err(WorkspaceError::Containment(format!(
+            "drive-prefixed materialize path rejected: {rel}"
+        )));
+    }
+    let pb = PathBuf::from(rel);
+    if pb.is_absolute() {
+        return Err(WorkspaceError::Containment(format!(
+            "absolute materialize path rejected: {rel}"
+        )));
+    }
+    for comp in pb.components() {
+        if matches!(
+            comp,
+            Component::ParentDir | Component::RootDir | Component::Prefix(_)
+        ) {
+            return Err(WorkspaceError::Containment(format!(
+                "path traversal rejected in materialize path: {rel}"
+            )));
+        }
+    }
+    Ok(pb)
+}
+
+fn is_symlink_or_reparse_point(meta: &fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+fn ensure_contained_no_symlink(base: &Path, rel: &Path) -> WorkspaceResult<Option<PathBuf>> {
+    let mut cur = base.to_path_buf();
+    for comp in rel.components() {
+        cur.push(comp);
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if is_symlink_or_reparse_point(&meta) {
+                    return Err(WorkspaceError::Containment(format!(
+                        "symlink or junction rejected during worktree materialization: {}",
+                        cur.display()
+                    )));
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(WorkspaceError::Io(e)),
+        }
+    }
+    let canonical_base = fs::canonicalize(base)?;
+    let canonical_src = fs::canonicalize(&cur)?;
+    if !canonical_src.starts_with(&canonical_base) {
+        return Err(WorkspaceError::Containment(format!(
+            "materialize source escaped base repo: {}",
+            canonical_src.display()
+        )));
+    }
+    Ok(Some(canonical_src))
+}
 
 pub const DEFAULT_COPY_BUDGET_BYTES: u64 = 50 * 1024 * 1024; // 50 MiB
 pub const MAX_WORKTREEINCLUDE_BYTES: usize = 64 * 1024;
+const MAX_GLOB_WALK_DEPTH: usize = 16;
+const MAX_GLOB_WALK_ENTRIES: usize = 50_000;
+
+fn is_glob_pattern(pattern: &str) -> bool {
+    pattern.contains('*') || pattern.contains('?') || pattern.contains('{')
+}
+
+fn normalize_rel_str(path: &Path) -> String {
+    let mut parts = Vec::new();
+    for comp in path.components() {
+        if let Component::Normal(os) = comp {
+            parts.push(os.to_string_lossy().into_owned());
+        }
+    }
+    parts.join("/")
+}
+
+fn is_covered_by_linked(rel_norm: &str, linked_rels: &[String]) -> bool {
+    linked_rels.iter().any(|linked| {
+        rel_norm == linked
+            || rel_norm
+                .strip_prefix(linked.as_str())
+                .is_some_and(|rest| rest.starts_with('/'))
+    })
+}
+
+fn collect_glob_matches(
+    base_repo: &Path,
+    pattern: &str,
+    linked_rels: &[String],
+) -> WorkspaceResult<Vec<PathBuf>> {
+    let mut matches = Vec::new();
+    let mut visited = 0usize;
+
+    fn walk(
+        base_repo: &Path,
+        dir: &Path,
+        rel_prefix: &Path,
+        depth: usize,
+        pattern: &str,
+        linked_rels: &[String],
+        visited: &mut usize,
+        out: &mut Vec<PathBuf>,
+    ) -> WorkspaceResult<()> {
+        if depth > MAX_GLOB_WALK_DEPTH || *visited >= MAX_GLOB_WALK_ENTRIES {
+            return Ok(());
+        }
+        let mut entries: Vec<fs::DirEntry> = Vec::new();
+        for entry in fs::read_dir(dir)? {
+            entries.push(entry?);
+        }
+        entries.sort_by_key(|e| e.file_name());
+
+        for entry in entries {
+            if *visited >= MAX_GLOB_WALK_ENTRIES {
+                break;
+            }
+            *visited += 1;
+            let name = entry.file_name();
+            if name == ".git" {
+                continue;
+            }
+            let path = entry.path();
+            let meta = fs::symlink_metadata(&path)?;
+            if is_symlink_or_reparse_point(&meta) {
+                continue;
+            }
+            let rel = if rel_prefix.as_os_str().is_empty() {
+                PathBuf::from(&name)
+            } else {
+                rel_prefix.join(&name)
+            };
+            let rel_norm = normalize_rel_str(&rel);
+            if is_covered_by_linked(&rel_norm, linked_rels) {
+                continue;
+            }
+            if meta.is_dir() {
+                walk(
+                    base_repo,
+                    &path,
+                    &rel,
+                    depth + 1,
+                    pattern,
+                    linked_rels,
+                    visited,
+                    out,
+                )?;
+            } else if meta.is_file() && matches_glob_pattern(pattern, &rel_norm) {
+                out.push(rel);
+            }
+        }
+        Ok(())
+    }
+
+    walk(
+        base_repo,
+        base_repo,
+        Path::new(""),
+        0,
+        pattern,
+        linked_rels,
+        &mut visited,
+        &mut matches,
+    )?;
+    Ok(matches)
+}
 
 #[derive(Debug, Clone, Default)]
 pub struct MaterializeSpec {
@@ -119,12 +300,17 @@ pub fn materialize_worktree_content(
     };
 
     // Tier 1 & Tier 2: symlink / junction / hardlink
+    let mut linked_rels: Vec<String> = Vec::new();
     for rel in spec.symlink_paths.iter().chain(spec.shared_directories.iter()) {
-        let src = base_repo.join(rel);
-        if !src.exists() {
-            continue;
+        let rel_path = validate_safe_rel(rel)?;
+        let rel_norm = normalize_rel_str(&rel_path);
+        if !rel_norm.is_empty() && !linked_rels.iter().any(|l| l == &rel_norm) {
+            linked_rels.push(rel_norm);
         }
-        let dst = worktree_path.join(rel);
+        let Some(src) = ensure_contained_no_symlink(base_repo, &rel_path)? else {
+            continue;
+        };
+        let dst = worktree_path.join(&rel_path);
         if dst.exists() {
             continue;
         }
@@ -136,32 +322,80 @@ pub fn materialize_worktree_content(
         report.linked.push(dst);
     }
 
-    // Tier 3: byte-budgeted real copy (.worktreeinclude)
+    // Tier 3: byte-budgeted real copy (.worktreeinclude literals and hardened globs)
+    let canonical_base = fs::canonicalize(base_repo)?;
+    let mut copied_rels: HashSet<String> = HashSet::new();
     for rel in &spec.include_copies {
-        let src = base_repo.join(rel);
-        if !src.exists() {
-            continue;
+        let rel_path = validate_safe_rel(rel)?;
+        if is_glob_pattern(rel) {
+            let matched = collect_glob_matches(base_repo, rel, &linked_rels)?;
+            for m_rel in matched {
+                let m_norm = normalize_rel_str(&m_rel);
+                if m_norm.is_empty()
+                    || is_covered_by_linked(&m_norm, &linked_rels)
+                    || !copied_rels.insert(m_norm)
+                {
+                    continue;
+                }
+                let Some(src) = ensure_contained_no_symlink(base_repo, &m_rel)? else {
+                    continue;
+                };
+                let dst = worktree_path.join(&m_rel);
+                copy_path_with_budget(&canonical_base, &src, &dst, &mut report.bytes_copied, budget)?;
+                report.copied.push(dst);
+            }
+        } else {
+            let rel_norm = normalize_rel_str(&rel_path);
+            if rel_norm.is_empty()
+                || is_covered_by_linked(&rel_norm, &linked_rels)
+                || !copied_rels.insert(rel_norm)
+            {
+                continue;
+            }
+            let Some(src) = ensure_contained_no_symlink(base_repo, &rel_path)? else {
+                continue;
+            };
+            let dst = worktree_path.join(&rel_path);
+            copy_path_with_budget(&canonical_base, &src, &dst, &mut report.bytes_copied, budget)?;
+            report.copied.push(dst);
         }
-        let dst = worktree_path.join(rel);
-        copy_path_with_budget(&src, &dst, &mut report.bytes_copied, budget)?;
-        report.copied.push(dst);
     }
 
     Ok(report)
 }
 
 fn copy_path_with_budget(
+    canonical_base: &Path,
     src: &Path,
     dst: &Path,
     used: &mut u64,
     limit: u64,
 ) -> WorkspaceResult<()> {
-    let meta = fs::metadata(src)?;
+    let meta = fs::symlink_metadata(src)?;
+    if is_symlink_or_reparse_point(&meta) {
+        return Err(WorkspaceError::Containment(format!(
+            "symlink or junction rejected inside copied materialize tree: {}",
+            src.display()
+        )));
+    }
+    let canonical_src = fs::canonicalize(src)?;
+    if !canonical_src.starts_with(canonical_base) {
+        return Err(WorkspaceError::Containment(format!(
+            "copied materialize source escaped base repo: {}",
+            canonical_src.display()
+        )));
+    }
     if meta.is_dir() {
         fs::create_dir_all(dst)?;
         for entry in fs::read_dir(src)? {
             let entry = entry?;
-            copy_path_with_budget(&entry.path(), &dst.join(entry.file_name()), used, limit)?;
+            copy_path_with_budget(
+                canonical_base,
+                &entry.path(),
+                &dst.join(entry.file_name()),
+                used,
+                limit,
+            )?;
         }
         return Ok(());
     }
@@ -359,6 +593,76 @@ mod tests {
         assert_eq!(fs::read_to_string(wt.join("local.cfg")).unwrap(), "mode=dev\n");
 
         // Clean up junction/symlink cleanly before tempdir drop.
+        remove_symlink_or_junction(&wt.join("shared-cache")).unwrap();
+    }
+
+    #[test]
+    fn materialize_rejects_parent_traversal_and_absolute_paths() {
+        let dir = tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        let wt = dir.path().join("wt");
+        fs::create_dir_all(&repo).unwrap();
+        fs::create_dir_all(&wt).unwrap();
+        fs::write(dir.path().join("outside-secret.txt"), "top-secret").unwrap();
+
+        let traversal = MaterializeSpec {
+            include_copies: vec!["../outside-secret.txt".into()],
+            ..Default::default()
+        };
+        assert!(materialize_worktree_content(&repo, &wt, &traversal).is_err());
+        assert!(!wt.join("../outside-secret.txt").exists() || fs::read_to_string(dir.path().join("outside-secret.txt")).is_ok());
+
+        let abs = MaterializeSpec {
+            shared_directories: vec![if cfg!(windows) { "C:\\Windows\\System32".into() } else { "/etc/passwd".into() }],
+            ..Default::default()
+        };
+        assert!(materialize_worktree_content(&repo, &wt, &abs).is_err());
+
+        let glob_traversal = MaterializeSpec {
+            include_copies: vec!["../*.txt".into()],
+            ..Default::default()
+        };
+        assert!(materialize_worktree_content(&repo, &wt, &glob_traversal).is_err());
+    }
+
+    #[test]
+    fn materialize_expands_worktreeinclude_globs_dedupes_shared_dirs_and_enforces_budget() {
+        let dir = tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        let wt = dir.path().join("wt");
+        fs::create_dir_all(repo.join("config")).unwrap();
+        fs::create_dir_all(repo.join("shared-cache")).unwrap();
+        fs::create_dir_all(&wt).unwrap();
+        fs::write(repo.join(".env.local"), "A=1\n").unwrap();
+        fs::write(repo.join("config").join("dev.local"), "B=2\n").unwrap();
+        fs::write(repo.join("config").join("prod.cfg"), "C=3\n").unwrap();
+        // Should NOT be copied because `shared-cache` is already linked in Tier 2!
+        fs::write(repo.join("shared-cache").join("ignored.local"), "SKIP\n").unwrap();
+
+        let spec = MaterializeSpec {
+            shared_directories: vec!["shared-cache".into()],
+            include_copies: vec![
+                "**/*.local".into(),
+                "config/*.cfg".into(),
+                ".env.local".into(), // overlaps **/*.local -> must dedupe
+            ],
+            copy_budget_bytes: DEFAULT_COPY_BUDGET_BYTES,
+            ..Default::default()
+        };
+
+        let report = materialize_worktree_content(&repo, &wt, &spec).unwrap();
+        assert_eq!(report.linked.len(), 1);
+        assert_eq!(report.copied.len(), 3, "expected .env.local, config/dev.local, config/prod.cfg");
+        assert_eq!(fs::read_to_string(wt.join(".env.local")).unwrap(), "A=1\n");
+        assert_eq!(
+            fs::read_to_string(wt.join("config").join("dev.local")).unwrap(),
+            "B=2\n"
+        );
+        assert_eq!(
+            fs::read_to_string(wt.join("config").join("prod.cfg")).unwrap(),
+            "C=3\n"
+        );
+
         remove_symlink_or_junction(&wt.join("shared-cache")).unwrap();
     }
 }

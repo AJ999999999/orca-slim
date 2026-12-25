@@ -1,0 +1,11 @@
+id: ea
+contract_version: 1
+display_name: Executive Assistant
+role: Workspace hygiene, stale worktree cleanup, decision briefing prep, and queue triage
+envelope:
+  permission_ceiling: ask
+  max_concurrent: 2
+escalation_targets:
+  - lead
+autonomy_policy:
+  min_clean_streak: 20

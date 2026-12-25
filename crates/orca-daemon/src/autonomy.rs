@@ -186,7 +186,7 @@ mod tests {
             id: wi_id.into(),
             app_id: "billing-api".into(),
             app_kind: AppKind::Service,
-            owner_bot: BotId::App,
+            owner_bot: BotId::Worker,
             dedupe_key: format!("dedupe-{wi_id}"),
             title: "Tune retries".into(),
             priority: 10,
@@ -198,7 +198,7 @@ mod tests {
             track: None,
         })
         .unwrap();
-        db.claim_next_work_item("bot-app", Some(BotId::App), 60_000, now + 1)
+        db.claim_next_work_item("bot-worker", Some(BotId::Worker), 60_000, now + 1)
             .unwrap()
             .unwrap();
         for st in [
@@ -210,7 +210,7 @@ mod tests {
             db.transition_work_item(&TransitionWorkItemArgs {
                 work_item_id: wi_id.into(),
                 next_state: st,
-                lease_owner: Some("bot-app".into()),
+                lease_owner: Some("bot-worker".into()),
                 renew_lease_ttl_ms: None,
                 last_error: None,
                 eval_digest: None,
@@ -225,7 +225,7 @@ mod tests {
             id: gate_id.into(),
             work_item_id: wi_id.into(),
             app_id: "billing-api".into(),
-            owner_bot: BotId::App,
+            owner_bot: BotId::Worker,
             title: "Retry budget".into(),
             summary: DecisionSummary {
                 headline: "h".into(),
@@ -254,13 +254,13 @@ mod tests {
         db.submit_gate_verdict(gate_id, &verdict, now + 5).unwrap();
     }
 
-    const POLICY_CONTRACT: &str = "id: app\ndisplay_name: App Engineer\nenvelope:\n  permission_ceiling: auto\nautonomy_policy:\n  min_clean_streak: 2\n";
+    const POLICY_CONTRACT: &str = "id: worker\ndisplay_name: Worker\nenvelope:\n  permission_ceiling: auto\nautonomy_policy:\n  min_clean_streak: 2\n";
 
     #[test]
     fn policy_contract_grants_auto_per_app_only_after_clean_streak() {
         let dir = tempdir().unwrap();
         let root = dir.path();
-        write_contract(root, "app", POLICY_CONTRACT);
+        write_contract(root, "worker", POLICY_CONTRACT);
         let registry = BotRegistry::load(root).unwrap();
         let db = CoreDb::open_in_memory().unwrap();
 
@@ -269,7 +269,7 @@ mod tests {
         assert_eq!(report.evaluated_bots, 1);
         assert!(report.granted.is_empty());
         assert_eq!(report.denied[0].reason, "clean_streak_below_policy");
-        let contract = registry.get_contract(BotId::App).unwrap();
+        let contract = registry.get_contract(BotId::Worker).unwrap();
         assert_eq!(
             resolve_writer_permission(&db, Some(contract), None, "billing-api", 10_000),
             PermissionMode::Ask
@@ -294,20 +294,20 @@ mod tests {
         let again = evaluate(&db, &registry, 21_000).unwrap();
         assert!(again.granted.is_empty());
         assert_eq!(
-            db.list_autonomy_grants(Some("app"), true).unwrap().len(),
+            db.list_autonomy_grants(Some("worker"), true).unwrap().len(),
             1
         );
 
         // A rejection breaks the streak and revokes the grant immediately.
         seed_decision(&db, "wi-a3", "gate-a3", VerdictDecision::Reject, 3_000);
         let report = evaluate(&db, &registry, 30_000).unwrap();
-        assert_eq!(report.revoked, vec!["app".to_string()]);
+        assert_eq!(report.revoked, vec!["worker".to_string()]);
         assert_eq!(report.denied[0].reason, "critic_false_pass");
         assert_eq!(
             resolve_writer_permission(&db, Some(contract), None, "billing-api", 30_000),
             PermissionMode::Ask
         );
-        assert!(db.list_autonomy_grants(Some("app"), true).unwrap().is_empty());
+        assert!(db.list_autonomy_grants(Some("worker"), true).unwrap().is_empty());
     }
 
     #[test]
@@ -316,28 +316,28 @@ mod tests {
         let root = dir.path();
         write_contract(
             root,
-            "app",
-            "id: app\ndisplay_name: App Engineer\nenvelope:\n  permission_ceiling: auto\n",
+            "worker",
+            "id: worker\ndisplay_name: Worker\nenvelope:\n  permission_ceiling: auto\n",
         );
         write_contract(
             root,
-            "sre",
-            "id: sre\ndisplay_name: SRE\nenvelope:\n  permission_ceiling: ask\nautonomy_policy:\n  min_clean_streak: 1\n",
+            "ea",
+            "id: ea\ndisplay_name: Executive Assistant\nenvelope:\n  permission_ceiling: ask\nautonomy_policy:\n  min_clean_streak: 1\n",
         );
         let registry = BotRegistry::load(root).unwrap();
         let db = CoreDb::open_in_memory().unwrap();
 
         // No policy -> static ceiling applies (Auto without a grant).
-        let app_contract = registry.get_contract(BotId::App).unwrap();
+        let worker_contract = registry.get_contract(BotId::Worker).unwrap();
         assert_eq!(
-            resolve_writer_permission(&db, Some(app_contract), None, "billing-api", 1_000),
+            resolve_writer_permission(&db, Some(worker_contract), None, "billing-api", 1_000),
             PermissionMode::Auto
         );
         // Policy with ceiling=ask -> evaluated, denied, never granted.
         let report = evaluate(&db, &registry, 1_000).unwrap();
         assert_eq!(report.evaluated_bots, 1);
         assert!(report.granted.is_empty());
-        assert_eq!(report.denied[0].bot_id, "sre");
+        assert_eq!(report.denied[0].bot_id, "ea");
         assert_eq!(report.denied[0].reason, "ceiling_below_auto");
     }
 }

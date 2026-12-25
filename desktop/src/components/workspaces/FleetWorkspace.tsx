@@ -80,7 +80,7 @@ export function FleetWorkspace() {
             </div>
 
             {bots.length === 0 && !loading ? (
-              <div className="muted-xs" style={{ padding: '4px 8px' }}>
+              <div className="muted-xs" style={{ padding: 'var(--space-1) var(--space-2)' }}>
                 No standing bots registered.
               </div>
             ) : (

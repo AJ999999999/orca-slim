@@ -1,16 +1,22 @@
 pub mod agy_brain;
 pub mod compaction;
+pub mod pool;
 pub mod profiles;
 pub mod rewind;
 pub mod transport;
 
 pub use agy_brain::AgyBrainObserver;
 pub use compaction::{CompactionAction, CompactionConfig, IdleCompactionController};
+pub use pool::{
+    PooledAcpTurn, WarmAcpPool, WarmPoolKey, DEFAULT_WARM_POOL_IDLE_TTL,
+    DEFAULT_WARM_POOL_MAX_IDLE,
+};
 pub use profiles::{profile_for, AcpProviderProfile, InstructionsDelivery, SteeringMode};
 pub use rewind::RewindCheckpointService;
 pub use transport::{
     discover_agent_capabilities, parse_session_capabilities, AcpConfigChoice, AcpEvent,
-    AcpLaunchOptions, AcpModelOption, AcpSessionCapabilities, AcpTransportSession,
+    AcpImageAttachment, AcpLaunchOptions, AcpModelOption, AcpSessionCapabilities,
+    AcpTransportSession,
 };
 
 use thiserror::Error;

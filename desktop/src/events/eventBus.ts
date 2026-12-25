@@ -14,9 +14,11 @@ import {
   type SchedulerStateNotification,
   type SubscriptionFilters,
   type WorkItemChangedNotification,
+  type WorkItemProgressNotification,
 } from '../rpc'
 
 export const TOPIC_WORK_ITEM_CHANGED = 'work_item.changed' as const
+export const TOPIC_WORK_ITEM_PROGRESS = 'work_item.progress' as const
 
 export interface EventPayloadMap {
   'bridge.status': BridgeStatusNotification
@@ -28,6 +30,7 @@ export interface EventPayloadMap {
   'fs.changed': FsChangedNotification
   'mailbox.event': MailboxEventNotification
   'work_item.changed': WorkItemChangedNotification
+  'work_item.progress': WorkItemProgressNotification
   'scheduler.state': SchedulerStateNotification
 }
 
@@ -49,6 +52,7 @@ const DAEMON_TOPICS = new Set<EventMethod>([
   'fs.changed',
   'mailbox.event',
   TOPIC_WORK_ITEM_CHANGED,
+  TOPIC_WORK_ITEM_PROGRESS,
   'scheduler.state',
 ])
 
@@ -67,7 +71,10 @@ function matchesFilter(topic: EventMethod, params: unknown, filters?: Subscripti
   if (topic === 'mailbox.event' && filters.run_ids?.length) {
     return typeof p.run_id === 'string' && filters.run_ids.includes(p.run_id)
   }
-  if (topic === TOPIC_WORK_ITEM_CHANGED && filters.work_item_ids?.length) {
+  if (
+    (topic === TOPIC_WORK_ITEM_CHANGED || topic === TOPIC_WORK_ITEM_PROGRESS) &&
+    filters.work_item_ids?.length
+  ) {
     return typeof p.work_item_id === 'string' && filters.work_item_ids.includes(p.work_item_id)
   }
   return true
@@ -185,9 +192,12 @@ export class OrcaEventBus {
       const ids = mergeFiltersFor(mailbox, 'run_ids')
       if (ids) out.run_ids = ids
     }
-    const workItems = this.entries.get(TOPIC_WORK_ITEM_CHANGED)
-    if (workItems?.size) {
-      const ids = mergeFiltersFor(workItems, 'work_item_ids')
+    const workItemsCombined = new Set<SubscriptionEntry>([
+      ...(this.entries.get(TOPIC_WORK_ITEM_CHANGED) ?? []),
+      ...(this.entries.get(TOPIC_WORK_ITEM_PROGRESS) ?? []),
+    ])
+    if (workItemsCombined.size) {
+      const ids = mergeFiltersFor(workItemsCombined, 'work_item_ids')
       if (ids) out.work_item_ids = ids
     }
     return out

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react'
+import { memo, useEffect, useMemo, useState } from 'react'
 import DOMPurify from 'dompurify'
 import { marked } from 'marked'
 import { Check, Copy } from 'lucide-react'
@@ -85,7 +85,7 @@ function splitMarkdownSegments(content: string): Segment[] {
   return segments
 }
 
-function CodeBlock({ lang, code }: { lang: string; code: string }) {
+const CodeBlock = memo(function CodeBlock({ lang, code }: { lang: string; code: string }) {
   const theme = useLayoutStore((s) => s.theme)
   const [highlightedHtml, setHighlightedHtml] = useState<string | null>(null)
   const [copied, setCopied] = useState(false)
@@ -166,13 +166,21 @@ function CodeBlock({ lang, code }: { lang: string; code: string }) {
       </div>
     </div>
   )
-}
+})
+
+const MarkdownChunk = memo(function MarkdownChunk({ text }: { text: string }) {
+  const cleanHtml = useMemo(() => {
+    const rawHtml = marked.parse(text, { async: false, gfm: true, breaks: true }) as string
+    return DOMPurify.sanitize(rawHtml)
+  }, [text])
+  return <div dangerouslySetInnerHTML={{ __html: cleanHtml }} />
+})
 
 interface Props {
   content: string
 }
 
-export function MarkdownView({ content }: Props) {
+export const MarkdownView = memo(function MarkdownView({ content }: Props) {
   const segments = useMemo(() => splitMarkdownSegments(content), [content])
 
   return (
@@ -181,10 +189,8 @@ export function MarkdownView({ content }: Props) {
         if (seg.kind === 'code') {
           return <CodeBlock key={`code-${idx}`} lang={seg.lang} code={seg.code} />
         }
-        const rawHtml = marked.parse(seg.text, { async: false, gfm: true, breaks: true }) as string
-        const cleanHtml = DOMPurify.sanitize(rawHtml)
-        return <div key={`md-${idx}`} dangerouslySetInnerHTML={{ __html: cleanHtml }} />
+        return <MarkdownChunk key={`md-${idx}`} text={seg.text} />
       })}
     </div>
   )
-}
+})

@@ -64,6 +64,88 @@ pub fn record_distilled_text(
     tags
 }
 
+/// Tracks repeated workflow patterns across completed work items (`seen_count >= 2`) and
+/// automatically registers a `status = 'candidate'` skill entry for Team Lead consolidation
+/// and CEO review (never activates into `skills/` automatically).
+pub fn record_workflow_signature(
+    state: &Arc<DaemonState>,
+    app_id: &str,
+    bot_id: &str,
+    work_item_id: &str,
+    signature: &str,
+    summary: &str,
+    now_ms: i64,
+) -> Option<SynapticTagRecord> {
+    let trimmed = signature.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let rec = InsightRecord {
+        id: format!("wf-{}", Uuid::new_v4().simple()),
+        project_id: app_id.to_string(),
+        worktree_id: None,
+        session_id: None,
+        run_id: Some(work_item_id.to_string()),
+        kind: orca_protocol::InsightKind::Convention,
+        summary: format!("[workflow:{trimmed}] {summary}"),
+        entities: vec![
+            "workflow".into(),
+            bot_id.to_string(),
+            app_id.to_string(),
+            trimmed.to_string(),
+        ],
+        token_cost: 0,
+        created_at: now_ms,
+    };
+    let tag = state.index_db.record_synaptic_tag(&rec).ok()?;
+    if tag.seen_count >= 2 && tag.promoted_at.is_none() {
+        let skill_id: String = format!("cand-{trimmed}")
+            .to_ascii_lowercase()
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '-' })
+            .take(64)
+            .collect();
+        let skill_id = skill_id.trim_matches('-').to_string();
+        if !skill_id.is_empty() && state.core_db.get_skill(&skill_id).ok().flatten().is_none() {
+            let _ = state.core_db.upsert_skill_record(&orca_storage::UpsertSkillInput {
+                id: skill_id.clone(),
+                name: format!("Candidate: {trimmed}"),
+                description: format!("Repeated workflow ({}x): {}", tag.seen_count, summary),
+                traits: vec![],
+                bot_roles: vec![bot_id.to_string()],
+                path_globs: vec![],
+                applies_when: Some(format!("Detected across {} runs on {}", tag.seen_count, app_id)),
+                failure_boundary: Some("Draft candidate — requires Team Lead SKILL.md + CEO approval".into()),
+                dir_path: String::new(),
+                skill_file: String::new(),
+                source: "stc_candidate".into(),
+                status: "candidate".into(),
+                content_sha256: String::new(),
+                updated_at: now_ms,
+            });
+            if let Err(err) = state.core_db.record_governance_event(
+                "skill_candidate_detected",
+                Some(app_id),
+                Some(work_item_id),
+                &json!({
+                    "skill_id": skill_id,
+                    "signature": trimmed,
+                    "seen_count": tag.seen_count,
+                    "bot_id": bot_id,
+                })
+                .to_string(),
+                now_ms,
+            ) {
+                tracing::warn!("failed to record skill_candidate_detected governance event: {err}");
+            }
+            let _ = state
+                .index_db
+                .mark_synaptic_promoted(&tag.insight.id, "workflow_seen>=2", now_ms);
+        }
+    }
+    Some(tag)
+}
+
 fn maybe_promote_tag(state: &Arc<DaemonState>, tag: &SynapticTagRecord, now_ms: i64) {
     if tag.promoted_at.is_some() {
         return;
@@ -97,13 +179,15 @@ fn maybe_promote_tag(state: &Arc<DaemonState>, tag: &SynapticTagRecord, now_ms: 
         .mark_synaptic_promoted(&tag.insight.id, gate, now_ms)
         .unwrap_or(false)
     {
-        let _ = state.core_db.record_governance_event(
+        if let Err(err) = state.core_db.record_governance_event(
             "candidate_created",
             Some(&tag.insight.project_id),
             Some(&tag.insight.id),
             &json!({ "gate": gate, "seen_count": tag.seen_count }).to_string(),
             now_ms,
-        );
+        ) {
+            tracing::warn!("failed to record candidate_created governance event: {err}");
+        }
         state
             .event_bus
             .publish(DaemonNotification::MailboxEvent(MailboxEventNotification {

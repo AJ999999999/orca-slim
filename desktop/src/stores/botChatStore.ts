@@ -1,22 +1,46 @@
 import { create } from 'zustand'
 import {
+  eventBus,
+  TOPIC_WORK_ITEM_CHANGED,
+  TOPIC_WORK_ITEM_PROGRESS,
+} from '../events/eventBus'
+import {
+  botChatAppendMessage,
+  botChatForkThread,
+  botChatImportLegacy,
+  botChatListMessages,
+  botChatListThreads,
+  botChatSearch,
+  botChatTruncateMessages,
   botGetFiles,
   botSaveFile,
   botScheduleList,
   botScheduleRun,
   botScheduleUpsert,
   daemonRpc,
+  questionAnswer,
+  questionList,
+  type BotChatMessageRecord,
   type BotFilesResult,
   type BotScheduleEntry,
+  type WorkItemProgressNotification,
 } from '../rpc'
 import type { ChatTurnItem } from '../types/acp'
-import type { BotId } from '../types/workbench'
+import type { BotId, PendingQuestionRecord } from '../types/workbench'
+import { useWorkspaceStore } from './workspaceStore'
 
 export const GROUP_CHAT_ID = 'group:war-room'
+
+export interface AcpImageAttachment {
+  mime_type: string
+  data: string
+  name?: string
+}
 
 export interface QueuedMessage {
   id: string
   text: string
+  images?: AcpImageAttachment[]
   createdAt: number
 }
 
@@ -24,6 +48,9 @@ export interface BotChatMessage extends ChatTurnItem {
   authorBot?: BotId | 'group' | 'user' | 'system'
   mentions?: string[]
   handoffWorkItemId?: string | null
+  gateId?: string | null
+  outboxId?: string | null
+  meta?: Record<string, unknown> | null
 }
 
 export interface BotChatSearchHit {
@@ -35,44 +62,93 @@ export interface BotChatSearchHit {
   source: 'chat' | 'insight'
 }
 
-const STORAGE_KEY = 'orca.bot.chats.v1'
+export interface LiveBotProgress {
+  workItemId: string
+  ownerBot: BotId
+  phase: string
+  summary: string
+  toolName?: string | null
+  updatedAt: number
+}
 
-interface PersistedBotChats {
-  threads: Record<string, BotChatMessage[]>
+const LEGACY_STORAGE_KEY = 'orca.bot.chats.v1'
+const LEGACY_MIGRATED_KEY = 'orca.bot.chats.migrated.v1'
+const QUEUES_STORAGE_KEY = 'orca.bot.queues.v1'
+
+interface PersistedLegacyBotChats {
+  threads?: Record<string, BotChatMessage[]>
+  queues?: Record<string, QueuedMessage[]>
+  groupMembers?: BotId[]
+}
+
+interface PersistedQueuesAndMembers {
   queues: Record<string, QueuedMessage[]>
   groupMembers: BotId[]
 }
 
-function loadPersisted(): PersistedBotChats {
-  const defaults: PersistedBotChats = {
-    threads: {},
+const DEFAULT_GROUP_MEMBERS: BotId[] = ['lead', 'worker', 'ea']
+const BOT_IDS: BotId[] = ['lead', 'worker', 'ea']
+
+function sanitizeGroupMembers(raw: unknown): BotId[] {
+  if (!Array.isArray(raw)) return DEFAULT_GROUP_MEMBERS
+  const valid = raw.filter((x): x is BotId => typeof x === 'string' && BOT_IDS.includes(x as BotId))
+  return valid.length > 0 ? Array.from(new Set(valid)) : DEFAULT_GROUP_MEMBERS
+}
+
+function loadQueuesAndMembers(): PersistedQueuesAndMembers {
+  const defaults: PersistedQueuesAndMembers = {
     queues: {},
-    groupMembers: ['cos', 'sre', 'cicd', 'triage', 'app', 'etl'],
+    groupMembers: DEFAULT_GROUP_MEMBERS,
   }
   if (typeof window === 'undefined') return defaults
   try {
-    const raw = window.localStorage.getItem(STORAGE_KEY)
+    const raw =
+      window.localStorage.getItem(QUEUES_STORAGE_KEY) ??
+      window.localStorage.getItem(LEGACY_STORAGE_KEY)
     if (!raw) return defaults
-    const parsed = JSON.parse(raw) as Partial<PersistedBotChats>
+    const parsed = JSON.parse(raw) as Partial<PersistedLegacyBotChats>
     return {
-      threads: parsed.threads && typeof parsed.threads === 'object' ? parsed.threads : {},
       queues: parsed.queues && typeof parsed.queues === 'object' ? parsed.queues : {},
-      groupMembers:
-        Array.isArray(parsed.groupMembers) && parsed.groupMembers.length > 0
-          ? parsed.groupMembers
-          : defaults.groupMembers,
+      groupMembers: sanitizeGroupMembers(parsed.groupMembers),
     }
   } catch {
     return defaults
   }
 }
 
-function savePersisted(next: PersistedBotChats): void {
+function saveQueuesAndMembers(next: PersistedQueuesAndMembers): void {
   if (typeof window === 'undefined') return
   try {
-    window.localStorage.setItem(STORAGE_KEY, JSON.stringify(next))
+    // Strip base64 image payloads before writing to localStorage to stay within quota.
+    const sanitizedQueues: Record<string, QueuedMessage[]> = {}
+    for (const [k, list] of Object.entries(next.queues)) {
+      sanitizedQueues[k] = list.map(({ id, text, createdAt }) => ({ id, text, createdAt }))
+    }
+    window.localStorage.setItem(
+      QUEUES_STORAGE_KEY,
+      JSON.stringify({ queues: sanitizedQueues, groupMembers: next.groupMembers }),
+    )
   } catch {
     // Ignore storage quota errors
+  }
+}
+
+function loadLegacyThreadsIfUnmigrated(): {
+  threads: Record<string, BotChatMessage[]>
+  groupMembers: BotId[]
+} | null {
+  if (typeof window === 'undefined') return null
+  try {
+    if (window.localStorage.getItem(LEGACY_MIGRATED_KEY) === '1') return null
+    const raw = window.localStorage.getItem(LEGACY_STORAGE_KEY)
+    if (!raw) return null
+    const parsed = JSON.parse(raw) as Partial<PersistedLegacyBotChats>
+    const threads = parsed.threads && typeof parsed.threads === 'object' ? parsed.threads : {}
+    if (Object.keys(threads).length === 0) return null
+    const groupMembers = sanitizeGroupMembers(parsed.groupMembers)
+    return { threads, groupMembers }
+  } catch {
+    return null
   }
 }
 
@@ -86,7 +162,43 @@ export function extractMentions(text: string): string[] {
   return Array.from(out)
 }
 
-const BOT_IDS: BotId[] = ['cos', 'sre', 'cicd', 'triage', 'app', 'etl']
+/** Sanitizes a project name into a valid daemon `validate_slug` (`^[A-Za-z0-9_-]{1,64}$`). */
+export function sanitizeAppSlug(raw?: string | null): string {
+  if (!raw) return 'fleet'
+  const cleaned = raw
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 64)
+  return cleaned.length > 0 ? cleaned : 'fleet'
+}
+
+function recordToMessage(rec: BotChatMessageRecord): BotChatMessage {
+  const author =
+    rec.author_bot && (isBotId(rec.author_bot) || rec.author_bot === 'user' || rec.author_bot === 'system' || rec.author_bot === 'group')
+      ? (rec.author_bot as BotChatMessage['authorBot'])
+      : rec.role === 'user'
+        ? 'user'
+        : 'system'
+  return {
+    id: rec.id,
+    role: rec.role,
+    turnId: null,
+    epoch: 1,
+    createdAt: rec.created_at,
+    text: rec.text,
+    thinking: '',
+    tools: [],
+    childAgents: [],
+    authorBot: author,
+    mentions: rec.mentions ?? [],
+    handoffWorkItemId: rec.work_item_id ?? null,
+    gateId: rec.gate_id ?? null,
+    outboxId: rec.outbox_id ?? null,
+    meta: rec.meta ?? null,
+  }
+}
 
 interface BotChatState {
   threads: Record<string, BotChatMessage[]>
@@ -94,53 +206,220 @@ interface BotChatState {
   groupMembers: BotId[]
   filesByBot: Partial<Record<BotId, BotFilesResult>>
   schedules: BotScheduleEntry[]
+  pendingQuestions: PendingQuestionRecord[]
+  answeringQuestionIds: Record<string, boolean>
   busyByChat: Record<string, boolean>
+  liveProgressByChat: Record<string, Record<string, LiveBotProgress>>
+  workItemChatMap: Record<string, string>
   searchResults: BotChatSearchHit[]
+  hydrated: boolean
   error: string | null
-  appendMessage: (chatId: string, msg: Omit<BotChatMessage, 'id' | 'createdAt' | 'epoch' | 'turnId' | 'thinking' | 'tools' | 'childAgents'> & { createdAt?: number; turnId?: string | null }) => BotChatMessage
-  editAndResend: (chatId: string, messageId: string, newText: string, onDispatch?: (text: string) => void) => void
+  hydrateFromDaemon: () => Promise<void>
+  loadThreadMessages: (chatId: string) => Promise<void>
+  loadPendingQuestions: () => Promise<void>
+  answerQuestion: (questionId: string, answerText: string) => Promise<boolean>
+  appendMessage: (
+    chatId: string,
+    msg: Omit<
+      BotChatMessage,
+      'id' | 'createdAt' | 'epoch' | 'turnId' | 'thinking' | 'tools' | 'childAgents'
+    > & { createdAt?: number; turnId?: string | null },
+  ) => BotChatMessage
+  editAndResend: (
+    chatId: string,
+    messageId: string,
+    newText: string,
+    onDispatch?: (text: string) => void,
+  ) => void
   rewindToMessage: (chatId: string, messageId: string) => void
   forkFromMessage: (chatId: string, messageId: string) => string
-  enqueueMessage: (chatId: string, text: string) => void
+  enqueueMessage: (chatId: string, text: string, images?: AcpImageAttachment[]) => void
   updateQueuedMessage: (chatId: string, id: string, text: string) => void
   moveQueuedMessage: (chatId: string, id: string, dir: -1 | 1) => void
   removeQueuedMessage: (chatId: string, id: string) => void
   popNextQueuedMessage: (chatId: string) => QueuedMessage | null
   setChatBusy: (chatId: string, busy: boolean) => void
   setGroupMembers: (members: BotId[]) => void
-  dispatchToBot: (chatId: string, targetBot: BotId, text: string, parentWorkItemId?: string | null) => Promise<void>
+  handleWorkItemProgress: (ev: WorkItemProgressNotification) => void
+  handleWorkItemChanged: (workItemId: string, state: string, ownerBot?: string | null) => void
+  dispatchToBot: (
+    chatId: string,
+    targetBot: BotId,
+    text: string,
+    parentWorkItemId?: string | null,
+    options?: {
+      isolateWorktree?: boolean
+      worktreeId?: string | null
+      plannedFiles?: string[]
+      assignedSkills?: string[]
+      roleProfile?: 'readonly-diag' | 'code-builder' | 'data-builder' | 'ci-builder' | 'issue-triage'
+      requireCritic?: boolean
+    },
+  ) => Promise<void>
   loadBotFiles: (botId: BotId) => Promise<void>
   saveBotFile: (botId: BotId, file: 'SOUL.md' | 'MEMORY.md', content: string) => Promise<boolean>
   loadSchedules: () => Promise<void>
-  upsertSchedule: (params: { id?: string; bot_id: BotId; label: string; interval_mins: number; action?: string; enabled?: boolean }) => Promise<void>
+  upsertSchedule: (params: {
+    id?: string
+    bot_id: BotId
+    label: string
+    interval_mins: number
+    action?: string
+    enabled?: boolean
+  }) => Promise<void>
   runScheduleNow: (id: string) => Promise<void>
   searchAll: (query: string) => Promise<void>
   clearError: () => void
 }
 
-const initial = loadPersisted()
-
-function persist(s: BotChatState): void {
-  savePersisted({
-    threads: s.threads,
-    queues: s.queues,
-    groupMembers: s.groupMembers,
-  })
-}
+const initialQueues = loadQueuesAndMembers()
 
 export const useBotChatStore = create<BotChatState>((set, get) => ({
-  threads: initial.threads,
-  queues: initial.queues,
-  groupMembers: initial.groupMembers,
+  threads: {},
+  queues: initialQueues.queues,
+  groupMembers: initialQueues.groupMembers,
   filesByBot: {},
   schedules: [],
+  pendingQuestions: [],
+  answeringQuestionIds: {},
   busyByChat: {},
+  liveProgressByChat: {},
+  workItemChatMap: {},
   searchResults: [],
+  hydrated: false,
   error: null,
 
   clearError: () => set({ error: null }),
 
+  hydrateFromDaemon: async () => {
+    try {
+      const legacy = loadLegacyThreadsIfUnmigrated()
+      if (legacy) {
+        const flat: Parameters<typeof botChatImportLegacy>[0]['messages'] = []
+        for (const [cid, list] of Object.entries(legacy.threads)) {
+          for (const m of list) {
+            flat.push({
+              id: m.id,
+              chat_id: cid,
+              role: m.role,
+              author_bot: m.authorBot ?? null,
+              text: m.text,
+              mentions: m.mentions ?? [],
+              work_item_id: m.handoffWorkItemId ?? null,
+              gate_id: m.gateId ?? null,
+              outbox_id: m.outboxId ?? null,
+              meta: m.meta ?? null,
+              created_at: m.createdAt,
+            })
+          }
+        }
+        if (flat.length > 0) {
+          await botChatImportLegacy({
+            messages: flat,
+            group_members: legacy.groupMembers,
+          })
+        }
+        try {
+          window.localStorage.setItem(LEGACY_MIGRATED_KEY, '1')
+          window.localStorage.removeItem(LEGACY_STORAGE_KEY)
+        } catch {
+          // Ignore storage errors
+        }
+      }
+
+      const threadMeta = await botChatListThreads()
+      const loadedThreads: Record<string, BotChatMessage[]> = { ...get().threads }
+      let nextGroupMembers = get().groupMembers
+
+      for (const t of threadMeta) {
+        if (t.id === GROUP_CHAT_ID && t.members.length > 0) {
+          const valid = t.members.filter(isBotId)
+          if (valid.length > 0) nextGroupMembers = valid
+        }
+        if (!(t.id in loadedThreads)) {
+          loadedThreads[t.id] = []
+        }
+      }
+
+      set({
+        threads: loadedThreads,
+        groupMembers: nextGroupMembers,
+        hydrated: true,
+        error: null,
+      })
+      void get().loadPendingQuestions()
+    } catch {
+      // Daemon may still be starting; bridge reconnect will re-hydrate.
+    }
+  },
+
+  loadPendingQuestions: async () => {
+    try {
+      const pendingQuestions = await questionList({ pending_only: true, limit: 50 })
+      set({ pendingQuestions })
+    } catch {
+      // Ignore transient daemon startup errors
+    }
+  },
+
+  answerQuestion: async (questionId, answerText) => {
+    const trimmed = answerText.trim()
+    if (!trimmed) return false
+    set((s) => ({
+      answeringQuestionIds: { ...s.answeringQuestionIds, [questionId]: true },
+      error: null,
+    }))
+    try {
+      const res = await questionAnswer(questionId, trimmed)
+      set((s) => {
+        const nextAnswering = { ...s.answeringQuestionIds }
+        delete nextAnswering[questionId]
+        return {
+          answeringQuestionIds: nextAnswering,
+          pendingQuestions: s.pendingQuestions.filter((q) => q.id !== questionId),
+        }
+      })
+      const targetChat =
+        res.question.chat_id ??
+        (isBotId(res.question.owner_bot) ? `bot:${res.question.owner_bot}` : null)
+      if (targetChat) {
+        void get().loadThreadMessages(targetChat)
+      }
+      return true
+    } catch (err) {
+      set((s) => {
+        const nextAnswering = { ...s.answeringQuestionIds }
+        delete nextAnswering[questionId]
+        return {
+          answeringQuestionIds: nextAnswering,
+          error: err instanceof Error ? err.message : String(err),
+        }
+      })
+      return false
+    }
+  },
+
+  loadThreadMessages: async (chatId) => {
+    try {
+      const recs = await botChatListMessages(chatId, 500)
+      const mapped = recs.map(recordToMessage)
+      set((s) => {
+        const nextMap = { ...s.workItemChatMap }
+        for (const m of mapped) {
+          if (m.handoffWorkItemId) nextMap[m.handoffWorkItemId] = chatId
+        }
+        return {
+          threads: { ...s.threads, [chatId]: mapped },
+          workItemChatMap: nextMap,
+        }
+      })
+    } catch {
+      // Keep current optimistic state when offline.
+    }
+  },
+
   appendMessage: (chatId, partial) => {
+    const mentions = partial.mentions ?? extractMentions(partial.text)
     const msg: BotChatMessage = {
       id: `bm-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
       role: partial.role,
@@ -152,47 +431,77 @@ export const useBotChatStore = create<BotChatState>((set, get) => ({
       tools: [],
       childAgents: [],
       authorBot: partial.authorBot,
-      mentions: partial.mentions ?? extractMentions(partial.text),
+      mentions,
       handoffWorkItemId: partial.handoffWorkItemId ?? null,
+      gateId: partial.gateId ?? null,
+      outboxId: partial.outboxId ?? null,
+      meta: partial.meta ?? null,
     }
     set((s) => {
-      const next = {
-        ...s,
+      const nextMap = msg.handoffWorkItemId
+        ? { ...s.workItemChatMap, [msg.handoffWorkItemId]: chatId }
+        : s.workItemChatMap
+      return {
         threads: {
           ...s.threads,
           [chatId]: [...(s.threads[chatId] ?? []), msg],
         },
+        workItemChatMap: nextMap,
       }
-      persist(next)
-      return { threads: next.threads }
     })
+    void botChatAppendMessage({
+      id: msg.id,
+      chat_id: chatId,
+      role: msg.role,
+      author_bot: msg.authorBot ?? null,
+      text: msg.text,
+      mentions: msg.mentions,
+      work_item_id: msg.handoffWorkItemId ?? null,
+      gate_id: msg.gateId ?? null,
+      outbox_id: msg.outboxId ?? null,
+      meta: msg.meta ?? null,
+      created_at: msg.createdAt,
+    }).catch(() => {})
     return msg
   },
 
   editAndResend: (chatId, messageId, newText, onDispatch) => {
     const trimmed = newText.trim()
     if (!trimmed) return
+    const updated: BotChatMessage = {
+      id: `bm-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+      role: 'user',
+      turnId: null,
+      epoch: 1,
+      createdAt: Date.now(),
+      text: trimmed,
+      thinking: '',
+      tools: [],
+      childAgents: [],
+      authorBot: 'user',
+      mentions: extractMentions(trimmed),
+    }
     set((s) => {
       const list = s.threads[chatId] ?? []
       const idx = list.findIndex((m) => m.id === messageId)
       const truncated = idx >= 0 ? list.slice(0, idx) : list
-      const updated: BotChatMessage = {
-        id: `bm-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
-        role: 'user',
-        turnId: null,
-        epoch: 1,
-        createdAt: Date.now(),
-        text: trimmed,
-        thinking: '',
-        tools: [],
-        childAgents: [],
-        authorBot: 'user',
-        mentions: extractMentions(trimmed),
+      return {
+        threads: { ...s.threads, [chatId]: [...truncated, updated] },
       }
-      const nextThreads = { ...s.threads, [chatId]: [...truncated, updated] }
-      persist({ ...s, threads: nextThreads })
-      return { threads: nextThreads }
     })
+    void botChatTruncateMessages(chatId, messageId, false)
+      .then(() =>
+        botChatAppendMessage({
+          id: updated.id,
+          chat_id: chatId,
+          role: 'user',
+          author_bot: 'user',
+          text: updated.text,
+          mentions: updated.mentions,
+          created_at: updated.createdAt,
+        }),
+      )
+      .catch(() => {})
     onDispatch?.(trimmed)
   },
 
@@ -201,10 +510,11 @@ export const useBotChatStore = create<BotChatState>((set, get) => ({
       const list = s.threads[chatId] ?? []
       const idx = list.findIndex((m) => m.id === messageId)
       if (idx < 0) return s
-      const nextThreads = { ...s.threads, [chatId]: list.slice(0, idx + 1) }
-      persist({ ...s, threads: nextThreads })
-      return { threads: nextThreads }
+      return {
+        threads: { ...s.threads, [chatId]: list.slice(0, idx + 1) },
+      }
     })
+    void botChatTruncateMessages(chatId, messageId, true).catch(() => {})
   },
 
   forkFromMessage: (chatId, messageId) => {
@@ -224,20 +534,25 @@ export const useBotChatStore = create<BotChatState>((set, get) => ({
       childAgents: [],
       authorBot: 'system',
     }
-    set((s) => {
-      const nextThreads = { ...s.threads, [forkId]: [...slice, notice] }
-      persist({ ...s, threads: nextThreads })
-      return { threads: nextThreads }
-    })
+    set((s) => ({
+      threads: { ...s.threads, [forkId]: [...slice, notice] },
+    }))
+    void botChatForkThread({
+      source_chat_id: chatId,
+      through_message_id: messageId,
+      new_chat_id: forkId,
+    }).catch(() => {})
     return forkId
   },
 
-  enqueueMessage: (chatId, text) => {
+  enqueueMessage: (chatId, text, images) => {
     const trimmed = text.trim()
-    if (!trimmed) return
+    const validImages = Array.isArray(images) && images.length > 0 ? images : undefined
+    if (!trimmed && !validImages) return
     const item: QueuedMessage = {
       id: `q-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
       text: trimmed,
+      ...(validImages ? { images: validImages } : {}),
       createdAt: Date.now(),
     }
     set((s) => {
@@ -245,7 +560,7 @@ export const useBotChatStore = create<BotChatState>((set, get) => ({
         ...s.queues,
         [chatId]: [...(s.queues[chatId] ?? []), item],
       }
-      persist({ ...s, queues: nextQueues })
+      saveQueuesAndMembers({ queues: nextQueues, groupMembers: s.groupMembers })
       return { queues: nextQueues }
     })
   },
@@ -258,7 +573,7 @@ export const useBotChatStore = create<BotChatState>((set, get) => ({
         ...s.queues,
         [chatId]: (s.queues[chatId] ?? []).map((q) => (q.id === id ? { ...q, text: trimmed } : q)),
       }
-      persist({ ...s, queues: nextQueues })
+      saveQueuesAndMembers({ queues: nextQueues, groupMembers: s.groupMembers })
       return { queues: nextQueues }
     })
   },
@@ -273,7 +588,7 @@ export const useBotChatStore = create<BotChatState>((set, get) => ({
       list[idx] = list[target]
       list[target] = tmp
       const nextQueues = { ...s.queues, [chatId]: list }
-      persist({ ...s, queues: nextQueues })
+      saveQueuesAndMembers({ queues: nextQueues, groupMembers: s.groupMembers })
       return { queues: nextQueues }
     })
   },
@@ -284,7 +599,7 @@ export const useBotChatStore = create<BotChatState>((set, get) => ({
         ...s.queues,
         [chatId]: (s.queues[chatId] ?? []).filter((q) => q.id !== id),
       }
-      persist({ ...s, queues: nextQueues })
+      saveQueuesAndMembers({ queues: nextQueues, groupMembers: s.groupMembers })
       return { queues: nextQueues }
     })
   },
@@ -295,7 +610,7 @@ export const useBotChatStore = create<BotChatState>((set, get) => ({
     const [first, ...rest] = list
     set((s) => {
       const nextQueues = { ...s.queues, [chatId]: rest }
-      persist({ ...s, queues: nextQueues })
+      saveQueuesAndMembers({ queues: nextQueues, groupMembers: s.groupMembers })
       return { queues: nextQueues }
     })
     return first
@@ -306,41 +621,152 @@ export const useBotChatStore = create<BotChatState>((set, get) => ({
 
   setGroupMembers: (members) => {
     set((s) => {
-      const next = { ...s, groupMembers: members }
-      persist(next)
+      saveQueuesAndMembers({ queues: s.queues, groupMembers: members })
       return { groupMembers: members }
     })
   },
 
-  dispatchToBot: async (chatId, targetBot, text, parentWorkItemId) => {
+  handleWorkItemProgress: (ev) => {
+    const chatId = ev.chat_id || get().workItemChatMap[ev.work_item_id]
+    if (!chatId) return
+    const terminal = ev.phase === 'review_ready' || ev.phase === 'failed'
+    set((s) => {
+      const currentForChat = { ...(s.liveProgressByChat[chatId] ?? {}) }
+      if (terminal) {
+        delete currentForChat[ev.work_item_id]
+      } else {
+        currentForChat[ev.work_item_id] = {
+          workItemId: ev.work_item_id,
+          ownerBot: ev.owner_bot,
+          phase: ev.phase,
+          summary: ev.summary,
+          toolName: ev.tool_name ?? null,
+          updatedAt: ev.timestamp,
+        }
+      }
+      const nextProgress = { ...s.liveProgressByChat }
+      const remainingCount = Object.keys(currentForChat).length
+      if (remainingCount === 0) {
+        delete nextProgress[chatId]
+      } else {
+        nextProgress[chatId] = currentForChat
+      }
+      return {
+        liveProgressByChat: nextProgress,
+        busyByChat: { ...s.busyByChat, [chatId]: remainingCount > 0 },
+        workItemChatMap: { ...s.workItemChatMap, [ev.work_item_id]: chatId },
+      }
+    })
+  },
+
+  handleWorkItemChanged: (workItemId, state, ownerBot) => {
+    if (state === 'waiting_for_answer' || state === 'queued') {
+      void get().loadPendingQuestions()
+    }
+    const chatId =
+      get().workItemChatMap[workItemId] ??
+      (ownerBot && isBotId(ownerBot) ? `bot:${ownerBot}` : undefined)
+    if (!chatId) return
+    const isSettled =
+      state === 'review_ready' ||
+      state === 'failed' ||
+      state === 'decided' ||
+      state === 'distilled' ||
+      state === 'waiting_for_answer'
+    if (isSettled) {
+      set((s) => {
+        const currentForChat = { ...(s.liveProgressByChat[chatId] ?? {}) }
+        delete currentForChat[workItemId]
+        const nextProgress = { ...s.liveProgressByChat }
+        const remainingCount = Object.keys(currentForChat).length
+        if (remainingCount === 0) {
+          delete nextProgress[chatId]
+        } else {
+          nextProgress[chatId] = currentForChat
+        }
+        return {
+          liveProgressByChat: nextProgress,
+          busyByChat: { ...s.busyByChat, [chatId]: remainingCount > 0 },
+        }
+      })
+      void get().loadThreadMessages(chatId)
+    }
+  },
+
+  dispatchToBot: async (chatId, targetBot, text, parentWorkItemId, options) => {
     get().setChatBusy(chatId, true)
+    const ws = useWorkspaceStore.getState()
+    const activeProject = ws.projects.find((p) => p.id === ws.activeProjectId) ?? null
+    const appId = sanitizeAppSlug(activeProject?.name)
+    const targetWorktreeId =
+      options?.worktreeId !== undefined ? options.worktreeId : ws.activeWorktreeId
+    const isolateWorktree =
+      options?.isolateWorktree !== undefined ? options.isolateWorktree : true
     try {
       const res = await daemonRpc<{ id?: string; state?: string }>('work_item.enqueue', {
-        app_id: 'fleet',
-        app_kind: targetBot === 'etl' ? 'etl' : 'service',
+        app_id: appId,
+        app_kind: options?.roleProfile === 'data-builder' ? 'etl' : 'service',
         owner_bot: targetBot,
         dedupe_key: `chat:${chatId}:${targetBot}:${Date.now()}`,
         title: text.slice(0, 120),
-        lane: targetBot === 'sre' || targetBot === 'triage' ? 'ops' : 'campaign',
-        payload: { source: 'bot_chat', chat_id: chatId, prompt: text },
+        lane:
+          targetBot === 'ea' ||
+          options?.roleProfile === 'readonly-diag' ||
+          options?.roleProfile === 'issue-triage'
+            ? 'ops'
+            : 'campaign',
+        payload: {
+          source: 'bot_chat',
+          chat_id: chatId,
+          prompt: text,
+          isolate_worktree: isolateWorktree,
+          ...(ws.activeProjectId ? { project_id: ws.activeProjectId } : {}),
+          ...(targetWorktreeId ? { worktree_id: targetWorktreeId } : {}),
+          ...(options?.plannedFiles && options.plannedFiles.length > 0
+            ? { planned_files: options.plannedFiles }
+            : {}),
+          ...(options?.assignedSkills && options.assignedSkills.length > 0
+            ? { assigned_skills: options.assignedSkills.slice(0, 3) }
+            : {}),
+          ...(options?.roleProfile ? { role_profile: options.roleProfile } : {}),
+          ...(options?.requireCritic ? { require_critic: true } : {}),
+        },
         ...(parentWorkItemId ? { parent_work_item_id: parentWorkItemId } : {}),
       })
+      const wiId = res.id ?? null
+      if (wiId) {
+        set((s) => ({
+          workItemChatMap: { ...s.workItemChatMap, [wiId]: chatId },
+          liveProgressByChat: {
+            ...s.liveProgressByChat,
+            [chatId]: {
+              ...(s.liveProgressByChat[chatId] ?? {}),
+              [wiId]: {
+                workItemId: wiId,
+                ownerBot: targetBot,
+                phase: 'queued',
+                summary: `Queued @${targetBot} on ${appId}`,
+                updatedAt: Date.now(),
+              },
+            },
+          },
+        }))
+      }
       get().appendMessage(chatId, {
-        role: 'assistant',
+        role: 'system',
         authorBot: targetBot,
-        handoffWorkItemId: res.id ?? null,
-        text: `Queued for **@${targetBot}** as \`${res.id ?? 'work-item'}\` (state: \`${res.state ?? 'queued'}\`).\n\nI will run with \`@${targetBot}\`'s \`SOUL.md\`, \`MEMORY.md\`, pinned model policy, and mandatory Critic gate.`,
+        handoffWorkItemId: wiId,
+        text: `Dispatched to **@${targetBot}** (\`${wiId ?? 'work-item'}\` · app \`${appId}\`). Live progress and review card will stream here.`,
       })
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err)
+      get().setChatBusy(chatId, false)
       get().appendMessage(chatId, {
         role: 'system',
         authorBot: 'system',
         text: `Dispatch to @${targetBot} note: ${msg}`,
       })
       set({ error: msg })
-    } finally {
-      get().setChatBusy(chatId, false)
     }
   },
 
@@ -398,18 +824,32 @@ export const useBotChatStore = create<BotChatState>((set, get) => ({
       return
     }
     const hits: BotChatSearchHit[] = []
-    const { threads } = get()
-    for (const [chatId, msgs] of Object.entries(threads)) {
-      for (const m of msgs) {
-        if (m.text.toLowerCase().includes(q)) {
-          hits.push({
-            chatId,
-            label: chatId.startsWith('bot:') ? `@${chatId.slice(4)}` : chatId,
-            role: m.role,
-            snippet: m.text.slice(0, 140),
-            timestamp: m.createdAt,
-            source: 'chat',
-          })
+    try {
+      const dbHits = await botChatSearch(query, 30)
+      for (const m of dbHits) {
+        hits.push({
+          chatId: m.chat_id,
+          label: m.chat_id.startsWith('bot:') ? `@${m.chat_id.slice(4)}` : m.chat_id,
+          role: m.role,
+          snippet: m.text.slice(0, 140),
+          timestamp: m.created_at,
+          source: 'chat',
+        })
+      }
+    } catch {
+      const { threads } = get()
+      for (const [chatId, msgs] of Object.entries(threads)) {
+        for (const m of msgs) {
+          if (m.text.toLowerCase().includes(q)) {
+            hits.push({
+              chatId,
+              label: chatId.startsWith('bot:') ? `@${chatId.slice(4)}` : chatId,
+              role: m.role,
+              snippet: m.text.slice(0, 140),
+              timestamp: m.createdAt,
+              source: 'chat',
+            })
+          }
         }
       }
     }
@@ -437,4 +877,24 @@ export const useBotChatStore = create<BotChatState>((set, get) => ({
 
 export function isBotId(id: string): id is BotId {
   return BOT_IDS.includes(id as BotId)
+}
+
+export function initBotChatEventSync(): () => void {
+  void useBotChatStore.getState().hydrateFromDaemon()
+  const unsubProgress = eventBus.subscribe(TOPIC_WORK_ITEM_PROGRESS, (ev) => {
+    useBotChatStore.getState().handleWorkItemProgress(ev)
+  })
+  const unsubChanged = eventBus.subscribe(TOPIC_WORK_ITEM_CHANGED, (ev) => {
+    useBotChatStore.getState().handleWorkItemChanged(ev.work_item_id, ev.state, ev.owner_bot)
+  })
+  const unsubBridge = eventBus.subscribe('bridge.status', (ev) => {
+    if (ev.state === 'connected') {
+      void useBotChatStore.getState().hydrateFromDaemon()
+    }
+  })
+  return () => {
+    unsubProgress()
+    unsubChanged()
+    unsubBridge()
+  }
 }

@@ -382,6 +382,7 @@ export type NotificationTopic =
   | 'fs.changed'
   | 'mailbox.event'
   | 'work_item.changed'
+  | 'work_item.progress'
   | 'scheduler.state'
 
 export interface SubscriptionFilters {
@@ -467,6 +468,16 @@ export interface WorkItemChangedNotification {
   state: WorkItemState
 }
 
+export interface WorkItemProgressNotification {
+  work_item_id: string
+  chat_id?: string | null
+  owner_bot: BotId
+  phase: string
+  summary: string
+  tool_name?: string | null
+  timestamp: number
+}
+
 export interface SchedulerStateNotification {
   active_agents: number
   review_wip: number
@@ -541,6 +552,7 @@ export type DaemonNotification =
   | { method: 'fs.changed'; params: FsChangedNotification }
   | { method: 'mailbox.event'; params: MailboxEventNotification }
   | { method: 'work_item.changed'; params: WorkItemChangedNotification }
+  | { method: 'work_item.progress'; params: WorkItemProgressNotification }
   | { method: 'scheduler.state'; params: SchedulerStateNotification }
 
 export interface DialogFilter {
@@ -594,8 +606,8 @@ export interface VerdictSubmitResult {
 export interface ReviewPackResult {
   gate: DecisionGate
   work_item: WorkItem
-  html: string
-  sha256: string
+  html: string | null
+  sha256: string | null
 }
 
 export const workItemList = (
@@ -625,6 +637,27 @@ export const reviewGetPack = (gate_id: string) =>
 
 export const verdictSubmit = (params: VerdictSubmitParams) =>
   daemonRpc<VerdictSubmitResult>('verdict.submit', { ...params })
+
+export interface BatchApproveEligibleGate {
+  gate_id: string
+  work_item_id: string
+  app_id: string
+  app_tier: string
+  title: string
+}
+
+export interface BatchApproveResult {
+  dry_run: boolean
+  eligible: BatchApproveEligibleGate[]
+  approved: string[]
+  skipped: Array<{ gate_id: string; reason: string }>
+}
+
+export const verdictBatchApprove = (params: {
+  gate_ids?: string[]
+  dry_run?: boolean
+  note?: string
+} = {}) => daemonRpc<BatchApproveResult>('verdict.batch_approve', params)
 
 export const botList = () => daemonRpc<BotSummary[]>('bot.list', {})
 
@@ -786,6 +819,146 @@ export const workItemEscapeHatch = (params: {
   work_item_id: string
   fresh_brief?: string
 }) => daemonRpc<WorkItem>('work_item.escape_hatch', params)
+
+export interface BotChatThreadRecord {
+  id: string
+  kind: 'bot' | 'group' | 'fork'
+  title?: string | null
+  members: string[]
+  message_count: number
+  updated_at: number
+}
+
+export interface BotChatMessageRecord {
+  id: string
+  chat_id: string
+  role: 'user' | 'assistant' | 'system'
+  author_bot?: string | null
+  text: string
+  mentions: string[]
+  work_item_id?: string | null
+  gate_id?: string | null
+  outbox_id?: string | null
+  meta?: Record<string, unknown> | null
+  created_at: number
+}
+
+export const botChatListThreads = () =>
+  daemonRpc<BotChatThreadRecord[]>('bot_chat.list_threads', {})
+
+export const botChatListMessages = (chat_id: string, limit = 500) =>
+  daemonRpc<BotChatMessageRecord[]>('bot_chat.list_messages', { chat_id, limit })
+
+export const botChatAppendMessage = (params: {
+  id?: string
+  chat_id: string
+  role: 'user' | 'assistant' | 'system'
+  author_bot?: string | null
+  text: string
+  mentions?: string[]
+  work_item_id?: string | null
+  gate_id?: string | null
+  outbox_id?: string | null
+  meta?: Record<string, unknown> | null
+  created_at?: number
+}) => daemonRpc<BotChatMessageRecord>('bot_chat.append_message', params)
+
+export const botChatTruncateMessages = (
+  chat_id: string,
+  anchor_message_id: string,
+  keep_anchor = true,
+) =>
+  daemonRpc<{ deleted: number }>('bot_chat.truncate_messages', {
+    chat_id,
+    anchor_message_id,
+    keep_anchor,
+  })
+
+export const botChatForkThread = (params: {
+  source_chat_id: string
+  through_message_id: string
+  new_chat_id?: string
+}) =>
+  daemonRpc<{ chat_id: string; messages: BotChatMessageRecord[] }>('bot_chat.fork_thread', params)
+
+export const botChatImportLegacy = (params: {
+  messages: Array<{
+    id?: string
+    chat_id: string
+    role: 'user' | 'assistant' | 'system'
+    author_bot?: string | null
+    text: string
+    mentions?: string[]
+    work_item_id?: string | null
+    gate_id?: string | null
+    outbox_id?: string | null
+    meta?: Record<string, unknown> | null
+    created_at?: number
+  }>
+  group_members?: string[]
+}) => daemonRpc<{ imported: number }>('bot_chat.import_legacy', params)
+
+export const botChatSearch = (query: string, limit = 30) =>
+  daemonRpc<BotChatMessageRecord[]>('bot_chat.search', { query, limit })
+
+export const questionList = (
+  params: {
+    pending_only?: boolean
+    work_item_id?: string
+    owner_bot?: BotId
+    limit?: number
+  } = {},
+) =>
+  daemonRpc<import('./types/workbench').PendingQuestionRecord[]>('question.list', {
+    pending_only: true,
+    ...params,
+  })
+
+export const questionAnswer = (question_id: string, answer: string, answered_by = 'human') =>
+  daemonRpc<{
+    question: import('./types/workbench').PendingQuestionRecord
+    work_item: WorkItem
+  }>('question.answer', { question_id, answer, answered_by })
+
+export const skillSync = () =>
+  daemonRpc<{ synced_count: number; skills: import('./types/workbench').SkillRecord[] }>(
+    'skill.sync',
+    {},
+  )
+
+export const skillList = (
+  params: { status?: string; refresh?: boolean; limit?: number } = {},
+) => daemonRpc<import('./types/workbench').SkillRecord[]>('skill.list', params)
+
+export const skillLoad = (skill_id: string, include_retired = true) =>
+  daemonRpc<{
+    skill: import('./types/workbench').SkillRecord
+    body_fenced: string
+    body_raw: string
+  }>('skill.load', { skill_id, include_retired })
+
+export const skillSetStatus = (
+  skill_id: string,
+  status: 'active' | 'candidate' | 'retired',
+  manual_override?: boolean,
+) =>
+  daemonRpc<import('./types/workbench').SkillRecord>('skill.set_status', {
+    skill_id,
+    status,
+    ...(manual_override !== undefined ? { manual_override } : {}),
+  })
+
+export const skillHealth = (stale_days = 60) =>
+  daemonRpc<{ alerts: import('./types/workbench').SkillHealthAlert[]; stale_days: number }>(
+    'skill.health',
+    { stale_days },
+  )
+
+export const cleanupBotWorktrees = (params: { dry_run?: boolean; min_age_hours?: number } = {}) =>
+  daemonRpc<import('./types/workbench').BotWorktreeCleanupResult>(
+    'worktree.cleanup_bot_worktrees',
+    params,
+  )
 
 export async function pickDirectory(opts?: {
   title?: string

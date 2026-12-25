@@ -1,5 +1,6 @@
 mod eval_cmds;
 mod git_cmds;
+mod mcp_serve;
 mod phase4_cmds;
 mod stream;
 
@@ -104,6 +105,21 @@ enum Commands {
     CleanupAudit {
         #[arg(long, default_value = ".")]
         root: std::path::PathBuf,
+    },
+    /// Run the built-in `orca-work` stdio MCP server bridge to orca-daemon.
+    McpServe {
+        #[arg(long)]
+        work_item_id: Option<String>,
+        #[arg(long)]
+        bot_id: Option<String>,
+        #[arg(long)]
+        turn_token: Option<String>,
+        /// Restrict advertised and callable MCP tools to read-only tools (used for Critic turns).
+        #[arg(long, default_value_t = false)]
+        read_only: bool,
+        /// Peer consult hop depth propagated by daemon (max 2).
+        #[arg(long, default_value_t = 0)]
+        hop_depth: u32,
     },
 }
 
@@ -316,8 +332,31 @@ async fn main() -> Result<()> {
         return Ok(());
     }
 
+    if let Commands::McpServe {
+        work_item_id,
+        bot_id,
+        turn_token,
+        read_only,
+        hop_depth,
+    } = cli.command
+    {
+        return mcp_serve::serve_mcp_stdio(
+            endpoint,
+            mcp_serve::McpServeContext {
+                work_item_id,
+                bot_id,
+                turn_token,
+                read_only,
+                hop_depth,
+            },
+        )
+        .await;
+    }
+
     let (method, params) = match cli.command {
-        Commands::Stream { .. } | Commands::CleanupAudit { .. } => unreachable!(),
+        Commands::Stream { .. } | Commands::CleanupAudit { .. } | Commands::McpServe { .. } => {
+            unreachable!()
+        }
         Commands::ChaosDrill => ("governance.chaos_drill", json!({})),
         Commands::Git { action } => git_action_to_rpc(action),
         Commands::Hooks { action } => hooks_action_to_rpc(action),

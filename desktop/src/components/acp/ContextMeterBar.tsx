@@ -69,7 +69,7 @@ export function ContextMeterBar({
         </div>
       </div>
 
-      <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+      <div style={{ display: 'flex', alignItems: 'center', gap: 'var(--space-1-5)', flexWrap: 'wrap' }}>
         <span className="acp-pill">Epoch {compaction.contextEpoch}</span>
 
         {cacheHitPct !== null && (

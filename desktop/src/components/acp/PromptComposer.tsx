@@ -26,7 +26,9 @@ import {
   Trash2,
   X,
 } from 'lucide-react'
-import type { QueuedMessage } from '../../stores/botChatStore'
+import type { AcpImageAttachment, QueuedMessage } from '../../stores/botChatStore'
+
+export type { AcpImageAttachment }
 
 export interface MentionItem {
   id: string
@@ -47,21 +49,19 @@ export interface ComposerAttachment {
   mime: string
   size: number
   previewUrl?: string
+  base64Data?: string
+  loading?: boolean
 }
 
 const DEFAULT_MENTIONS: MentionItem[] = [
-  { id: 'cos', label: 'cos', kind: 'bot', detail: 'Chief of Staff · orchestrate & route' },
-  { id: 'sre', label: 'sre', kind: 'bot', detail: 'OpenShift prod diagnostics (read-only)' },
-  { id: 'cicd', label: 'cicd', kind: 'bot', detail: 'GitLab CI/CD pipelines & CVEs' },
-  { id: 'triage', label: 'triage', kind: 'bot', detail: 'Jira queue triage (50 apps)' },
-  { id: 'app', label: 'app', kind: 'bot', detail: 'Web & microservice implementation' },
-  { id: 'etl', label: 'etl', kind: 'bot', detail: 'Python ETL pipelines & data quality' },
-  { id: 'build', label: 'build', kind: 'skill', detail: 'Multi-file feature & verified fix' },
-  { id: 'critic', label: 'critic', kind: 'skill', detail: '5-lens independent review' },
-  { id: 'investigate', label: 'investigate', kind: 'skill', detail: 'Read-only root cause forensics' },
-  { id: 'spec', label: 'spec', kind: 'skill', detail: 'Scope & contract specification' },
-  { id: 'deploy', label: 'deploy', kind: 'skill', detail: 'CI/CD & OpenShift parity' },
-  { id: 'mr', label: 'mr', kind: 'skill', detail: 'GitLab MR review & triage' },
+  { id: 'lead', label: 'lead', kind: 'bot', detail: 'Team Lead · architect, dispatch & overrule' },
+  { id: 'worker', label: 'worker', kind: 'bot', detail: 'Universal Worker · dynamic runtime skills' },
+  { id: 'ea', label: 'ea', kind: 'bot', detail: 'Executive Assistant · hygiene & briefings (ro)' },
+  { id: 'app-engineering', label: 'app-engineering', kind: 'skill', detail: 'Web, API & SQL engineering' },
+  { id: 'etl-data-pipeline', label: 'etl-data-pipeline', kind: 'skill', detail: 'Python/SQL ETL & idempotency' },
+  { id: 'sre-diagnostics', label: 'sre-diagnostics', kind: 'skill', detail: 'OpenShift read-only diagnostics' },
+  { id: 'cicd-pipeline', label: 'cicd-pipeline', kind: 'skill', detail: 'CI/CD triage & release gates' },
+  { id: 'issue-triage', label: 'issue-triage', kind: 'skill', detail: 'Ticket classification & intake' },
   { id: 'ui-review-pack', label: 'ui-review-pack', kind: 'skill', detail: 'Before/after slider HTML pack' },
   { id: 'etl-review-pack', label: 'etl-review-pack', kind: 'skill', detail: 'Schema & row/null diff HTML pack' },
   { id: 'api-review-pack', label: 'api-review-pack', kind: 'skill', detail: 'OpenAPI & SQL delta HTML pack' },
@@ -77,6 +77,7 @@ const DEFAULT_SLASH_COMMANDS: SlashCommandItem[] = [
   { id: 'inbox', label: '/inbox', detail: 'Open DecisionGate Inbox' },
   { id: 'bots', label: '/bots', detail: 'Open Bots & Scorecard panel' },
   { id: 'warroom', label: '/warroom', detail: 'Open Multi-Bot War Room' },
+  { id: 'split', label: '/split', detail: 'Toggle War Room side-by-side split pane' },
   { id: 'clear', label: '/clear', detail: 'Clear current composer draft' },
 ]
 
@@ -104,10 +105,11 @@ interface Props {
   promptInFlight: boolean
   draftKey?: string
   placeholder?: string
+  allowImages?: boolean
   mentionItems?: MentionItem[]
   queuedMessages?: QueuedMessage[]
-  onSend: (text: string) => void
-  onQueue?: (text: string) => void
+  onSend: (text: string, images?: AcpImageAttachment[]) => void
+  onQueue?: (text: string, images?: AcpImageAttachment[]) => void
   onCancel: () => void
   onSlashCommand?: (commandId: string) => boolean
   onEditQueued?: (id: string, text: string) => void
@@ -139,6 +141,7 @@ export function PromptComposer({
   promptInFlight,
   draftKey,
   placeholder = 'Message, @mention, /command, or paste screenshot...',
+  allowImages = true,
   mentionItems,
   queuedMessages = [],
   onSend,
@@ -157,6 +160,7 @@ export function PromptComposer({
 }: Props) {
   const [text, setText] = useState(() => loadDraft(draftKey))
   const [attachments, setAttachments] = useState<ComposerAttachment[]>([])
+  const [attachWarning, setAttachWarning] = useState<string | null>(null)
   const [mentionQuery, setMentionQuery] = useState<string | null>(null)
   const [mentionIdx, setMentionIdx] = useState(0)
   const [slashQuery, setSlashQuery] = useState<string | null>(null)
@@ -166,6 +170,17 @@ export function PromptComposer({
   const textareaRef = useRef<HTMLTextAreaElement | null>(null)
   const fileInputRef = useRef<HTMLInputElement | null>(null)
   const lastSnippetNonceRef = useRef<number>(0)
+  const attachmentsRef = useRef<ComposerAttachment[]>([])
+
+  const revokePreviewUrls = (list: ComposerAttachment[]) => {
+    for (const a of list) {
+      if (a.previewUrl) URL.revokeObjectURL(a.previewUrl)
+    }
+  }
+
+  useEffect(() => {
+    attachmentsRef.current = attachments
+  }, [attachments])
 
   useEffect(() => {
     setText(loadDraft(draftKey))
@@ -197,11 +212,8 @@ export function PromptComposer({
 
   useEffect(() => {
     return () => {
-      for (const a of attachments) {
-        if (a.previewUrl) URL.revokeObjectURL(a.previewUrl)
-      }
+      revokePreviewUrls(attachmentsRef.current)
     }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
 
   const allMentions = useMemo(() => {
@@ -267,7 +279,9 @@ export function PromptComposer({
     setSlashQuery(null)
     if (cmd.id === 'clear') {
       setText('')
+      revokePreviewUrls(attachmentsRef.current)
       setAttachments([])
+      setAttachWarning(null)
       return
     }
     if (onSlashCommand?.(cmd.id)) {
@@ -278,19 +292,70 @@ export function PromptComposer({
     requestAnimationFrame(() => textareaRef.current?.focus())
   }
 
+  const MAX_IMAGE_BYTES = 8 * 1024 * 1024
+
   const addFiles = (files: FileList | File[]) => {
     const next: ComposerAttachment[] = []
+    const warnings: string[] = []
     for (const file of Array.from(files)) {
       const isImage = file.type.startsWith('image/')
+      if (isImage && !allowImages) {
+        warnings.push(
+          `Image "${file.name || 'screenshot.png'}" skipped: image attachments are supported in Build sessions, not background bot dispatch.`,
+        )
+        continue
+      }
+      if (isImage && file.size > MAX_IMAGE_BYTES) {
+        warnings.push(
+          `Image "${file.name || 'screenshot.png'}" (${formatBytes(file.size)}) exceeds the 8 MB limit and was not attached.`,
+        )
+        continue
+      }
+      const id = `att-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`
       next.push({
-        id: `att-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        id,
         name: file.name || (isImage ? 'screenshot.png' : 'attachment'),
         mime: file.type || 'application/octet-stream',
         size: file.size,
         previewUrl: isImage ? URL.createObjectURL(file) : undefined,
+        loading: isImage,
+      })
+      if (isImage) {
+        const reader = new FileReader()
+        reader.onload = () => {
+          const raw = typeof reader.result === 'string' ? reader.result : ''
+          const comma = raw.indexOf(',')
+          const b64 = comma >= 0 ? raw.slice(comma + 1) : ''
+          setAttachments((prev) =>
+            prev.map((a) =>
+              a.id === id ? { ...a, base64Data: b64 || undefined, loading: false } : a,
+            ),
+          )
+        }
+        reader.onerror = () => {
+          setAttachments((prev) =>
+            prev.map((a) => (a.id === id ? { ...a, loading: false } : a)),
+          )
+        }
+        reader.readAsDataURL(file)
+      }
+    }
+    if (warnings.length > 0) {
+      setAttachWarning(warnings.join(' '))
+    } else if (next.length > 0) {
+      setAttachWarning(null)
+    }
+    if (next.length > 0) {
+      setAttachments((prev) => {
+        const combined = [...prev, ...next]
+        if (combined.length > 6) {
+          revokePreviewUrls(combined.slice(6))
+          setAttachWarning('At most 6 attachments are allowed per message; extra files were dropped.')
+          return combined.slice(0, 6)
+        }
+        return combined
       })
     }
-    if (next.length > 0) setAttachments((prev) => [...prev, ...next].slice(0, 8))
   }
 
   const removeAttachment = (id: string) => {
@@ -312,11 +377,15 @@ export function PromptComposer({
   const submit = () => {
     const trimmed = text.trim()
     if ((!trimmed && attachments.length === 0) || disabled) return
+    if (attachments.some((a) => a.loading)) return
 
     if (trimmed.startsWith('/') && attachments.length === 0) {
       const cmdToken = trimmed.slice(1).split(/\s+/)[0].toLowerCase()
       if (cmdToken === 'clear') {
         setText('')
+        revokePreviewUrls(attachmentsRef.current)
+        setAttachments([])
+        setAttachWarning(null)
         setSlashQuery(null)
         return
       }
@@ -327,23 +396,36 @@ export function PromptComposer({
       }
     }
 
+    const imageAttachments: AcpImageAttachment[] = attachments
+      .filter((a) => a.mime.startsWith('image/') && Boolean(a.base64Data))
+      .map((a) => ({
+        mime_type: a.mime,
+        data: a.base64Data as string,
+        name: a.name,
+      }))
+    const nonImageAtts = attachments.filter(
+      (a) => !(a.mime.startsWith('image/') && Boolean(a.base64Data)),
+    )
     const attSuffix =
-      attachments.length > 0
-        ? `\n\n${attachments.map((a) => `[Attached: ${a.name} (${a.mime}, ${formatBytes(a.size)})]`).join('\n')}`
+      nonImageAtts.length > 0
+        ? `\n\n${nonImageAtts.map((a) => `[Attached: ${a.name} (${a.mime}, ${formatBytes(a.size)})]`).join('\n')}`
         : ''
     const payload = `${trimmed}${attSuffix}`.trim()
+    const imgsOpt = imageAttachments.length > 0 ? imageAttachments : undefined
 
     setText('')
     saveDraft(draftKey, '')
+    revokePreviewUrls(attachmentsRef.current)
     setAttachments([])
+    setAttachWarning(null)
     setMentionQuery(null)
     setSlashQuery(null)
 
     if (promptInFlight && onQueue) {
-      onQueue(payload)
+      onQueue(payload, imgsOpt)
       return
     }
-    if (!promptInFlight) onSend(payload)
+    if (!promptInFlight) onSend(payload, imgsOpt)
   }
 
   const handleSubmit = (e: FormEvent) => {
@@ -410,15 +492,15 @@ export function PromptComposer({
           style={{
             display: 'flex',
             flexDirection: 'column',
-            gap: 4,
+            gap: 'var(--space-1)',
             marginBottom: 6,
-            padding: 6,
+            padding: 'var(--space-1-5)',
             borderRadius: 'var(--radius-md)',
             border: '1px solid var(--border)',
             background: 'var(--card)',
           }}
         >
-          <div className="muted-xs" style={{ fontSize: 11, fontWeight: 500 }}>
+          <div className="muted-xs" style={{ fontSize: 'var(--text-2xs)', fontWeight: 500 }}>
             Queued ({queuedMessages.length})
           </div>
           {queuedMessages.map((q, idx) => {
@@ -429,11 +511,11 @@ export function PromptComposer({
                 style={{
                   display: 'flex',
                   alignItems: 'center',
-                  gap: 6,
-                  padding: '4px 6px',
+                  gap: 'var(--space-1-5)',
+                  padding: 'var(--space-1) var(--space-1-5)',
                   borderRadius: 'var(--radius-sm)',
                   background: 'var(--muted)',
-                  fontSize: 12,
+                  fontSize: 'var(--text-xs)',
                 }}
               >
                 {isEditing ? (
@@ -476,8 +558,13 @@ export function PromptComposer({
                 ) : (
                   <>
                     <span className="truncate" style={{ flex: 1 }}>
-                      {q.text}
+                      {q.text || (q.images?.length ? `[${q.images.length} image(s)]` : '')}
                     </span>
+                    {q.images && q.images.length > 0 && (
+                      <span className="badge badge-muted mono" title={`${q.images.length} image attachment(s)`}>
+                        <ImageIcon size={10} /> {q.images.length}
+                      </span>
+                    )}
                     <button
                       type="button"
                       className="icon-btn"
@@ -550,7 +637,7 @@ export function PromptComposer({
             zIndex: 40,
             maxHeight: 240,
             overflowY: 'auto',
-            padding: 4,
+            padding: 'var(--space-1)',
           }}
         >
           {filteredSlash.map((cmd, idx) => (
@@ -566,23 +653,23 @@ export function PromptComposer({
               style={{
                 display: 'flex',
                 alignItems: 'center',
-                gap: 8,
+                gap: 'var(--space-2)',
                 width: '100%',
                 textAlign: 'left',
-                padding: '6px 8px',
+                padding: 'var(--space-1-5) var(--space-2)',
                 borderRadius: 'var(--radius-sm)',
                 border: 'none',
                 background: idx === slashIdx ? 'var(--secondary)' : 'transparent',
                 color: 'var(--foreground)',
                 cursor: 'pointer',
-                fontSize: 12,
+                fontSize: 'var(--text-xs)',
               }}
             >
               <Slash size={11} />
               <span className="mono" style={{ fontWeight: 500 }}>
                 {cmd.label}
               </span>
-              <span className="truncate muted-xs" style={{ marginLeft: 'auto', fontSize: 11 }}>
+              <span className="truncate muted-xs" style={{ marginLeft: 'auto', fontSize: 'var(--text-2xs)' }}>
                 {cmd.detail}
               </span>
             </button>
@@ -607,7 +694,7 @@ export function PromptComposer({
             zIndex: 40,
             maxHeight: 240,
             overflowY: 'auto',
-            padding: 4,
+            padding: 'var(--space-1)',
           }}
         >
           {filteredMentions.map((item, idx) => (
@@ -623,16 +710,16 @@ export function PromptComposer({
               style={{
                 display: 'flex',
                 alignItems: 'center',
-                gap: 8,
+                gap: 'var(--space-2)',
                 width: '100%',
                 textAlign: 'left',
-                padding: '6px 8px',
+                padding: 'var(--space-1-5) var(--space-2)',
                 borderRadius: 'var(--radius-sm)',
                 border: 'none',
                 background: idx === mentionIdx ? 'var(--secondary)' : 'transparent',
                 color: 'var(--foreground)',
                 cursor: 'pointer',
-                fontSize: 12,
+                fontSize: 'var(--text-xs)',
               }}
             >
               <MentionIcon kind={item.kind} />
@@ -641,7 +728,7 @@ export function PromptComposer({
               </span>
               <span className="badge badge-muted">{item.kind}</span>
               {item.detail && (
-                <span className="truncate muted-xs" style={{ marginLeft: 'auto', fontSize: 11 }}>
+                <span className="truncate muted-xs" style={{ marginLeft: 'auto', fontSize: 'var(--text-2xs)' }}>
                   {item.detail}
                 </span>
               )}
@@ -650,19 +737,33 @@ export function PromptComposer({
         </div>
       )}
 
+      {attachWarning && (
+        <div className="warn-banner compact" style={{ marginBottom: 6 }}>
+          <span>{attachWarning}</span>
+          <button
+            type="button"
+            className="icon-btn"
+            onClick={() => setAttachWarning(null)}
+            aria-label="Dismiss attachment warning"
+          >
+            <X size={11} />
+          </button>
+        </div>
+      )}
+
       {attachments.length > 0 && (
-        <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, marginBottom: 6 }}>
+        <div style={{ display: 'flex', flexWrap: 'wrap', gap: 'var(--space-1-5)', marginBottom: 6 }}>
           {attachments.map((att) => (
             <span
               key={att.id}
               className="badge badge-muted"
-              style={{ display: 'inline-flex', alignItems: 'center', gap: 5, padding: '3px 6px' }}
+              style={{ display: 'inline-flex', alignItems: 'center', gap: 'var(--space-1-5)', padding: 'var(--space-1) var(--space-1-5)' }}
             >
               {att.previewUrl ? (
                 <img
                   src={att.previewUrl}
                   alt={att.name}
-                  style={{ width: 16, height: 16, objectFit: 'cover', borderRadius: 2 }}
+                  style={{ width: 16, height: 16, objectFit: 'cover', borderRadius: 'var(--radius-xs)' }}
                 />
               ) : att.mime.startsWith('image/') ? (
                 <ImageIcon size={11} />
@@ -728,7 +829,7 @@ export function PromptComposer({
             disabled={disabled}
           />
           {promptInFlight ? (
-            <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 'var(--space-1)' }}>
               {onQueue && (text.trim() || attachments.length > 0) && (
                 <button
                   type="submit"

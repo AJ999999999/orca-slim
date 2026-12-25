@@ -59,6 +59,24 @@ pub enum WorkItemAction {
         #[arg(long, default_value_t = 100)]
         limit: usize,
     },
+    PendingQuestions {
+        #[arg(long)]
+        owner_bot: Option<String>,
+        #[arg(long)]
+        work_item_id: Option<String>,
+        #[arg(long, default_value_t = false)]
+        all: bool,
+        #[arg(long, default_value_t = 100)]
+        limit: usize,
+    },
+    AnswerQuestion {
+        #[arg(long)]
+        id: String,
+        #[arg(long)]
+        answer: String,
+        #[arg(long, default_value = "human")]
+        answered_by: String,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -171,6 +189,32 @@ pub fn work_item_action_to_rpc(action: WorkItemAction) -> (&'static str, Value) 
                 "state": state,
                 "owner_bot": owner_bot,
                 "limit": limit,
+            }),
+        ),
+        WorkItemAction::PendingQuestions {
+            owner_bot,
+            work_item_id,
+            all,
+            limit,
+        } => (
+            "question.list",
+            json!({
+                "pending_only": !all,
+                "owner_bot": owner_bot,
+                "work_item_id": work_item_id,
+                "limit": limit,
+            }),
+        ),
+        WorkItemAction::AnswerQuestion {
+            id,
+            answer,
+            answered_by,
+        } => (
+            "question.answer",
+            json!({
+                "question_id": id,
+                "answer": answer,
+                "answered_by": answered_by,
             }),
         ),
     }

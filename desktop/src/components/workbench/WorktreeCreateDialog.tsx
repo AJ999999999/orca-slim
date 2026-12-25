@@ -302,7 +302,7 @@ export function WorktreeCreateDialog() {
                 </div>
               </div>
 
-              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
+              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 'var(--space-2)' }}>
                 <div className="acp-field">
                   <label className="acp-field-label">Relative subdir</label>
                   <input

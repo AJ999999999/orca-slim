@@ -433,7 +433,7 @@ export function MemoryWorkbenchPanel({ section = 'rules' }: Props) {
                               <>
                                 <input
                                   className="acp-input mono"
-                                  style={{ width: 170, height: 22, fontSize: 11 }}
+                                  style={{ width: 170, height: 22, fontSize: 'var(--text-2xs)' }}
                                   placeholder="rule:ast-grep/id"
                                   value={ruleRefs[entry.id] ?? ''}
                                   onChange={(e) =>

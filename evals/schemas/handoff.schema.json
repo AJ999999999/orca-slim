@@ -26,6 +26,9 @@
     "owner_bot": {
       "type": "string",
       "enum": [
+        "lead",
+        "worker",
+        "ea",
         "cos",
         "sre",
         "cicd",

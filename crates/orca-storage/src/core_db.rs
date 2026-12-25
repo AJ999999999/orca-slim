@@ -158,14 +158,19 @@ impl CoreDb {
              PRAGMA busy_timeout = 5000;",
         )?;
         conn.execute_batch(CORE_SCHEMA)?;
+        conn.execute_batch(crate::bot_chats::BOT_CHATS_SCHEMA)?;
         conn.execute_batch(crate::diff_comments::DIFF_COMMENTS_SCHEMA)?;
         conn.execute_batch(crate::work_items::WORK_ITEMS_SCHEMA)?;
+        conn.execute_batch(crate::skills::SKILLS_SCHEMA)?;
         conn.execute_batch(crate::governance::GOVERNANCE_SCHEMA)?;
         crate::governance::migrate_governance_phase2(&conn)?;
         crate::governance::migrate_governance_phase3(&conn)?;
+        crate::governance::migrate_governance_phase4(&conn)?;
         crate::governance::migrate_memory_instrumentation(&conn)?;
         crate::work_items::migrate_work_items_ontology(&conn)?;
         crate::work_items::migrate_work_item_lineage(&conn)?;
+        crate::work_items::migrate_work_items_phase2_waiting_and_dag(&conn)?;
+        crate::work_items::migrate_bot_ids_to_3_roles(&conn)?;
         crate::scheduler::migrate_scheduler_schema(conn)?;
         Ok(())
     }

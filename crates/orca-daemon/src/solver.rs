@@ -418,7 +418,7 @@ mod tests {
             id: "wi-solver-test".into(),
             app_id: "billing-api".into(),
             app_kind: AppKind::Service,
-            owner_bot: BotId::App,
+            owner_bot: BotId::Worker,
             dedupe_key: "k-solver".into(),
             title: "Deterministic task".into(),
             state: WorkItemState::Leased,

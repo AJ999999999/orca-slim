@@ -1,4 +1,5 @@
-import { useEffect, useState } from 'react'
+import { useCallback, useEffect, useState } from 'react'
+import { useShallow } from 'zustand/react/shallow'
 import {
   AlertTriangle,
   Check,
@@ -41,12 +42,40 @@ export function DecisionInboxPanel() {
     daemonUnavailable,
     packUnavailableReason,
     error,
+    batchEligible,
+    batchSkippedCount,
+    batchApproving,
     clearError,
     refresh,
+    batchApproveGreen,
     selectGate,
     selectRelativeGate,
     submitVerdict,
-  } = useReviewInboxStore()
+  } = useReviewInboxStore(
+    useShallow((s) => ({
+      gates: s.gates,
+      activeGateId: s.activeGateId,
+      activeGate: s.activeGate,
+      activeWorkItem: s.activeWorkItem,
+      packHtml: s.packHtml,
+      existingVerdict: s.existingVerdict,
+      loadingList: s.loadingList,
+      loadingPack: s.loadingPack,
+      submitting: s.submitting,
+      daemonUnavailable: s.daemonUnavailable,
+      packUnavailableReason: s.packUnavailableReason,
+      error: s.error,
+      batchEligible: s.batchEligible,
+      batchSkippedCount: s.batchSkippedCount,
+      batchApproving: s.batchApproving,
+      clearError: s.clearError,
+      refresh: s.refresh,
+      batchApproveGreen: s.batchApproveGreen,
+      selectGate: s.selectGate,
+      selectRelativeGate: s.selectRelativeGate,
+      submitVerdict: s.submitVerdict,
+    })),
+  )
 
   const theme = useLayoutStore((s) => s.theme)
   const activeWorkspace = useLayoutStore((s) => s.activeWorkspace)
@@ -55,6 +84,7 @@ export function DecisionInboxPanel() {
   const setCommandPaletteOpen = useLayoutStore((s) => s.setCommandPaletteOpen)
   const commandPaletteOpen = useLayoutStore((s) => s.commandPaletteOpen)
   const settingsOpen = useLayoutStore((s) => s.settingsOpen)
+  const requestConfirm = useLayoutStore((s) => s.requestConfirm)
 
   const promptQueueLen = useAcpModalStore((s) => s.promptQueue.length)
   const handoffModalOpen = useAcpModalStore((s) => s.handoffModalOpen)
@@ -85,18 +115,49 @@ export function DecisionInboxPanel() {
     setViewMode(packHtml ? 'pack' : 'summary')
   }, [activeGateId, activeGate, existingVerdict, packHtml])
 
-  const handleNativeVerdict = async (decision: ReviewDecision) => {
-    if (submitting || !activeSummary) return
-    const trimmed = note.trim()
-    const ok = await submitVerdict({
-      decision,
+  const hasFrictionBanner = Boolean(
+    activeGate &&
+      (activeGate.summary.likely_failure_point || activeGate.summary.strongest_counter_argument),
+  )
+  const isCircuitBreaker = Boolean(
+    activeGate &&
+      (activeGate.id.endsWith('-circuit') ||
+        activeGate.options.some((opt) => opt.id === 'escape_hatch')),
+  )
+  const approveBlockedOnBreaker = isCircuitBreaker && selectedOptionId !== 'override'
+
+  const handleNativeVerdict = useCallback(
+    async (decision: ReviewDecision) => {
+      if (submitting || loadingPack || !activeSummary || !activeGate) return
+      if (
+        (decision === 'approve' || decision === 'approve_with_note') &&
+        approveBlockedOnBreaker
+      ) {
+        return
+      }
+      const trimmed = note.trim()
+      const ok = await submitVerdict({
+        decision,
+        selectedOptionId,
+        note: trimmed || undefined,
+        pinnedComments: existingVerdict?.pinnedComments ?? [],
+        saveAsGolden,
+      })
+      if (ok) void useAmbientStore.getState().refreshLightCounts()
+    },
+    [
+      submitting,
+      loadingPack,
+      activeSummary,
+      activeGate,
+      approveBlockedOnBreaker,
+      note,
+      submitVerdict,
       selectedOptionId,
-      note: trimmed || undefined,
-      pinnedComments: existingVerdict?.pinnedComments ?? [],
+      existingVerdict,
       saveAsGolden,
-    })
-    if (ok) void useAmbientStore.getState().refreshLightCounts()
-  }
+    ],
+  )
 
   const handleIframeAction = (action: ReviewHostAction) => {
     if (action === 'next') void selectRelativeGate(1)
@@ -104,6 +165,38 @@ export function DecisionInboxPanel() {
     else if (action === 'palette') setCommandPaletteOpen(true)
     else if (action === 'toggle_sidebar') toggleSidebar()
   }
+
+  const handleIframeVerdict = useCallback(
+    async (v: ReviewVerdict) => {
+      if (submitting || loadingPack || !activeSummary || !activeGate) return
+      // Untrusted review.html iframe postMessage can never bypass host friction/circuit-breaker checks.
+      if (
+        (v.decision === 'approve' || v.decision === 'approve_with_note') &&
+        (hasFrictionBanner || isCircuitBreaker || approveBlockedOnBreaker)
+      ) {
+        if (v.note) {
+          setNote(v.note)
+          setNoteOpen(true)
+        }
+        if (v.selectedOptionId) {
+          setSelectedOptionId(v.selectedOptionId)
+        }
+        return
+      }
+      const ok = await submitVerdict(v)
+      if (ok) void useAmbientStore.getState().refreshLightCounts()
+    },
+    [
+      submitting,
+      loadingPack,
+      activeSummary,
+      activeGate,
+      hasFrictionBanner,
+      isCircuitBreaker,
+      approveBlockedOnBreaker,
+      submitVerdict,
+    ],
+  )
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -126,6 +219,8 @@ export function DecisionInboxPanel() {
         }
       } else if (key === 'a') {
         e.preventDefault()
+        // Never allow single-keystroke Approve while pack is loading or when friction/circuit-breaker requires explicit confirmation.
+        if (loadingPack || !activeGate || hasFrictionBanner || isCircuitBreaker) return
         void handleNativeVerdict('approve')
       } else if (key === 'r') {
         e.preventDefault()
@@ -138,7 +233,18 @@ export function DecisionInboxPanel() {
 
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
-  })
+  }, [
+    isInboxActive,
+    hasModalOpen,
+    activeSummary,
+    activeGate,
+    loadingPack,
+    hasFrictionBanner,
+    isCircuitBreaker,
+    packHtml,
+    selectRelativeGate,
+    handleNativeVerdict,
+  ])
 
   return (
     <div className="inbox-panel" data-testid="decision-inbox-panel">
@@ -149,6 +255,42 @@ export function DecisionInboxPanel() {
           <span className="badge badge-muted mono">{gates.length}</span>
         </div>
         <div className="row-tight">
+          {batchEligible.length > 0 && (
+            <button
+              type="button"
+              className="primary"
+              data-testid="batch-approve-green-btn"
+              disabled={batchApproving || submitting}
+              title="Approve all verified, zero-risk Tier B/C gates (Tier A, circuit breakers, and risk-flagged gates are excluded)"
+              onClick={() => {
+                const ids = batchEligible.map((g) => g.gate_id)
+                const previewList = batchEligible
+                  .slice(0, 5)
+                  .map((g) => `• [Tier ${g.app_tier}] ${g.app_id}: ${g.title}`)
+                  .join('\n')
+                const more =
+                  batchEligible.length > 5 ? `\n…and ${batchEligible.length - 5} more` : ''
+                const excludedNote =
+                  batchSkippedCount > 0
+                    ? `\n\n${batchSkippedCount} gate(s) excluded (Tier A, circuit breaker, unverified eval, or critic/risk warning).`
+                    : ''
+                requestConfirm({
+                  title: `Batch-approve ${batchEligible.length} Tier B/C green gate${batchEligible.length === 1 ? '' : 's'}?`,
+                  description: `${previewList}${more}${excludedNote}`,
+                  confirmLabel: `Approve ${batchEligible.length} green`,
+                  onConfirm: async () => {
+                    await batchApproveGreen(ids)
+                    void useAmbientStore.getState().refreshLightCounts()
+                  },
+                })
+              }}
+            >
+              {batchApproving ? <Loader2 size={12} className="spin" /> : <Check size={12} />}
+              <span>
+                Approve {batchEligible.length} Tier B/C green
+              </span>
+            </button>
+          )}
           {activeSummary && packHtml && (
             <div className="inbox-mode-switch" role="group" aria-label="View mode">
               <button
@@ -244,148 +386,176 @@ export function DecisionInboxPanel() {
                 <Loader2 size={16} className="spin" />
                 <span className="muted-xs">Loading review pack…</span>
               </div>
-            ) : viewMode === 'pack' && packHtml ? (
-              <div className="inbox-pack-stage">
-                <ReviewPackFrame
-                  gateId={activeSummary.id}
-                  packHtml={packHtml}
-                  theme={theme}
-                  existingVerdict={existingVerdict}
-                  onVerdict={(v: ReviewVerdict) => void submitVerdict(v)}
-                  onAction={handleIframeAction}
-                />
-              </div>
             ) : (
-              <div className="inbox-summary-stage">
-                <div className="inbox-summary-header">
-                  <div className="inbox-summary-title">
-                    {activeGate?.summary.headline || activeSummary.title}
+              <>
+                {viewMode === 'pack' && packHtml ? (
+                  <div className="inbox-pack-stage">
+                    <ReviewPackFrame
+                      gateId={activeSummary.id}
+                      packHtml={packHtml}
+                      theme={theme}
+                      existingVerdict={existingVerdict}
+                      onVerdict={(v: ReviewVerdict) => void handleIframeVerdict(v)}
+                      onAction={handleIframeAction}
+                    />
                   </div>
-                  <div className="inbox-gate-meta">
-                    <span className="badge badge-accent mono">{activeSummary.app_id}</span>
-                    <span className="badge badge-muted mono">{activeSummary.owner_bot}</span>
-                    <span className="badge badge-muted">{activeSummary.state}</span>
-                    {activeWorkItem && (
-                      <span className="badge badge-muted">{activeWorkItem.app_kind}</span>
-                    )}
-                    {activeWorkItem && (activeWorkItem as { lane?: string }).lane === 'ops' && (
-                      <span className="badge badge-amber">OPS / HOTFIX</span>
-                    )}
-                    {activeWorkItem && (activeWorkItem as { wave_id?: string }).wave_id && (
-                      <span className="badge badge-accent mono">
-                        {(activeWorkItem as { wave_id?: string }).wave_id}
-                        {(activeWorkItem as { track?: string }).track
-                          ? `:${(activeWorkItem as { track?: string }).track}`
-                          : ''}
-                      </span>
-                    )}
-                    {activeSummary && (
-                      <button
-                        type="button"
-                        className="pill-btn"
-                        disabled={submitting}
-                        title="Re-queue with zero historical memory (Anti-OAS probe)"
-                        onClick={() =>
-                          void submitVerdict({
-                            decision: 'request_changes',
-                            selectedOptionId,
-                            note: '[amnesic_rerun] Re-derive from raw primary evidence without old memory.',
-                            pinnedComments: existingVerdict?.pinnedComments ?? [],
-                            saveAsGolden,
-                          })
-                        }
-                      >
-                        Amnesic Re-run
-                      </button>
-                    )}
-                  </div>
-                </div>
-
-                <div className="inbox-blocks">
-                  {packUnavailableReason && (
-                    <section className="inbox-block inbox-block-counter">
-                      <div className="inbox-block-label">
-                        <AlertTriangle size={12} /> Interactive Pack Unavailable
+                ) : (
+                  <div className="inbox-summary-stage">
+                    <div className="inbox-summary-header">
+                      <div className="inbox-summary-title">
+                        {activeGate?.summary.headline || activeSummary.title}
                       </div>
-                      <div className="inbox-block-body muted-xs">{packUnavailableReason}</div>
-                    </section>
-                  )}
-
-                  {activeGate ? (
-                    <>
-                      <section className="inbox-block">
-                        <div className="inbox-block-label">Recommendation</div>
-                        <div className="inbox-block-body">{activeGate.summary.recommendation}</div>
-                      </section>
-
-                      <section className="inbox-block">
-                        <div className="inbox-block-label">Rationale</div>
-                        <div className="inbox-block-body">{activeGate.summary.rationale}</div>
-                      </section>
-
-                      {activeGate.options.length > 0 && (
-                        <section className="inbox-block">
-                          <div className="inbox-block-label">Options</div>
-                          <div className="scorecard-list">
-                            {activeGate.options.map((opt) => (
-                              <label key={opt.id} className="checkbox-label">
-                                <input
-                                  type="radio"
-                                  name={`gate-opt-${activeGate.id}`}
-                                  checked={selectedOptionId === opt.id}
-                                  onChange={() => setSelectedOptionId(opt.id)}
-                                />
-                                <span>
-                                  <strong>{opt.label}</strong>
-                                  {opt.recommended && (
-                                    <span className="badge badge-green" style={{ marginLeft: 6 }}>
-                                      recommended
-                                    </span>
-                                  )}
-                                  {opt.description ? ` — ${opt.description}` : ''}
-                                </span>
-                              </label>
-                            ))}
-                          </div>
-                        </section>
-                      )}
-
-                      <section className="inbox-block">
-                        <div className="inbox-block-label">Evidence</div>
-                        {activeGate.evidence.length === 0 ? (
-                          <div className="muted-xs">No evidence items attached.</div>
-                        ) : (
-                          <ul className="inbox-block-list">
-                            {activeGate.evidence.map((ev) => (
-                              <li key={ev.id}>
-                                <span className="badge badge-muted">{ev.kind}</span> {ev.title}
-                                {ev.path ? <span className="mono muted-xs"> ({ev.path})</span> : null}
-                              </li>
-                            ))}
-                          </ul>
+                      <div className="inbox-gate-meta">
+                        <span className="badge badge-accent mono">{activeSummary.app_id}</span>
+                        <span className="badge badge-muted mono">{activeSummary.owner_bot}</span>
+                        <span className="badge badge-muted">{activeSummary.state}</span>
+                        {activeWorkItem && (
+                          <span className="badge badge-muted">{activeWorkItem.app_kind}</span>
                         )}
-                      </section>
+                        {(() => {
+                          const cm =
+                            activeWorkItem?.payload &&
+                            typeof activeWorkItem.payload === 'object'
+                              ? (activeWorkItem.payload as Record<string, unknown>).critic_mode
+                              : null
+                          if (cm === 'fastpath_verified') {
+                            return (
+                              <span
+                                className="badge badge-green mono"
+                                title="Small Tier B/C verified diff — deterministic checks passed; LLM Critic skipped"
+                              >
+                                Fastpath · Verified
+                              </span>
+                            )
+                          }
+                          if (cm === 'light_critic') {
+                            return <span className="badge badge-muted mono">Light Critic</span>
+                          }
+                          if (cm === 'strong_critic') {
+                            return <span className="badge badge-accent mono">Strong Critic</span>
+                          }
+                          return null
+                        })()}
+                        {activeWorkItem && (activeWorkItem as { lane?: string }).lane === 'ops' && (
+                          <span className="badge badge-amber">OPS / HOTFIX</span>
+                        )}
+                        {activeWorkItem && (activeWorkItem as { wave_id?: string }).wave_id && (
+                          <span className="badge badge-accent mono">
+                            {(activeWorkItem as { wave_id?: string }).wave_id}
+                            {(activeWorkItem as { track?: string }).track
+                              ? `:${(activeWorkItem as { track?: string }).track}`
+                              : ''}
+                          </span>
+                        )}
+                        {activeSummary && (
+                          <button
+                            type="button"
+                            className="pill-btn"
+                            disabled={submitting}
+                            title="Re-queue with zero historical memory (Anti-OAS probe)"
+                            onClick={() =>
+                              void submitVerdict({
+                                decision: 'request_changes',
+                                selectedOptionId,
+                                note: '[amnesic_rerun] Re-derive from raw primary evidence without old memory.',
+                                pinnedComments: existingVerdict?.pinnedComments ?? [],
+                                saveAsGolden,
+                              })
+                            }
+                          >
+                            Amnesic Re-run
+                          </button>
+                        )}
+                      </div>
+                    </div>
 
-                      {activeGate.summary.risks.length > 0 && (
+                    <div className="inbox-blocks">
+                      {packUnavailableReason && (
                         <section className="inbox-block inbox-block-counter">
                           <div className="inbox-block-label">
-                            <AlertTriangle size={12} /> Risks
+                            <AlertTriangle size={12} /> Interactive Pack Unavailable
                           </div>
-                          <ul className="inbox-block-list">
-                            {activeGate.summary.risks.map((risk, i) => (
-                              <li key={i}>{risk}</li>
-                            ))}
-                          </ul>
+                          <div className="inbox-block-body muted-xs">{packUnavailableReason}</div>
                         </section>
                       )}
-                    </>
-                  ) : (
-                    <section className="inbox-block">
-                      <div className="inbox-block-label">Gate Summary</div>
-                      <div className="inbox-block-body">{activeSummary.title}</div>
-                    </section>
-                  )}
-                </div>
+
+                      {activeGate ? (
+                        <>
+                          <section className="inbox-block">
+                            <div className="inbox-block-label">Recommendation</div>
+                            <div className="inbox-block-body">{activeGate.summary.recommendation}</div>
+                          </section>
+
+                          <section className="inbox-block">
+                            <div className="inbox-block-label">Rationale</div>
+                            <div className="inbox-block-body">{activeGate.summary.rationale}</div>
+                          </section>
+
+                          {activeGate.options.length > 0 && (
+                            <section className="inbox-block">
+                              <div className="inbox-block-label">Options</div>
+                              <div className="scorecard-list">
+                                {activeGate.options.map((opt) => (
+                                  <label key={opt.id} className="checkbox-label">
+                                    <input
+                                      type="radio"
+                                      name={`gate-opt-${activeGate.id}`}
+                                      checked={selectedOptionId === opt.id}
+                                      onChange={() => setSelectedOptionId(opt.id)}
+                                    />
+                                    <span>
+                                      <strong>{opt.label}</strong>
+                                      {opt.recommended && (
+                                        <span className="badge badge-green" style={{ marginLeft: 6 }}>
+                                          recommended
+                                        </span>
+                                      )}
+                                      {opt.description ? ` — ${opt.description}` : ''}
+                                    </span>
+                                  </label>
+                                ))}
+                              </div>
+                            </section>
+                          )}
+
+                          <section className="inbox-block">
+                            <div className="inbox-block-label">Evidence</div>
+                            {activeGate.evidence.length === 0 ? (
+                              <div className="muted-xs">No evidence items attached.</div>
+                            ) : (
+                              <ul className="inbox-block-list">
+                                {activeGate.evidence.map((ev) => (
+                                  <li key={ev.id}>
+                                    <span className="badge badge-muted">{ev.kind}</span> {ev.title}
+                                    {ev.path ? <span className="mono muted-xs"> ({ev.path})</span> : null}
+                                  </li>
+                                ))}
+                              </ul>
+                            )}
+                          </section>
+
+                          {activeGate.summary.risks.length > 0 && (
+                            <section className="inbox-block inbox-block-counter">
+                              <div className="inbox-block-label">
+                                <AlertTriangle size={12} /> Risks
+                              </div>
+                              <ul className="inbox-block-list">
+                                {activeGate.summary.risks.map((risk, i) => (
+                                  <li key={i}>{risk}</li>
+                                ))}
+                              </ul>
+                            </section>
+                          )}
+                        </>
+                      ) : (
+                        <section className="inbox-block">
+                          <div className="inbox-block-label">Gate Summary</div>
+                          <div className="inbox-block-body">{activeSummary.title}</div>
+                        </section>
+                      )}
+                    </div>
+                  </div>
+                )}
 
                 <div className="inbox-verdict-bar">
                   {activeGate &&
@@ -450,9 +620,15 @@ export function DecisionInboxPanel() {
                       <button
                         type="button"
                         className="primary"
-                        disabled={submitting}
+                        disabled={submitting || loadingPack || !activeGate || approveBlockedOnBreaker}
                         onClick={() => void handleNativeVerdict('approve')}
-                        title="Approve (A)"
+                        title={
+                          approveBlockedOnBreaker
+                            ? 'Select the override option to approve a tripped circuit-breaker gate'
+                            : hasFrictionBanner
+                              ? 'Review the 30s Approve Check banner and click to confirm'
+                              : 'Approve (A)'
+                        }
                       >
                         <Check size={13} />
                         Approve
@@ -460,7 +636,7 @@ export function DecisionInboxPanel() {
                       <button
                         type="button"
                         className="secondary"
-                        disabled={submitting}
+                        disabled={submitting || loadingPack || !activeGate || approveBlockedOnBreaker}
                         onClick={() => {
                           if (!noteOpen) {
                             setNoteOpen(true)
@@ -502,7 +678,7 @@ export function DecisionInboxPanel() {
                     </div>
                   </div>
                 </div>
-              </div>
+              </>
             )}
           </div>
         </div>

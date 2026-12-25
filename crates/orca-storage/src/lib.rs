@@ -1,11 +1,14 @@
+pub mod bot_chats;
 pub mod core_db;
 pub mod diff_comments;
 pub mod governance;
 pub mod index_db;
 pub mod mailbox;
+pub mod skills;
 pub mod work_items;
 pub mod scheduler;
 
+pub use bot_chats::{BotChatMessageRecord, BotChatThreadRecord, NewBotChatMessageInput};
 pub use core_db::CoreDb;
 pub use diff_comments::*;
 pub use governance::{
@@ -16,15 +19,17 @@ pub use governance::{
     WaiverRecord, WatchdogRunRecord, WorkdayBriefingRecord, DEFAULT_WAIVER_TTL_MS,
 };
 pub use index_db::{
-    IndexDb, InsightRecord, KnowledgeFtsHit, SynapticTagRecord, VaultHit, VaultPage,
+    IndexDb, InsightRecord, KnowledgeFtsHit, SkillFtsHit, SynapticTagRecord, VaultHit, VaultPage,
     SYNAPTIC_TAG_TTL_MS,
 };
+pub use skills::{SkillHealthAlert, SkillRecord, UpsertSkillInput};
 pub use mailbox::{
     compute_dispatch_nonce_hmac, DispatchBrief, DispatchCreated, MailboxMessageRecord, RunRecord,
     TaskRecord,
 };
 pub use work_items::{
-    EnqueueWorkItemInput, ResultCacheEntry, TransitionWorkItemArgs, DEFAULT_MAX_ATTEMPTS,
+    EnqueueWorkItemInput, NewPendingQuestionInput, ResultCacheEntry, TransitionWorkItemArgs,
+    DEFAULT_MAX_ATTEMPTS,
 };
 pub use scheduler::{
     BackgroundJobRecord, LittlesLawCheck, PromotedTask, ReviewQueueTask, SchedulerCounts,

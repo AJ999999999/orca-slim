@@ -334,7 +334,6 @@ interface SessionState {
   worktreeId: string | null
   sessions: AgentSessionRecord[]
   activeSessionId: string | null
-  events: JournalEventRecord[]
   turns: ChatTurnItem[]
   checkpoints: RewindCheckpointRecord[]
   usage: ContextUsage | null
@@ -366,7 +365,11 @@ interface SessionState {
   discoveringAgent: AgentKind | null
   discoveryErrorByAgent: Partial<Record<AgentKind, string | null>>
   discoverModels: (agent: AgentKind, force?: boolean) => Promise<AcpSessionCapabilities | null>
-  sendPrompt: (text: string, sessionIdOverride?: string) => Promise<void>
+  sendPrompt: (
+    text: string,
+    sessionIdOverride?: string,
+    images?: Array<{ mime_type: string; data: string; name?: string }>,
+  ) => Promise<void>
   cancelSession: (sessionIdOverride?: string) => Promise<void>
   setOption: (
     configId: string,
@@ -405,7 +408,6 @@ export const useSessionStore = create<SessionState>((set, get) => ({
   catalogByAgent: {},
   discoveringAgent: null,
   discoveryErrorByAgent: {},
-  events: [],
   turns: [],
   checkpoints: [],
   usage: null,
@@ -431,7 +433,6 @@ export const useSessionStore = create<SessionState>((set, get) => ({
         worktreeId: null,
         sessions: [],
         activeSessionId: null,
-        events: [],
         turns: [],
         checkpoints: [],
         usage: null,
@@ -454,7 +455,6 @@ export const useSessionStore = create<SessionState>((set, get) => ({
       } else {
         get().detachSubscription()
         set({
-          events: [],
           turns: [],
           checkpoints: [],
           usage: null,
@@ -495,7 +495,6 @@ export const useSessionStore = create<SessionState>((set, get) => ({
       if (get().activeSessionId !== sessionId) return
       const reduced = reduceJournalToView(events, session)
       set((s) => ({
-        events,
         turns: reduced.turns,
         checkpoints,
         usage: reduced.usage,
@@ -561,19 +560,8 @@ export const useSessionStore = create<SessionState>((set, get) => ({
       return updated
     })
 
-    const journalEntry: JournalEventRecord = {
-      seq: notif.seq,
-      session_id: notif.session_id,
-      epoch: notif.epoch,
-      turn_id: notif.turn_id ?? null,
-      event_type: 'acp.event',
-      payload: notif.event as unknown as Record<string, unknown>,
-      created_at: Date.now(),
-    }
-
     set({
       sessions: nextSessions,
-      events: [...state.events, journalEntry],
       turns: nextView.turns,
       usage: nextView.usage,
       compaction: nextView.compaction,
@@ -665,9 +653,9 @@ export const useSessionStore = create<SessionState>((set, get) => ({
         session_id: sessionId,
         delete: deleteRecord,
       })
+      const prevActive = get().activeSessionId
       const remaining = get().sessions.filter((s) => s.id !== sessionId)
-      const nextActive =
-        get().activeSessionId === sessionId ? (remaining[0]?.id ?? null) : get().activeSessionId
+      const nextActive = prevActive === sessionId ? (remaining[0]?.id ?? null) : prevActive
       set((s) => {
         const nextCaps = { ...s.capabilitiesBySession }
         const nextEffort = { ...s.effortBySession }
@@ -681,11 +669,10 @@ export const useSessionStore = create<SessionState>((set, get) => ({
           promptInFlight: s.activeSessionId === sessionId ? false : s.promptInFlight,
         }
       })
-      if (nextActive && nextActive !== get().activeSessionId) {
+      if (nextActive && nextActive !== prevActive) {
         await get().selectSession(nextActive)
       } else if (!nextActive) {
         set({
-          events: [],
           turns: [],
           checkpoints: [],
           usage: null,
@@ -698,19 +685,24 @@ export const useSessionStore = create<SessionState>((set, get) => ({
     }
   },
 
-  sendPrompt: async (text, sessionIdOverride) => {
+  sendPrompt: async (text, sessionIdOverride, images) => {
     const sid = sessionIdOverride ?? get().activeSessionId
     const trimmed = text.trim()
-    if (!sid || !trimmed) return
+    const validImages = Array.isArray(images) ? images : []
+    if (!sid || (!trimmed && validImages.length === 0)) return
 
     const activeEpoch = get().compaction.contextEpoch
+    const displayText =
+      validImages.length > 0
+        ? `${trimmed}${trimmed ? '\n\n' : ''}${validImages.map((img) => `[Image: ${img.name ?? img.mime_type}]`).join(' ')}`
+        : trimmed
     const optimisticUserTurn: ChatTurnItem = {
       id: `user-local-${Date.now()}`,
       role: 'user',
       turnId: null,
       epoch: activeEpoch,
       createdAt: Date.now(),
-      text: trimmed,
+      text: displayText,
       thinking: '',
       tools: [],
       childAgents: [],
@@ -733,6 +725,7 @@ export const useSessionStore = create<SessionState>((set, get) => ({
       await daemonRpc<{ turn_id: string; result: unknown }>('session.prompt', {
         session_id: sid,
         text: trimmed,
+        ...(validImages.length > 0 ? { images: validImages } : {}),
       })
       if (sid === get().activeSessionId) {
         const checkpoints = await daemonRpc<RewindCheckpointRecord[]>('session.checkpoints', {

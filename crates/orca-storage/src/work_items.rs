@@ -1,11 +1,13 @@
 use crate::{CoreDb, StorageError, StorageResult};
 use orca_protocol::{
     validate_slug, AppKind, AppLock, BotId, BotMetrics, DecisionGate, DecisionGateSummary,
-    DecisionOption, DecisionSummary, EvidenceRef, ReviewVerdict, TrackKind, VerdictDecision,
-    WaveRecord, WaveState, WorkItem, WorkItemState, WorkLane,
+    DecisionOption, DecisionSummary, EvidenceRef, PendingQuestionOption, PendingQuestionRecord,
+    ReviewVerdict, TrackKind, VerdictDecision, WaveRecord, WaveState, WorkItem, WorkItemState,
+    WorkLane,
 };
 use rusqlite::{params, OptionalExtension, Row, TransactionBehavior};
-use serde_json::Value;
+use serde_json::{json, Value};
+use std::collections::HashSet;
 
 pub const DEFAULT_MAX_ATTEMPTS: i32 = 3;
 
@@ -14,10 +16,10 @@ CREATE TABLE IF NOT EXISTS work_items (
   id TEXT PRIMARY KEY,
   app_id TEXT NOT NULL,
   app_kind TEXT NOT NULL CHECK(app_kind IN ('web', 'service', 'etl', 'openshift')),
-  owner_bot TEXT NOT NULL CHECK(owner_bot IN ('cos', 'sre', 'cicd', 'triage', 'app', 'etl')),
+  owner_bot TEXT NOT NULL CHECK(owner_bot IN ('lead', 'worker', 'ea')),
   dedupe_key TEXT NOT NULL,
   title TEXT NOT NULL,
-  state TEXT NOT NULL CHECK(state IN ('queued', 'leased', 'executing', 'eval_running', 'critic_review', 'review_ready', 'decided', 'distilled', 'failed')),
+  state TEXT NOT NULL CHECK(state IN ('queued', 'leased', 'executing', 'waiting_for_answer', 'eval_running', 'critic_review', 'review_ready', 'decided', 'distilled', 'failed')),
   priority INTEGER NOT NULL DEFAULT 0,
   attempt INTEGER NOT NULL DEFAULT 0,
   max_attempts INTEGER NOT NULL DEFAULT 3,
@@ -59,7 +61,7 @@ CREATE TABLE IF NOT EXISTS decision_gates (
   id TEXT PRIMARY KEY,
   work_item_id TEXT NOT NULL REFERENCES work_items(id) ON DELETE CASCADE,
   app_id TEXT NOT NULL,
-  owner_bot TEXT NOT NULL CHECK(owner_bot IN ('cos', 'sre', 'cicd', 'triage', 'app', 'etl')),
+  owner_bot TEXT NOT NULL CHECK(owner_bot IN ('lead', 'worker', 'ea')),
   title TEXT NOT NULL,
   summary_json TEXT NOT NULL,
   options_json TEXT NOT NULL DEFAULT '[]',
@@ -96,6 +98,32 @@ CREATE TABLE IF NOT EXISTS result_cache (
   last_hit_at INTEGER
 );
 CREATE INDEX IF NOT EXISTS idx_result_cache_dedupe ON result_cache(dedupe_key, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS pending_questions (
+  id TEXT PRIMARY KEY,
+  work_item_id TEXT NOT NULL REFERENCES work_items(id) ON DELETE CASCADE,
+  owner_bot TEXT NOT NULL CHECK(owner_bot IN ('lead', 'worker', 'ea')),
+  chat_id TEXT,
+  question TEXT NOT NULL,
+  options_json TEXT NOT NULL DEFAULT '[]',
+  recommended_option TEXT,
+  status TEXT NOT NULL CHECK(status IN ('open', 'answered', 'dismissed')),
+  answer_text TEXT,
+  answered_by TEXT,
+  created_at INTEGER NOT NULL,
+  answered_at INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_pending_questions_status
+  ON pending_questions(status, created_at ASC);
+CREATE INDEX IF NOT EXISTS idx_pending_questions_work_item
+  ON pending_questions(work_item_id, status);
+
+CREATE TABLE IF NOT EXISTS work_item_deps (
+  work_item_id TEXT NOT NULL REFERENCES work_items(id) ON DELETE CASCADE,
+  depends_on_id TEXT NOT NULL REFERENCES work_items(id) ON DELETE CASCADE,
+  PRIMARY KEY (work_item_id, depends_on_id)
+);
+CREATE INDEX IF NOT EXISTS idx_work_item_deps_upstream ON work_item_deps(depends_on_id);
 "#;
 
 /// Idempotently adds ontology columns (`lane`, `campaign_id`, `wave_id`, `track`) to existing DBs.
@@ -143,6 +171,433 @@ pub fn migrate_work_item_lineage(conn: &rusqlite::Connection) -> StorageResult<(
         }
     }
     Ok(())
+}
+
+/// Phase 2 FK-safe 12-step table rebuild migration for `work_items`:
+/// adds `'waiting_for_answer'` to the inline `state CHECK(...)` constraint while preserving
+/// `decision_gates(work_item_id) REFERENCES work_items(id) ON DELETE CASCADE` intact.
+pub fn migrate_work_items_phase2_waiting_and_dag(conn: &rusqlite::Connection) -> StorageResult<()> {
+    let table_sql: Option<String> = conn
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'work_items'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?;
+
+    let needs_rebuild = table_sql
+        .as_deref()
+        .is_some_and(|sql| !sql.contains("waiting_for_answer"));
+
+    if needs_rebuild {
+        // Must disable foreign keys OUTSIDE the transaction so DROP TABLE work_items does not
+        // cascade-delete or reject non-empty `decision_gates`.
+        conn.execute_batch("PRAGMA foreign_keys = OFF;")?;
+        let rebuild_res = conn.execute_batch(
+            r#"
+            BEGIN IMMEDIATE;
+            CREATE TABLE work_items_new (
+              id TEXT PRIMARY KEY,
+              app_id TEXT NOT NULL,
+              app_kind TEXT NOT NULL CHECK(app_kind IN ('web', 'service', 'etl', 'openshift')),
+              owner_bot TEXT NOT NULL CHECK(owner_bot IN ('lead', 'worker', 'ea')),
+              dedupe_key TEXT NOT NULL,
+              title TEXT NOT NULL,
+              state TEXT NOT NULL CHECK(state IN ('queued', 'leased', 'executing', 'waiting_for_answer', 'eval_running', 'critic_review', 'review_ready', 'decided', 'distilled', 'failed')),
+              priority INTEGER NOT NULL DEFAULT 0,
+              attempt INTEGER NOT NULL DEFAULT 0,
+              max_attempts INTEGER NOT NULL DEFAULT 3,
+              lease_owner TEXT,
+              lease_expires_at INTEGER,
+              last_error TEXT,
+              payload_json TEXT NOT NULL DEFAULT '{}',
+              eval_digest TEXT,
+              critic_digest TEXT,
+              gate_digest TEXT,
+              pack_digest TEXT,
+              kernel_soul_sha TEXT,
+              kernel_memory_sha TEXT,
+              kernel_card_sha TEXT,
+              model_id TEXT,
+              contract_version INTEGER,
+              critic_wrong_count INTEGER,
+              critic_doubtful_count INTEGER,
+              created_at INTEGER NOT NULL,
+              updated_at INTEGER NOT NULL,
+              lane TEXT NOT NULL DEFAULT 'ops',
+              campaign_id TEXT,
+              wave_id TEXT,
+              track TEXT
+            );
+            INSERT INTO work_items_new (
+              id, app_id, app_kind, owner_bot, dedupe_key, title, state, priority,
+              attempt, max_attempts, lease_owner, lease_expires_at, last_error,
+              payload_json, eval_digest, critic_digest, gate_digest, pack_digest,
+              kernel_soul_sha, kernel_memory_sha, kernel_card_sha, model_id,
+              contract_version, critic_wrong_count, critic_doubtful_count,
+              created_at, updated_at, lane, campaign_id, wave_id, track
+            )
+            SELECT
+              id, app_id, app_kind,
+              CASE owner_bot
+                WHEN 'cos' THEN 'lead'
+                WHEN 'lead' THEN 'lead'
+                WHEN 'ea' THEN 'ea'
+                ELSE 'worker'
+              END,
+              dedupe_key, title, state, priority,
+              attempt, max_attempts, lease_owner, lease_expires_at, last_error,
+              payload_json, eval_digest, critic_digest, gate_digest, pack_digest,
+              kernel_soul_sha, kernel_memory_sha, kernel_card_sha, model_id,
+              contract_version, critic_wrong_count, critic_doubtful_count,
+              created_at, updated_at, lane, campaign_id, wave_id, track
+            FROM work_items;
+            DROP TABLE work_items;
+            ALTER TABLE work_items_new RENAME TO work_items;
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_work_items_active_dedupe
+              ON work_items(dedupe_key)
+              WHERE state NOT IN ('decided', 'distilled', 'failed');
+            CREATE INDEX IF NOT EXISTS idx_work_items_queue
+              ON work_items(state, priority DESC, created_at ASC);
+            CREATE INDEX IF NOT EXISTS idx_work_items_app
+              ON work_items(app_id, state);
+            COMMIT;
+            "#,
+        );
+        if let Err(err) = rebuild_res {
+            let _ = conn.execute_batch("ROLLBACK;");
+            let _ = conn.execute_batch("PRAGMA foreign_keys = ON;");
+            return Err(err.into());
+        }
+        let fk_check_res: Result<Vec<String>, rusqlite::Error> = (|| {
+            let mut fk_stmt = conn.prepare("PRAGMA foreign_key_check")?;
+            let rows = fk_stmt
+                .query_map([], |r| r.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(rows)
+        })();
+        let _ = conn.execute_batch("PRAGMA foreign_keys = ON;");
+        let fk_violations = fk_check_res?;
+        if !fk_violations.is_empty() {
+            return Err(StorageError::Forbidden(format!(
+                "foreign key violations after work_items migration: {}",
+                fk_violations.join(", ")
+            )));
+        }
+    }
+
+    conn.execute_batch(
+        r#"
+        CREATE TABLE IF NOT EXISTS pending_questions (
+          id TEXT PRIMARY KEY,
+          work_item_id TEXT NOT NULL REFERENCES work_items(id) ON DELETE CASCADE,
+          owner_bot TEXT NOT NULL CHECK(owner_bot IN ('lead', 'worker', 'ea')),
+          chat_id TEXT,
+          question TEXT NOT NULL,
+          options_json TEXT NOT NULL DEFAULT '[]',
+          recommended_option TEXT,
+          status TEXT NOT NULL CHECK(status IN ('open', 'answered', 'dismissed')),
+          answer_text TEXT,
+          answered_by TEXT,
+          created_at INTEGER NOT NULL,
+          answered_at INTEGER
+        );
+        CREATE INDEX IF NOT EXISTS idx_pending_questions_status
+          ON pending_questions(status, created_at ASC);
+        CREATE INDEX IF NOT EXISTS idx_pending_questions_work_item
+          ON pending_questions(work_item_id, status);
+
+        CREATE TABLE IF NOT EXISTS work_item_deps (
+          work_item_id TEXT NOT NULL REFERENCES work_items(id) ON DELETE CASCADE,
+          depends_on_id TEXT NOT NULL REFERENCES work_items(id) ON DELETE CASCADE,
+          PRIMARY KEY (work_item_id, depends_on_id)
+        );
+        CREATE INDEX IF NOT EXISTS idx_work_item_deps_upstream ON work_item_deps(depends_on_id);
+        "#,
+    )?;
+    Ok(())
+}
+
+/// Migrates legacy 6-bot databases (`cos`, `sre`, `cicd`, `triage`, `app`, `etl`) to the
+/// canonical 3-role model (`lead`, `worker`, `ea`) while preserving FKs and history.
+pub fn migrate_bot_ids_to_3_roles(conn: &rusqlite::Connection) -> StorageResult<()> {
+    let table_needs_rebuild = |name: &str| -> StorageResult<bool> {
+        let ddl: Option<String> = conn
+            .query_row(
+                "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?1",
+                params![name],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(ddl.as_deref().is_some_and(|s| s.contains("'sre'")))
+    };
+
+    let rebuild_wi = table_needs_rebuild("work_items")?;
+    let rebuild_dg = table_needs_rebuild("decision_gates")?;
+    let rebuild_pq = table_needs_rebuild("pending_questions")?;
+
+    if rebuild_wi || rebuild_dg || rebuild_pq {
+        conn.execute_batch("PRAGMA foreign_keys = OFF;")?;
+        let mut sql = String::from("BEGIN IMMEDIATE;\n");
+        if rebuild_wi {
+            sql.push_str(
+                r#"
+                CREATE TABLE work_items_3r (
+                  id TEXT PRIMARY KEY,
+                  app_id TEXT NOT NULL,
+                  app_kind TEXT NOT NULL CHECK(app_kind IN ('web', 'service', 'etl', 'openshift')),
+                  owner_bot TEXT NOT NULL CHECK(owner_bot IN ('lead', 'worker', 'ea')),
+                  dedupe_key TEXT NOT NULL,
+                  title TEXT NOT NULL,
+                  state TEXT NOT NULL CHECK(state IN ('queued', 'leased', 'executing', 'waiting_for_answer', 'eval_running', 'critic_review', 'review_ready', 'decided', 'distilled', 'failed')),
+                  priority INTEGER NOT NULL DEFAULT 0,
+                  attempt INTEGER NOT NULL DEFAULT 0,
+                  max_attempts INTEGER NOT NULL DEFAULT 3,
+                  lease_owner TEXT,
+                  lease_expires_at INTEGER,
+                  last_error TEXT,
+                  payload_json TEXT NOT NULL DEFAULT '{}',
+                  eval_digest TEXT,
+                  critic_digest TEXT,
+                  gate_digest TEXT,
+                  pack_digest TEXT,
+                  kernel_soul_sha TEXT,
+                  kernel_memory_sha TEXT,
+                  kernel_card_sha TEXT,
+                  model_id TEXT,
+                  contract_version INTEGER,
+                  critic_wrong_count INTEGER,
+                  critic_doubtful_count INTEGER,
+                  created_at INTEGER NOT NULL,
+                  updated_at INTEGER NOT NULL,
+                  lane TEXT NOT NULL DEFAULT 'ops',
+                  campaign_id TEXT,
+                  wave_id TEXT,
+                  track TEXT
+                );
+                INSERT INTO work_items_3r (
+                  id, app_id, app_kind, owner_bot, dedupe_key, title, state, priority,
+                  attempt, max_attempts, lease_owner, lease_expires_at, last_error,
+                  payload_json, eval_digest, critic_digest, gate_digest, pack_digest,
+                  kernel_soul_sha, kernel_memory_sha, kernel_card_sha, model_id,
+                  contract_version, critic_wrong_count, critic_doubtful_count,
+                  created_at, updated_at, lane, campaign_id, wave_id, track
+                )
+                SELECT
+                  id, app_id, app_kind,
+                  CASE owner_bot WHEN 'cos' THEN 'lead' WHEN 'lead' THEN 'lead' WHEN 'ea' THEN 'ea' ELSE 'worker' END,
+                  dedupe_key, title, state, priority,
+                  attempt, max_attempts, lease_owner, lease_expires_at, last_error,
+                  payload_json, eval_digest, critic_digest, gate_digest, pack_digest,
+                  kernel_soul_sha, kernel_memory_sha, kernel_card_sha, model_id,
+                  contract_version, critic_wrong_count, critic_doubtful_count,
+                  created_at, updated_at, lane, campaign_id, wave_id, track
+                FROM work_items;
+                DROP TABLE work_items;
+                ALTER TABLE work_items_3r RENAME TO work_items;
+                CREATE UNIQUE INDEX IF NOT EXISTS idx_work_items_active_dedupe
+                  ON work_items(dedupe_key)
+                  WHERE state NOT IN ('decided', 'distilled', 'failed');
+                CREATE INDEX IF NOT EXISTS idx_work_items_queue
+                  ON work_items(state, priority DESC, created_at ASC);
+                CREATE INDEX IF NOT EXISTS idx_work_items_app
+                  ON work_items(app_id, state);
+                "#,
+            );
+        }
+        if rebuild_dg {
+            sql.push_str(
+                r#"
+                CREATE TABLE decision_gates_3r (
+                  id TEXT PRIMARY KEY,
+                  work_item_id TEXT NOT NULL REFERENCES work_items(id) ON DELETE CASCADE,
+                  app_id TEXT NOT NULL,
+                  owner_bot TEXT NOT NULL CHECK(owner_bot IN ('lead', 'worker', 'ea')),
+                  title TEXT NOT NULL,
+                  summary_json TEXT NOT NULL,
+                  options_json TEXT NOT NULL DEFAULT '[]',
+                  evidence_json TEXT NOT NULL DEFAULT '[]',
+                  verdict_json TEXT,
+                  created_at INTEGER NOT NULL,
+                  updated_at INTEGER NOT NULL
+                );
+                INSERT INTO decision_gates_3r (
+                  id, work_item_id, app_id, owner_bot, title, summary_json,
+                  options_json, evidence_json, verdict_json, created_at, updated_at
+                )
+                SELECT
+                  id, work_item_id, app_id,
+                  CASE owner_bot WHEN 'cos' THEN 'lead' WHEN 'lead' THEN 'lead' WHEN 'ea' THEN 'ea' ELSE 'worker' END,
+                  title, summary_json, options_json, evidence_json, verdict_json, created_at, updated_at
+                FROM decision_gates;
+                DROP TABLE decision_gates;
+                ALTER TABLE decision_gates_3r RENAME TO decision_gates;
+                CREATE INDEX IF NOT EXISTS idx_decision_gates_work_item ON decision_gates(work_item_id);
+                CREATE INDEX IF NOT EXISTS idx_decision_gates_app ON decision_gates(app_id, updated_at DESC);
+                "#,
+            );
+        }
+        if rebuild_pq {
+            sql.push_str(
+                r#"
+                CREATE TABLE pending_questions_3r (
+                  id TEXT PRIMARY KEY,
+                  work_item_id TEXT NOT NULL REFERENCES work_items(id) ON DELETE CASCADE,
+                  owner_bot TEXT NOT NULL CHECK(owner_bot IN ('lead', 'worker', 'ea')),
+                  chat_id TEXT,
+                  question TEXT NOT NULL,
+                  options_json TEXT NOT NULL DEFAULT '[]',
+                  recommended_option TEXT,
+                  status TEXT NOT NULL CHECK(status IN ('open', 'answered', 'dismissed')),
+                  answer_text TEXT,
+                  answered_by TEXT,
+                  created_at INTEGER NOT NULL,
+                  answered_at INTEGER
+                );
+                INSERT INTO pending_questions_3r (
+                  id, work_item_id, owner_bot, chat_id, question, options_json,
+                  recommended_option, status, answer_text, answered_by, created_at, answered_at
+                )
+                SELECT
+                  id, work_item_id,
+                  CASE owner_bot WHEN 'cos' THEN 'lead' WHEN 'lead' THEN 'lead' WHEN 'ea' THEN 'ea' ELSE 'worker' END,
+                  chat_id, question, options_json, recommended_option, status,
+                  answer_text, answered_by, created_at, answered_at
+                FROM pending_questions;
+                DROP TABLE pending_questions;
+                ALTER TABLE pending_questions_3r RENAME TO pending_questions;
+                CREATE INDEX IF NOT EXISTS idx_pending_questions_status
+                  ON pending_questions(status, created_at ASC);
+                CREATE INDEX IF NOT EXISTS idx_pending_questions_work_item
+                  ON pending_questions(work_item_id, status);
+                "#,
+            );
+        }
+        sql.push_str("COMMIT;");
+
+        let rebuild_res = conn.execute_batch(&sql);
+        if let Err(err) = rebuild_res {
+            let _ = conn.execute_batch("ROLLBACK;");
+            let _ = conn.execute_batch("PRAGMA foreign_keys = ON;");
+            return Err(err.into());
+        }
+        let fk_check_res: Result<Vec<String>, rusqlite::Error> = (|| {
+            let mut fk_stmt = conn.prepare("PRAGMA foreign_key_check")?;
+            let rows = fk_stmt
+                .query_map([], |r| r.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(rows)
+        })();
+        let _ = conn.execute_batch("PRAGMA foreign_keys = ON;");
+        let fk_violations = fk_check_res?;
+        if !fk_violations.is_empty() {
+            return Err(StorageError::Forbidden(format!(
+                "foreign key violations after 3-role bot migration: {}",
+                fk_violations.join(", ")
+            )));
+        }
+    }
+
+    let has_table = |name: &str| -> bool {
+        conn.query_row(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1",
+            params![name],
+            |_| Ok(()),
+        )
+        .optional()
+        .ok()
+        .flatten()
+        .is_some()
+    };
+
+    if has_table("work_items") {
+        conn.execute_batch(
+            r#"
+            UPDATE work_items SET owner_bot = 'lead' WHERE owner_bot = 'cos';
+            UPDATE work_items SET owner_bot = 'worker' WHERE owner_bot IN ('sre', 'cicd', 'triage', 'app', 'etl');
+            "#,
+        )?;
+    }
+    if has_table("decision_gates") {
+        conn.execute_batch(
+            r#"
+            UPDATE decision_gates SET owner_bot = 'lead' WHERE owner_bot = 'cos';
+            UPDATE decision_gates SET owner_bot = 'worker' WHERE owner_bot IN ('sre', 'cicd', 'triage', 'app', 'etl');
+            "#,
+        )?;
+    }
+    if has_table("pending_questions") {
+        conn.execute_batch(
+            r#"
+            UPDATE pending_questions SET owner_bot = 'lead' WHERE owner_bot = 'cos';
+            UPDATE pending_questions SET owner_bot = 'worker' WHERE owner_bot IN ('sre', 'cicd', 'triage', 'app', 'etl');
+            "#,
+        )?;
+    }
+    if has_table("autonomy_grants") {
+        conn.execute_batch(
+            r#"
+            UPDATE autonomy_grants
+            SET status = 'revoked', revoked_reason = COALESCE(revoked_reason, 'superseded_by_3role_migration')
+            WHERE status = 'active'
+              AND bot_id IN ('sre', 'cicd', 'triage', 'app', 'etl', 'worker')
+              AND id NOT IN (
+                SELECT id FROM (
+                  SELECT id, ROW_NUMBER() OVER (PARTITION BY app_id ORDER BY granted_at DESC, id DESC) AS rn
+                  FROM autonomy_grants
+                  WHERE status = 'active' AND bot_id IN ('sre', 'cicd', 'triage', 'app', 'etl', 'worker')
+                ) WHERE rn = 1
+              );
+            UPDATE autonomy_grants SET bot_id = 'lead' WHERE bot_id = 'cos';
+            UPDATE autonomy_grants SET bot_id = 'worker' WHERE bot_id IN ('sre', 'cicd', 'triage', 'app', 'etl');
+            "#,
+        )?;
+    }
+    if has_table("bot_schedules") {
+        conn.execute_batch(
+            r#"
+            UPDATE bot_schedules SET bot_id = 'lead' WHERE bot_id = 'cos';
+            UPDATE bot_schedules SET bot_id = 'worker' WHERE bot_id IN ('sre', 'cicd', 'triage', 'app', 'etl');
+            "#,
+        )?;
+    }
+    if has_table("action_outbox") {
+        conn.execute_batch(
+            r#"
+            UPDATE action_outbox SET bot_id = 'lead' WHERE bot_id = 'cos';
+            UPDATE action_outbox SET bot_id = 'worker' WHERE bot_id IN ('sre', 'cicd', 'triage', 'app', 'etl');
+            "#,
+        )?;
+    }
+    if has_table("knowledge_entries") {
+        conn.execute_batch(
+            r#"
+            UPDATE knowledge_entries SET scope_id = 'lead' WHERE scope = 'bot' AND scope_id = 'cos';
+            UPDATE knowledge_entries SET scope_id = 'worker' WHERE scope = 'bot' AND scope_id IN ('sre', 'cicd', 'triage', 'app', 'etl');
+            "#,
+        )?;
+    }
+    if has_table("skill_events") {
+        conn.execute_batch(
+            r#"
+            UPDATE skill_events SET bot_id = 'lead' WHERE bot_id = 'cos';
+            UPDATE skill_events SET bot_id = 'worker' WHERE bot_id IN ('sre', 'cicd', 'triage', 'app', 'etl');
+            "#,
+        )?;
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone)]
+pub struct NewPendingQuestionInput {
+    pub id: String,
+    pub work_item_id: String,
+    pub owner_bot: BotId,
+    pub chat_id: Option<String>,
+    pub question: String,
+    pub options: Vec<PendingQuestionOption>,
+    pub recommended_option: Option<String>,
+    pub created_at: i64,
 }
 
 #[derive(Debug, Clone)]
@@ -462,6 +917,12 @@ impl CoreDb {
                  WHERE l.app_id = w.app_id
                    AND l.expires_at > ?1
                    AND l.work_item_id != w.id
+               )
+               AND NOT EXISTS (
+                 SELECT 1 FROM work_item_deps d
+                 JOIN work_items dep ON dep.id = d.depends_on_id
+                 WHERE d.work_item_id = w.id
+                   AND dep.state NOT IN ('review_ready', 'decided', 'distilled')
                )
                {exclusion_sql}
              ORDER BY CASE WHEN w.lane = 'ops' THEN 0 ELSE 1 END ASC, w.priority DESC, w.created_at ASC, w.id ASC
@@ -785,6 +1246,118 @@ impl CoreDb {
         Ok(changed > 0)
     }
 
+    /// Releases only `app_locks` held by `work_item_id` (never clobbers another item's lock).
+    pub fn release_app_lock_for_work_item(&self, work_item_id: &str) -> StorageResult<bool> {
+        self.assert_active()?;
+        let conn = self.lock_conn();
+        let changed = conn.execute(
+            "DELETE FROM app_locks WHERE work_item_id = ?1",
+            params![work_item_id],
+        )?;
+        Ok(changed > 0)
+    }
+
+    /// Marks any open `pending_questions` for `work_item_id` as `'dismissed'` so cancelled
+    /// or overruled items never strand open questions in `review_wip` or the UI.
+    pub fn dismiss_open_pending_questions(
+        &self,
+        work_item_id: &str,
+        now_ms: i64,
+    ) -> StorageResult<usize> {
+        self.assert_active()?;
+        let conn = self.lock_conn();
+        let changed = conn.execute(
+            "UPDATE pending_questions
+             SET status = 'dismissed', answered_at = ?2
+             WHERE work_item_id = ?1 AND status = 'open'",
+            params![work_item_id, now_ms],
+        )?;
+        Ok(changed)
+    }
+
+    /// Direct SQLite check (no row-limit truncation) for whether any non-terminal work item
+    /// references `worktree_id` in its `payload_json`.
+    pub fn has_active_work_item_for_worktree(&self, worktree_id: &str) -> StorageResult<bool> {
+        let conn = self.lock_conn();
+        let cnt: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM work_items
+             WHERE state NOT IN ('decided', 'distilled', 'failed')
+               AND json_extract(payload_json, '$.worktree_id') = ?1",
+            params![worktree_id],
+            |r| r.get(0),
+        )?;
+        Ok(cnt > 0)
+    }
+
+    /// Atomically rescopes an unreviewed work item back to `queued` with `attempt = 0`,
+    /// merges `payload_patch`, clears any active lease (fencing off in-flight attempts),
+    /// releases only this item's `app_locks`, and dismisses open `pending_questions`.
+    pub fn rescope_work_item_to_queued(
+        &self,
+        work_item_id: &str,
+        payload_patch: &Value,
+        last_error: Option<&str>,
+        now_ms: i64,
+    ) -> StorageResult<WorkItem> {
+        self.assert_active()?;
+        let mut conn = self.lock_conn();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let select_sql = format!("SELECT {WORK_ITEM_COLS} FROM work_items WHERE id = ?1");
+        let current: WorkItem = tx
+            .query_row(&select_sql, params![work_item_id], map_work_item)
+            .optional()?
+            .ok_or_else(|| StorageError::NotFound(work_item_id.to_string()))?;
+        if matches!(
+            current.state,
+            WorkItemState::ReviewReady | WorkItemState::Decided | WorkItemState::Distilled
+        ) {
+            return Err(StorageError::Forbidden(format!(
+                "cannot rescope work_item {} in state {}",
+                current.id,
+                current.state.as_str()
+            )));
+        }
+        let mut payload = current.payload;
+        if !payload.is_object() {
+            payload = json!({});
+        }
+        if let (Some(dst), Some(src)) = (payload.as_object_mut(), payload_patch.as_object()) {
+            for (k, v) in src {
+                dst.insert(k.clone(), v.clone());
+            }
+        }
+        let payload_json = serde_json::to_string(&payload)?;
+        tx.execute(
+            "UPDATE work_items
+             SET state = 'queued',
+                 attempt = 0,
+                 lease_owner = NULL,
+                 lease_expires_at = NULL,
+                 last_error = ?2,
+                 eval_digest = NULL,
+                 critic_digest = NULL,
+                 gate_digest = NULL,
+                 pack_digest = NULL,
+                 payload_json = ?3,
+                 updated_at = ?4
+             WHERE id = ?1",
+            params![work_item_id, last_error, payload_json, now_ms],
+        )?;
+        tx.execute(
+            "DELETE FROM app_locks WHERE work_item_id = ?1",
+            params![work_item_id],
+        )?;
+        tx.execute(
+            "UPDATE pending_questions
+             SET status = 'dismissed', answered_at = ?2
+             WHERE work_item_id = ?1 AND status = 'open'",
+            params![work_item_id, now_ms],
+        )?;
+        let updated = tx.query_row(&select_sql, params![work_item_id], map_work_item)?;
+        tx.commit()?;
+        Ok(updated)
+    }
+
     pub fn get_work_item(&self, id: &str) -> StorageResult<Option<WorkItem>> {
         let conn = self.lock_conn();
         let sql = format!("SELECT {WORK_ITEM_COLS} FROM work_items WHERE id = ?1");
@@ -792,6 +1365,40 @@ impl CoreDb {
             .query_row(&sql, params![id], map_work_item)
             .optional()?;
         Ok(item)
+    }
+
+    /// Merges top-level JSON fields from `patch` into `work_items.payload_json`.
+    pub fn merge_work_item_payload(
+        &self,
+        work_item_id: &str,
+        patch: &Value,
+        now_ms: i64,
+    ) -> StorageResult<WorkItem> {
+        self.assert_active()?;
+        let mut conn = self.lock_conn();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let select_sql = format!("SELECT {WORK_ITEM_COLS} FROM work_items WHERE id = ?1");
+        let current: WorkItem = tx
+            .query_row(&select_sql, params![work_item_id], map_work_item)
+            .optional()?
+            .ok_or_else(|| StorageError::NotFound(work_item_id.to_string()))?;
+        let mut payload = current.payload;
+        if !payload.is_object() {
+            payload = json!({});
+        }
+        if let (Some(dst), Some(src)) = (payload.as_object_mut(), patch.as_object()) {
+            for (k, v) in src {
+                dst.insert(k.clone(), v.clone());
+            }
+        }
+        let payload_json = serde_json::to_string(&payload)?;
+        tx.execute(
+            "UPDATE work_items SET payload_json = ?2, updated_at = ?3 WHERE id = ?1",
+            params![work_item_id, payload_json, now_ms],
+        )?;
+        let updated = tx.query_row(&select_sql, params![work_item_id], map_work_item)?;
+        tx.commit()?;
+        Ok(updated)
     }
 
     pub fn list_work_items(
@@ -1319,7 +1926,7 @@ mod tests {
             id: id.into(),
             app_id: app_id.into(),
             app_kind: AppKind::Service,
-            owner_bot: BotId::Sre,
+            owner_bot: BotId::Worker,
             dedupe_key: dedupe_key.into(),
             title: "Investigate OOM".into(),
             priority: 10,
@@ -1348,7 +1955,7 @@ mod tests {
             id: "gate-wi-m1".into(),
             work_item_id: "wi-m1".into(),
             app_id: "app-a".into(),
-            owner_bot: BotId::Sre,
+            owner_bot: BotId::Worker,
             title: "t".into(),
             summary: DecisionSummary {
                 headline: "h".into(),
@@ -1379,7 +1986,7 @@ mod tests {
         )
         .unwrap();
 
-        let metrics = db.compute_bot_metrics(BotId::Sre).unwrap();
+        let metrics = db.compute_bot_metrics(BotId::Worker).unwrap();
         assert_eq!(metrics.total_decided, 1);
         assert_eq!(metrics.critic_false_pass_count, 1);
         assert_eq!(metrics.writer_rejected_count, 1);
@@ -1394,24 +2001,22 @@ mod tests {
         db.enqueue_work_item(&sample_input("wi-lim-2", "app-b", "lim:2"))
             .unwrap();
         let mut other = sample_input("wi-lim-3", "app-c", "lim:3");
-        other.owner_bot = BotId::App;
+        other.owner_bot = BotId::Lead;
         db.enqueue_work_item(&other).unwrap();
 
-        let limits = vec![(BotId::Sre, 1u32)];
+        let limits = vec![(BotId::Worker, 1u32)];
         let first = db
             .claim_next_work_item_with_limits("exec", None, 60_000, 1_100, &limits)
             .unwrap()
             .unwrap();
-        assert_eq!(first.owner_bot, BotId::Sre);
+        assert_eq!(first.owner_bot, BotId::Worker);
 
-        // Sre is now at its limit of 1; the next claim must skip Sre and take the App item.
         let second = db
             .claim_next_work_item_with_limits("exec", None, 60_000, 1_200, &limits)
             .unwrap()
             .unwrap();
-        assert_eq!(second.owner_bot, BotId::App);
+        assert_eq!(second.owner_bot, BotId::Lead);
 
-        // No eligible items remain while Sre is saturated.
         assert!(db
             .claim_next_work_item_with_limits("exec", None, 60_000, 1_300, &limits)
             .unwrap()
@@ -1517,7 +2122,7 @@ mod tests {
 
         // Bot-1 claims wi-1 and acquires app-a lock.
         let c1 = db
-            .claim_next_work_item("bot-1", Some(BotId::Sre), 1000, 5_000)
+            .claim_next_work_item("bot-1", Some(BotId::Worker), 1000, 5_000)
             .unwrap()
             .unwrap();
         assert_eq!(c1.id, "wi-1");
@@ -1526,13 +2131,13 @@ mod tests {
 
         // Bot-2 cannot claim wi-1 OR wi-2 while app-a lock is active.
         assert!(db
-            .claim_next_work_item("bot-2", Some(BotId::Sre), 1000, 5_500)
+            .claim_next_work_item("bot-2", Some(BotId::Worker), 1000, 5_500)
             .unwrap()
             .is_none());
 
         // After lease expires (now = 6_500 > 6_000), Bot-2 reclaims wi-1 (attempt 2).
         let c2 = db
-            .claim_next_work_item("bot-2", Some(BotId::Sre), 1000, 6_500)
+            .claim_next_work_item("bot-2", Some(BotId::Worker), 1000, 6_500)
             .unwrap()
             .unwrap();
         assert_eq!(c2.id, "wi-1");
@@ -1541,7 +2146,7 @@ mod tests {
 
         // After second expiry (now = 8_000), Bot-1 claims attempt 3 (max_attempts = 3).
         let c3 = db
-            .claim_next_work_item("bot-1", Some(BotId::Sre), 1000, 8_000)
+            .claim_next_work_item("bot-1", Some(BotId::Worker), 1000, 8_000)
             .unwrap()
             .unwrap();
         assert_eq!(c3.id, "wi-1");
@@ -1564,7 +2169,7 @@ mod tests {
 
         // After wi-1's lease expires, wi-1 is reaped to Failed (attempt == max_attempts) and wi-2 is claimed!
         let next = db
-            .claim_next_work_item("bot-2", Some(BotId::Sre), 1000, 9_500)
+            .claim_next_work_item("bot-2", Some(BotId::Worker), 1000, 9_500)
             .unwrap()
             .unwrap();
         assert_eq!(next.id, "wi-2");
@@ -1578,13 +2183,13 @@ mod tests {
         let wi = sample_input("wi-reap-1", "app-a", "key-reap-1");
         db.enqueue_work_item(&wi).unwrap();
         // Default max_attempts = 3: exhaust all 3 attempts with expired leases.
-        db.claim_next_work_item("bot-1", Some(BotId::Sre), 500, 1_000)
+        db.claim_next_work_item("bot-1", Some(BotId::Worker), 500, 1_000)
             .unwrap()
             .unwrap();
-        db.claim_next_work_item("bot-1", Some(BotId::Sre), 500, 2_000)
+        db.claim_next_work_item("bot-1", Some(BotId::Worker), 500, 2_000)
             .unwrap()
             .unwrap();
-        db.claim_next_work_item("bot-1", Some(BotId::Sre), 500, 3_000)
+        db.claim_next_work_item("bot-1", Some(BotId::Worker), 500, 3_000)
             .unwrap()
             .unwrap();
         assert!(db.reap_expired_work_items(3_200).unwrap().is_empty());
@@ -1592,6 +2197,224 @@ mod tests {
         assert_eq!(reaped.len(), 1);
         assert_eq!(reaped[0].id, "wi-reap-1");
         assert_eq!(reaped[0].state, WorkItemState::Failed);
+    }
+
+    #[test]
+    fn phase2_migration_rebuilds_work_items_safely_with_nonempty_decision_gates() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "PRAGMA foreign_keys = ON;
+             CREATE TABLE work_items (
+               id TEXT PRIMARY KEY,
+               app_id TEXT NOT NULL,
+               app_kind TEXT NOT NULL,
+               owner_bot TEXT NOT NULL,
+               dedupe_key TEXT NOT NULL,
+               title TEXT NOT NULL,
+               state TEXT NOT NULL CHECK (state IN (
+                 'queued','leased','executing','eval_running',
+                 'critic_review','review_ready','decided','distilled','failed'
+               )),
+               priority INTEGER NOT NULL DEFAULT 0,
+               attempt INTEGER NOT NULL DEFAULT 0,
+               max_attempts INTEGER NOT NULL DEFAULT 3,
+               lease_owner TEXT,
+               lease_expires_at INTEGER,
+               last_error TEXT,
+               payload_json TEXT NOT NULL,
+               eval_digest TEXT,
+               critic_digest TEXT,
+               gate_digest TEXT,
+               pack_digest TEXT,
+               created_at INTEGER NOT NULL,
+               updated_at INTEGER NOT NULL,
+               lane TEXT NOT NULL DEFAULT 'ops',
+               campaign_id TEXT,
+               wave_id TEXT,
+               track TEXT,
+               critic_wrong_count INTEGER,
+               critic_doubtful_count INTEGER,
+               kernel_soul_sha TEXT,
+               kernel_memory_sha TEXT,
+               kernel_card_sha TEXT,
+               model_id TEXT,
+               contract_version INTEGER
+             );
+             CREATE TABLE decision_gates (
+               id TEXT PRIMARY KEY,
+               work_item_id TEXT NOT NULL REFERENCES work_items(id) ON DELETE CASCADE,
+               app_id TEXT NOT NULL,
+               owner_bot TEXT NOT NULL,
+               title TEXT NOT NULL,
+               summary_json TEXT NOT NULL,
+               options_json TEXT NOT NULL,
+               evidence_json TEXT NOT NULL,
+               verdict_json TEXT,
+               created_at INTEGER NOT NULL,
+               updated_at INTEGER NOT NULL
+             );
+             INSERT INTO work_items
+               (id, app_id, app_kind, owner_bot, dedupe_key, title, state, priority,
+                attempt, max_attempts, payload_json, created_at, updated_at)
+             VALUES ('wi-legacy', 'app-a', 'service', 'sre', 'k1', 'Legacy', 'executing',
+                     0, 1, 3, '{}', 1000, 1000);
+             INSERT INTO decision_gates
+               (id, work_item_id, app_id, owner_bot, title, summary_json, options_json,
+                evidence_json, created_at, updated_at)
+             VALUES ('gate-legacy', 'wi-legacy', 'app-a', 'sre', 'Gate', '{}', '[]', '[]', 1000, 1000);",
+        )
+        .unwrap();
+
+        migrate_work_items_phase2_waiting_and_dag(&conn).unwrap();
+
+        let fk_on: i64 = conn
+            .query_row("PRAGMA foreign_keys", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(fk_on, 1, "PRAGMA foreign_keys must be restored to ON");
+
+        let gate_cnt: i64 = conn
+            .query_row("SELECT COUNT(*) FROM decision_gates WHERE id = 'gate-legacy'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(gate_cnt, 1, "existing decision_gates row must survive rebuild");
+
+        conn.execute(
+            "UPDATE work_items SET state = 'waiting_for_answer' WHERE id = 'wi-legacy'",
+            [],
+        )
+        .unwrap();
+
+        migrate_bot_ids_to_3_roles(&conn).unwrap();
+        let migrated_bot: String = conn
+            .query_row("SELECT owner_bot FROM work_items WHERE id = 'wi-legacy'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(migrated_bot, "worker");
+        let gate_bot: String = conn
+            .query_row("SELECT owner_bot FROM decision_gates WHERE id = 'gate-legacy'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(gate_bot, "worker");
+    }
+
+    #[test]
+    fn pending_question_suspends_releases_lock_and_answer_resumes_with_attempt_credit() {
+        let db = CoreDb::open_in_memory().unwrap();
+        db.enqueue_work_item(&sample_input("wi-q1", "app-a", "q:1"))
+            .unwrap();
+        let claimed = db
+            .claim_next_work_item("exec", Some(BotId::Worker), 60_000, 1_100)
+            .unwrap()
+            .unwrap();
+        assert_eq!(claimed.attempt, 1);
+        db.acquire_app_lock("app-a", "exec", "wi-q1", 60_000, 1_100)
+            .unwrap()
+            .unwrap();
+        db.transition_work_item(&TransitionWorkItemArgs {
+            work_item_id: "wi-q1".into(),
+            next_state: WorkItemState::Executing,
+            lease_owner: Some("exec".into()),
+            renew_lease_ttl_ms: Some(60_000),
+            last_error: None,
+            eval_digest: None,
+            critic_digest: None,
+            gate_digest: None,
+            pack_digest: None,
+            now_ms: 1_200,
+        })
+        .unwrap();
+
+        let (q, suspended) = db
+            .create_pending_question(&NewPendingQuestionInput {
+                id: "pq-1".into(),
+                work_item_id: "wi-q1".into(),
+                owner_bot: BotId::Worker,
+                chat_id: Some("bot:worker".into()),
+                question: "Should we roll back staging or patch forward?".into(),
+                options: vec![orca_protocol::PendingQuestionOption {
+                    id: "patch".into(),
+                    label: "Patch forward".into(),
+                    description: None,
+                    recommended: true,
+                }],
+                recommended_option: Some("patch".into()),
+                created_at: 1_300,
+            })
+            .unwrap();
+        assert_eq!(q.status, "open");
+        assert_eq!(suspended.state, WorkItemState::WaitingForAnswer);
+        assert!(suspended.lease_owner.is_none());
+        assert_eq!(db.count_open_pending_questions().unwrap(), 1);
+        // App lock must be released immediately so another bot is not blocked on app-a!
+        assert!(db
+            .acquire_app_lock("app-a", "other-worker", "wi-other", 60_000, 1_350)
+            .unwrap()
+            .is_some());
+
+        let (answered, resumed) = db
+            .answer_pending_question("pq-1", "Patch forward (patch)", "human", 1_400)
+            .unwrap();
+        assert_eq!(answered.status, "answered");
+        assert_eq!(db.count_open_pending_questions().unwrap(), 0);
+        assert_eq!(resumed.state, WorkItemState::Queued);
+        assert_eq!(resumed.attempt, 0, "attempt credit must be restored on resume");
+        let answers = resumed.payload["human_answers"].as_array().unwrap();
+        assert_eq!(answers.len(), 1);
+        assert_eq!(answers[0]["answer"], "Patch forward (patch)");
+    }
+
+    #[test]
+    fn work_item_deps_gates_claiming_and_rejects_cycles() {
+        let db = CoreDb::open_in_memory().unwrap();
+        db.enqueue_work_item(&sample_input("wi-up", "app-a", "dag:up"))
+            .unwrap();
+        let mut down = sample_input("wi-down", "app-b", "dag:down");
+        down.priority = 100; // higher priority than wi-up, yet must wait!
+        db.enqueue_work_item(&down).unwrap();
+        db.add_work_item_deps("wi-down", &["wi-up".to_string()])
+            .unwrap();
+
+        // Cycle rejection: wi-up cannot depend on wi-down.
+        assert!(matches!(
+            db.add_work_item_deps("wi-up", &["wi-down".to_string()]),
+            Err(StorageError::Forbidden(_))
+        ));
+
+        // First claim must pick wi-up, skipping higher-priority blocked wi-down.
+        let c1 = db
+            .claim_next_work_item("exec", None, 60_000, 1_100)
+            .unwrap()
+            .unwrap();
+        assert_eq!(c1.id, "wi-up");
+        // While wi-up is still leased/in-progress, wi-down remains blocked.
+        assert!(db
+            .claim_next_work_item("exec", None, 60_000, 1_200)
+            .unwrap()
+            .is_none());
+
+        // Move wi-up to review_ready -> wi-down becomes claimable immediately!
+        for st in [
+            WorkItemState::Executing,
+            WorkItemState::EvalRunning,
+            WorkItemState::CriticReview,
+            WorkItemState::ReviewReady,
+        ] {
+            db.transition_work_item(&TransitionWorkItemArgs {
+                work_item_id: "wi-up".into(),
+                next_state: st,
+                lease_owner: Some("exec".into()),
+                renew_lease_ttl_ms: Some(60_000),
+                last_error: None,
+                eval_digest: Some("e".into()),
+                critic_digest: Some("c".into()),
+                gate_digest: Some("g".into()),
+                pack_digest: Some("p".into()),
+                now_ms: 1_300,
+            })
+            .unwrap();
+        }
+        let c2 = db
+            .claim_next_work_item("exec", None, 60_000, 1_400)
+            .unwrap()
+            .unwrap();
+        assert_eq!(c2.id, "wi-down");
     }
 }
 
@@ -1712,4 +2535,343 @@ impl CoreDb {
         )?;
         Ok(())
     }
+
+    /// Adds DAG `depends_on` edges for `work_item_id`, rejecting self-loops, missing upstreams,
+    /// and any cycle in `work_item_deps`.
+    pub fn add_work_item_deps(
+        &self,
+        work_item_id: &str,
+        depends_on: &[String],
+    ) -> StorageResult<()> {
+        if depends_on.is_empty() {
+            return Ok(());
+        }
+        self.assert_active()?;
+        validate_slug(work_item_id).map_err(StorageError::Forbidden)?;
+        let mut conn = self.lock_conn();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let exists: Option<String> = tx
+            .query_row(
+                "SELECT id FROM work_items WHERE id = ?1",
+                params![work_item_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if exists.is_none() {
+            return Err(StorageError::NotFound(work_item_id.to_string()));
+        }
+
+        for dep in depends_on {
+            validate_slug(dep).map_err(StorageError::Forbidden)?;
+            if dep == work_item_id {
+                return Err(StorageError::Forbidden(format!(
+                    "work_item '{work_item_id}' cannot depend on itself"
+                )));
+            }
+            let dep_exists: Option<String> = tx
+                .query_row(
+                    "SELECT id FROM work_items WHERE id = ?1",
+                    params![dep],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if dep_exists.is_none() {
+                return Err(StorageError::NotFound(dep.clone()));
+            }
+            // Cycle detection: if `dep` already transitively depends on `work_item_id`, reject.
+            let mut stack = vec![dep.clone()];
+            let mut visited = HashSet::new();
+            while let Some(cur) = stack.pop() {
+                if !visited.insert(cur.clone()) {
+                    continue;
+                }
+                let mut stmt = tx.prepare(
+                    "SELECT depends_on_id FROM work_item_deps WHERE work_item_id = ?1",
+                )?;
+                let parents: Vec<String> = stmt
+                    .query_map(params![cur], |r| r.get(0))?
+                    .collect::<rusqlite::Result<_>>()?;
+                drop(stmt);
+                for p in parents {
+                    if p == work_item_id {
+                        return Err(StorageError::Forbidden(format!(
+                            "dependency cycle detected: {work_item_id} -> {dep}"
+                        )));
+                    }
+                    stack.push(p);
+                }
+            }
+            tx.execute(
+                "INSERT OR IGNORE INTO work_item_deps (work_item_id, depends_on_id) VALUES (?1, ?2)",
+                params![work_item_id, dep],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn list_work_item_deps(&self, work_item_id: &str) -> StorageResult<Vec<WorkItem>> {
+        let conn = self.lock_conn();
+        let sql = format!(
+            "SELECT {} FROM work_items w
+             JOIN work_item_deps d ON d.depends_on_id = w.id
+             WHERE d.work_item_id = ?1
+             ORDER BY w.created_at ASC, w.id ASC",
+            WORK_ITEM_COLS
+                .split(',')
+                .map(|c| format!("w.{}", c.trim()))
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt
+            .query_map(params![work_item_id], map_work_item)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    /// Creates an open clarifying question, suspends the work item (`Executing -> WaitingForAnswer`),
+    /// and immediately releases `app_locks` and the worker lease.
+    pub fn create_pending_question(
+        &self,
+        input: &NewPendingQuestionInput,
+    ) -> StorageResult<(PendingQuestionRecord, WorkItem)> {
+        self.assert_active()?;
+        let mut conn = self.lock_conn();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let select_sql = format!("SELECT {WORK_ITEM_COLS} FROM work_items WHERE id = ?1");
+        let current: WorkItem = tx
+            .query_row(&select_sql, params![input.work_item_id], map_work_item)
+            .optional()?
+            .ok_or_else(|| StorageError::NotFound(input.work_item_id.clone()))?;
+
+        if current.state != WorkItemState::Executing
+            && current.state != WorkItemState::WaitingForAnswer
+        {
+            return Err(StorageError::Forbidden(format!(
+                "cannot ask clarifying question while work_item {} is in state {}",
+                current.id,
+                current.state.as_str()
+            )));
+        }
+
+        let options_json = serde_json::to_string(&input.options)?;
+        tx.execute(
+            "INSERT INTO pending_questions
+               (id, work_item_id, owner_bot, chat_id, question, options_json, recommended_option,
+                status, answer_text, answered_by, created_at, answered_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'open', NULL, NULL, ?8, NULL)",
+            params![
+                input.id,
+                input.work_item_id,
+                input.owner_bot.as_str(),
+                input.chat_id,
+                input.question,
+                options_json,
+                input.recommended_option,
+                input.created_at,
+            ],
+        )?;
+
+        tx.execute(
+            "UPDATE work_items
+             SET state = 'waiting_for_answer',
+                 lease_owner = NULL,
+                 lease_expires_at = NULL,
+                 updated_at = ?2
+             WHERE id = ?1",
+            params![input.work_item_id, input.created_at],
+        )?;
+        tx.execute(
+            "DELETE FROM app_locks WHERE work_item_id = ?1",
+            params![input.work_item_id],
+        )?;
+
+        let updated_item =
+            tx.query_row(&select_sql, params![input.work_item_id], map_work_item)?;
+        tx.commit()?;
+        let rec = PendingQuestionRecord {
+            id: input.id.clone(),
+            work_item_id: input.work_item_id.clone(),
+            owner_bot: input.owner_bot,
+            chat_id: input.chat_id.clone(),
+            question: input.question.clone(),
+            options: input.options.clone(),
+            recommended_option: input.recommended_option.clone(),
+            status: "open".into(),
+            answer_text: None,
+            answered_by: None,
+            created_at: input.created_at,
+            answered_at: None,
+        };
+        Ok((rec, updated_item))
+    }
+
+    pub fn list_pending_questions(
+        &self,
+        pending_only: bool,
+        work_item_id: Option<&str>,
+        owner_bot: Option<BotId>,
+        limit: usize,
+    ) -> StorageResult<Vec<PendingQuestionRecord>> {
+        let conn = self.lock_conn();
+        let cap = limit.clamp(1, 500) as i64;
+        let mut stmt = conn.prepare(
+            "SELECT id, work_item_id, owner_bot, chat_id, question, options_json,
+                    recommended_option, status, answer_text, answered_by, created_at, answered_at
+             FROM pending_questions
+             WHERE (?1 = 0 OR status = 'open')
+               AND (?2 IS NULL OR work_item_id = ?2)
+               AND (?3 IS NULL OR owner_bot = ?3)
+             ORDER BY created_at ASC, id ASC
+             LIMIT ?4",
+        )?;
+        let rows = stmt
+            .query_map(
+                params![
+                    if pending_only { 1 } else { 0 },
+                    work_item_id,
+                    owner_bot.map(|b| b.as_str()),
+                    cap,
+                ],
+                map_pending_question,
+            )?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    pub fn count_open_pending_questions(&self) -> StorageResult<usize> {
+        let conn = self.lock_conn();
+        let cnt: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM pending_questions WHERE status = 'open'",
+            [],
+            |r| r.get(0),
+        )?;
+        Ok(cnt.max(0) as usize)
+    }
+
+    /// Answers an open clarifying question, appends the human answer to `work_item.payload.human_answers`,
+    /// restores the attempt credit, and transitions `WaitingForAnswer -> Queued` once all open questions
+    /// for that work item are answered.
+    pub fn answer_pending_question(
+        &self,
+        question_id: &str,
+        answer_text: &str,
+        answered_by: &str,
+        now_ms: i64,
+    ) -> StorageResult<(PendingQuestionRecord, WorkItem)> {
+        self.assert_active()?;
+        let mut conn = self.lock_conn();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        let existing: PendingQuestionRecord = tx
+            .query_row(
+                "SELECT id, work_item_id, owner_bot, chat_id, question, options_json,
+                        recommended_option, status, answer_text, answered_by, created_at, answered_at
+                 FROM pending_questions WHERE id = ?1",
+                params![question_id],
+                map_pending_question,
+            )
+            .optional()?
+            .ok_or_else(|| StorageError::NotFound(question_id.to_string()))?;
+
+        if existing.status != "open" {
+            return Err(StorageError::Forbidden(format!(
+                "question {question_id} is already {}",
+                existing.status
+            )));
+        }
+
+        tx.execute(
+            "UPDATE pending_questions
+             SET status = 'answered', answer_text = ?2, answered_by = ?3, answered_at = ?4
+             WHERE id = ?1",
+            params![question_id, answer_text, answered_by, now_ms],
+        )?;
+
+        let select_sql = format!("SELECT {WORK_ITEM_COLS} FROM work_items WHERE id = ?1");
+        let item: WorkItem = tx
+            .query_row(&select_sql, params![existing.work_item_id], map_work_item)
+            .optional()?
+            .ok_or_else(|| StorageError::NotFound(existing.work_item_id.clone()))?;
+
+        let mut payload = item.payload.clone();
+        if !payload.is_object() {
+            payload = json!({});
+        }
+        if let Some(obj) = payload.as_object_mut() {
+            let entry = obj
+                .entry("human_answers")
+                .or_insert_with(|| Value::Array(Vec::new()));
+            if !entry.is_array() {
+                *entry = Value::Array(Vec::new());
+            }
+            if let Some(arr) = entry.as_array_mut() {
+                arr.push(json!({
+                    "question_id": question_id,
+                    "question": existing.question,
+                    "answer": answer_text,
+                    "answered_by": answered_by,
+                    "answered_at": now_ms,
+                }));
+            }
+        }
+        let payload_json = serde_json::to_string(&payload)?;
+
+        let remaining_open: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM pending_questions WHERE work_item_id = ?1 AND status = 'open'",
+            params![existing.work_item_id],
+            |r| r.get(0),
+        )?;
+
+        if remaining_open == 0 && item.state == WorkItemState::WaitingForAnswer {
+            tx.execute(
+                "UPDATE work_items
+                 SET state = 'queued',
+                     attempt = MAX(0, attempt - 1),
+                     payload_json = ?2,
+                     updated_at = ?3
+                 WHERE id = ?1",
+                params![existing.work_item_id, payload_json, now_ms],
+            )?;
+        } else {
+            tx.execute(
+                "UPDATE work_items SET payload_json = ?2, updated_at = ?3 WHERE id = ?1",
+                params![existing.work_item_id, payload_json, now_ms],
+            )?;
+        }
+
+        let updated_item =
+            tx.query_row(&select_sql, params![existing.work_item_id], map_work_item)?;
+        tx.commit()?;
+
+        let mut answered = existing;
+        answered.status = "answered".into();
+        answered.answer_text = Some(answer_text.to_string());
+        answered.answered_by = Some(answered_by.to_string());
+        answered.answered_at = Some(now_ms);
+        Ok((answered, updated_item))
+    }
+}
+
+fn map_pending_question(row: &Row<'_>) -> rusqlite::Result<PendingQuestionRecord> {
+    let bot_s: String = row.get(2)?;
+    let owner_bot = BotId::from_str(&bot_s).unwrap_or(BotId::Lead);
+    let options_json: String = row.get(5)?;
+    let options: Vec<PendingQuestionOption> =
+        serde_json::from_str(&options_json).unwrap_or_default();
+    Ok(PendingQuestionRecord {
+        id: row.get(0)?,
+        work_item_id: row.get(1)?,
+        owner_bot,
+        chat_id: row.get(3)?,
+        question: row.get(4)?,
+        options,
+        recommended_option: row.get(6)?,
+        status: row.get(7)?,
+        answer_text: row.get(8)?,
+        answered_by: row.get(9)?,
+        created_at: row.get(10)?,
+        answered_at: row.get(11)?,
+    })
 }

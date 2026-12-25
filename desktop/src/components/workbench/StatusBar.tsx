@@ -1,4 +1,5 @@
 import { AlertTriangle, Bot, CheckCircle2, GitBranch, Inbox, ShieldAlert, TerminalSquare } from 'lucide-react'
+import { useShallow } from 'zustand/react/shallow'
 import { useAcpModalStore } from '../../stores/acpModalStore'
 import { useAmbientStore } from '../../stores/ambientStore'
 import { useLayoutStore } from '../../stores/layoutStore'
@@ -7,7 +8,13 @@ import { useSchedulerStore } from '../../stores/schedulerStore'
 import { useWorkspaceStore } from '../../stores/workspaceStore'
 
 export function StatusBar() {
-  const { health, worktrees, activeWorktreeId, gitSummaries } = useWorkspaceStore()
+  const { health, activeWorktree, gitSummary } = useWorkspaceStore(
+    useShallow((s) => ({
+      health: s.health,
+      activeWorktree: s.worktrees.find((w) => w.id === s.activeWorktreeId) ?? null,
+      gitSummary: s.activeWorktreeId ? s.gitSummaries[s.activeWorktreeId] : undefined,
+    })),
+  )
   const bridgeStatus = useLayoutStore((s) => s.bridgeStatus)
   const openBuildInspector = useLayoutStore((s) => s.openBuildInspector)
   const toggleTerminalDock = useLayoutStore((s) => s.toggleTerminalDock)
@@ -27,8 +34,6 @@ export function StatusBar() {
   const watchdogStatus = useAmbientStore((s) => s.watchdogStatus)
   const unreadBriefingsCount = useAmbientStore((s) => s.unreadBriefingsCount)
 
-  const activeWorktree = worktrees.find((w) => w.id === activeWorktreeId) ?? null
-  const gitSummary = activeWorktreeId ? gitSummaries[activeWorktreeId] : undefined
   const branchLabel = activeWorktree
     ? activeWorktree.branch || activeWorktree.path.split(/[\\/]/).pop() || activeWorktree.id
     : null

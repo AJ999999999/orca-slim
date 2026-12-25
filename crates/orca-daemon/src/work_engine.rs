@@ -869,7 +869,7 @@ mod tests {
             id: wi_id.into(),
             app_id: "sample-app".into(),
             app_kind: AppKind::Service,
-            owner_bot: BotId::App,
+            owner_bot: BotId::Worker,
             dedupe_key: "dedupe-bounce".into(),
             title: "Bounce test".into(),
             priority: 1,
@@ -904,7 +904,7 @@ mod tests {
         // Attempt 1 & 2: bounce critic_review -> executing
         for expected_attempt in 1..=2 {
             let claimed = db
-                .claim_next_work_item("bot-app", Some(BotId::App), 500, 2000 + expected_attempt * 1000)
+                .claim_next_work_item("bot-app", Some(BotId::Worker), 500, 2000 + expected_attempt * 1000)
                 .unwrap()
                 .unwrap();
             assert_eq!(claimed.attempt, expected_attempt as i32);
@@ -951,7 +951,7 @@ mod tests {
 
         // Attempt 3 (max_attempts = 3): wrong_count > 0 transitions to failed!
         let claimed = db
-            .claim_next_work_item("bot-app", Some(BotId::App), 500, 6000)
+            .claim_next_work_item("bot-app", Some(BotId::Worker), 500, 6000)
             .unwrap()
             .unwrap();
         assert_eq!(claimed.attempt, 3);

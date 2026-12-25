@@ -71,7 +71,7 @@ export function ApprovalModal({
             <ShieldAlert size={17} style={{ color: 'var(--amber)' }} />
             <span>Permission Request</span>
           </div>
-          <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 'var(--space-1-5)' }}>
             <span className="acp-pill">session {record.session_id.slice(0, 8)}</span>
             {queueLength > 1 && <span className="acp-pill amber">1 of {queueLength}</span>}
           </div>
@@ -80,7 +80,7 @@ export function ApprovalModal({
         <div className="acp-modal-body">
           {error && <div className="acp-error-banner">{error}</div>}
 
-          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, alignItems: 'center' }}>
+          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 'var(--space-1-5)', alignItems: 'center' }}>
             <span className="acp-pill cyan">{record.method}</span>
             {toolName && <span className="acp-pill">{toolName}</span>}
           </div>

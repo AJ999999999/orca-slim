@@ -17,8 +17,8 @@
   flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 6px;
-  padding: 5px 10px;
+  gap: var(--space-1-5);
+  padding: var(--space-1-5) var(--space-2-5);
   background: var(--tab-active-base);
   border-bottom: 1px solid var(--border);
   min-height: 36px;
@@ -27,7 +27,7 @@
 .acp-header-group {
   display: flex;
   align-items: center;
-  gap: 5px;
+  gap: var(--space-1-5);
   flex-wrap: wrap;
 }
 
@@ -40,14 +40,14 @@
   border-radius: var(--radius-md);
   font-family: var(--font-sans);
   font-size: var(--text-xs);
-  padding: 4px 7px;
+  padding: var(--space-1) var(--space-2);
   outline: none;
   transition: border-color 120ms ease;
 }
 
 .acp-select {
   height: 24px;
-  padding: 0 6px;
+  padding: 0 var(--space-1-5);
 }
 
 .acp-select:hover:not(:disabled) {
@@ -67,8 +67,8 @@
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  gap: 5px;
-  padding: 0 9px;
+  gap: var(--space-1-5);
+  padding: 0 var(--space-2-5);
   border-radius: var(--radius-md);
   border: 1px solid var(--border);
   background: var(--secondary);
@@ -135,7 +135,7 @@
 
 .acp-btn-xs {
   height: 22px;
-  padding: 0 7px;
+  padding: 0 var(--space-2);
   font-size: var(--text-2xs);
 }
 
@@ -148,7 +148,7 @@
   align-items: center;
   justify-content: space-between;
   gap: var(--space-2);
-  padding: 6px 12px;
+  padding: var(--space-1-5) var(--space-3);
   background: var(--red-soft);
   border-bottom: 1px solid color-mix(in srgb, var(--destructive) 28%, transparent);
   color: var(--destructive);
@@ -159,8 +159,8 @@
 .acp-sessions-bar {
   display: flex;
   align-items: center;
-  gap: 3px;
-  padding: 5px 10px;
+  gap: var(--space-1);
+  padding: var(--space-1-5) var(--space-2-5);
   background: var(--tab-active-base);
   border-bottom: 1px solid var(--border);
   overflow-x: auto;
@@ -170,8 +170,8 @@
   height: var(--pill-height);
   display: inline-flex;
   align-items: center;
-  gap: 6px;
-  padding: 0 7px 0 9px;
+  gap: var(--space-1-5);
+  padding: 0 var(--space-2) 0 var(--space-2-5);
   border-radius: var(--radius-md);
   border: none;
   background: transparent;
@@ -196,7 +196,7 @@
 .acp-agent-dot {
   width: 6px;
   height: 6px;
-  border-radius: 50%;
+  border-radius: var(--radius-pill);
   flex-shrink: 0;
 }
 
@@ -214,8 +214,8 @@
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 8px;
-  padding: 5px 12px;
+  gap: var(--space-2);
+  padding: var(--space-1-5) var(--space-3);
   border-bottom: 1px solid var(--border-subtle);
   background: var(--chat-canvas);
   font-size: var(--text-2xs);
@@ -224,7 +224,7 @@
 .acp-meta-control {
   display: inline-flex;
   align-items: center;
-  gap: 5px;
+  gap: var(--space-1-5);
   color: var(--muted-foreground);
 }
 
@@ -234,8 +234,8 @@
   flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
-  padding: 5px 12px;
+  gap: var(--space-2);
+  padding: var(--space-1-5) var(--space-3);
   background: var(--chat-canvas);
   border-bottom: 1px solid var(--border-subtle);
   font-size: var(--text-2xs);
@@ -244,7 +244,7 @@
 .acp-context-meter-wrap {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: var(--space-2);
   min-width: 180px;
   flex: 1;
   max-width: 320px;
@@ -279,8 +279,8 @@
 .acp-pill {
   display: inline-flex;
   align-items: center;
-  gap: 4px;
-  padding: 1px 6px;
+  gap: var(--space-1);
+  padding: var(--space-0-5) var(--space-1-5);
   border-radius: var(--radius-pill);
   font-size: var(--text-3xs);
   font-weight: 500;
@@ -323,8 +323,8 @@
 .acp-rewind-bar {
   display: flex;
   align-items: center;
-  gap: 6px;
-  padding: 4px 12px;
+  gap: var(--space-1-5);
+  padding: var(--space-1) var(--space-3);
   background: var(--chat-canvas);
   border-bottom: 1px solid var(--border-subtle);
   overflow-x: auto;
@@ -334,7 +334,7 @@
 .acp-rewind-label {
   display: inline-flex;
   align-items: center;
-  gap: 4px;
+  gap: var(--space-1);
   color: var(--muted-foreground);
   white-space: nowrap;
   flex-shrink: 0;
@@ -344,9 +344,9 @@
   height: 20px;
   display: inline-flex;
   align-items: center;
-  gap: 4px;
-  padding: 0 7px;
-  border-radius: 5px;
+  gap: var(--space-1);
+  padding: 0 var(--space-2);
+  border-radius: var(--radius-sm);
   border: 1px solid var(--border);
   background: transparent;
   color: var(--muted-foreground);
@@ -365,8 +365,8 @@
 .acp-rewind-confirm {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
-  padding: 2px 8px;
+  gap: var(--space-1-5);
+  padding: var(--space-0-5) var(--space-2);
   border-radius: var(--radius-md);
   border: 1px solid var(--status-warning-border);
   background: var(--status-warning-bg);
@@ -381,10 +381,10 @@
   flex: 1;
   min-height: 0;
   overflow-y: auto;
-  padding: 20px 24px 16px;
+  padding: var(--space-5) var(--space-6) var(--space-4);
   display: flex;
   flex-direction: column;
-  gap: 16px;
+  gap: var(--space-4);
   background: var(--chat-canvas);
 }
 
@@ -394,7 +394,7 @@
   margin: 0 auto;
   display: flex;
   flex-direction: column;
-  gap: 18px;
+  gap: var(--space-4);
 }
 
 .acp-empty-state {
@@ -405,8 +405,8 @@
   display: flex;
   flex-direction: column;
   align-items: center;
-  gap: 8px;
-  padding: 40px 20px;
+  gap: var(--space-2);
+  padding: var(--space-10) var(--space-5);
   font-size: var(--text-xs);
   line-height: 1.55;
 }
@@ -421,7 +421,7 @@
   background: color-mix(in srgb, var(--foreground) 5%, transparent);
   border: 1px solid var(--border);
   color: var(--foreground);
-  margin-bottom: 4px;
+  margin-bottom: var(--space-1);
 }
 
 .acp-empty-title {
@@ -435,14 +435,14 @@
 .acp-turn {
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: var(--space-2);
 }
 
 .acp-turn.user {
   align-self: flex-end;
   max-width: 82%;
-  padding: 10px 14px;
-  border-radius: 14px;
+  padding: var(--space-2-5) var(--space-3);
+  border-radius: var(--radius-xl);
   background: var(--chat-user-surface);
   border: 1px solid var(--chat-user-border);
   color: var(--chat-foreground-strong);
@@ -462,7 +462,7 @@
   border-radius: var(--radius-pill);
   color: var(--chat-foreground-faint);
   font-size: var(--text-2xs);
-  padding: 3px 12px;
+  padding: var(--space-1) var(--space-3);
 }
 
 .acp-turn-meta {
@@ -483,7 +483,7 @@
   display: inline-block;
   width: 6px;
   height: 6px;
-  border-radius: 50%;
+  border-radius: var(--radius-pill);
   background: var(--agent-working);
   animation: acp-pulse 1.2s ease-in-out infinite;
 }
@@ -507,8 +507,8 @@
 .acp-thinking-toggle {
   display: inline-flex;
   align-items: center;
-  gap: 5px;
-  padding: 2px 4px;
+  gap: var(--space-1-5);
+  padding: var(--space-0-5) var(--space-1);
   border: none;
   border-radius: var(--radius-sm);
   background: transparent;
@@ -523,8 +523,8 @@
 }
 
 .acp-thinking-body {
-  margin-top: 4px;
-  padding: 6px 10px;
+  margin-top: var(--space-1);
+  padding: var(--space-1-5) var(--space-2-5);
   border-left: 2px solid var(--border-strong);
   color: var(--chat-foreground-faint);
   font-family: var(--font-mono);
@@ -544,7 +544,7 @@
 }
 
 .acp-markdown p {
-  margin: 0 0 8px;
+  margin: 0 0 var(--space-2);
 }
 
 .acp-markdown p:last-child {
@@ -555,46 +555,46 @@
 .acp-markdown h2,
 .acp-markdown h3,
 .acp-markdown h4 {
-  margin: 14px 0 6px;
+  margin: var(--space-3) 0 var(--space-1-5);
   font-weight: 600;
   color: var(--chat-foreground-strong);
   letter-spacing: -0.015em;
 }
 
 .acp-markdown h1 {
-  font-size: 16px;
+  font-size: var(--text-md);
 }
 .acp-markdown h2 {
-  font-size: 15px;
+  font-size: var(--text-md);
 }
 .acp-markdown h3 {
-  font-size: 14px;
+  font-size: var(--text-base);
 }
 
 .acp-markdown ul,
 .acp-markdown ol {
-  margin: 4px 0 8px;
-  padding-left: 20px;
+  margin: var(--space-1) 0 var(--space-2);
+  padding-left: var(--space-5);
 }
 
 .acp-markdown li {
-  margin: 2px 0;
+  margin: var(--space-0-5) 0;
 }
 
 .acp-markdown blockquote {
-  margin: 8px 0;
-  padding: 2px 12px;
+  margin: var(--space-2) 0;
+  padding: var(--space-0-5) var(--space-3);
   border-left: 2px solid var(--border-strong);
   color: var(--chat-foreground-faint);
 }
 
 .acp-markdown code {
   font-family: var(--font-mono);
-  font-size: 12px;
+  font-size: var(--text-xs);
   background: var(--chat-inline-code-surface);
   border: 1px solid var(--chat-inline-code-border);
-  padding: 1px 4px;
-  border-radius: 4px;
+  padding: var(--space-0-5) var(--space-1);
+  border-radius: var(--radius-sm);
 }
 
 .acp-markdown a {
@@ -607,7 +607,7 @@
 }
 
 .acp-code-block {
-  margin: 8px 0;
+  margin: var(--space-2) 0;
   border: 1px solid var(--border);
   border-radius: var(--radius-md);
   background: var(--chat-code-surface);
@@ -618,7 +618,7 @@
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding: 4px 10px;
+  padding: var(--space-1) var(--space-2-5);
   background: color-mix(in srgb, var(--foreground) 3.5%, transparent);
   border-bottom: 1px solid var(--border);
   font-family: var(--font-mono);
@@ -628,9 +628,9 @@
 
 .acp-code-body {
   overflow-x: auto;
-  padding: 10px 12px;
+  padding: var(--space-2-5) var(--space-3);
   font-family: var(--font-mono);
-  font-size: 12px;
+  font-size: var(--text-xs);
   line-height: 1.5;
 }
 
@@ -659,7 +659,7 @@
   align-items: center;
   justify-content: space-between;
   gap: var(--space-2);
-  padding: 6px 10px;
+  padding: var(--space-1-5) var(--space-2-5);
   border: none;
   background: transparent;
   color: var(--foreground);
@@ -675,7 +675,7 @@
 .acp-tool-title {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: var(--space-1-5);
   min-width: 0;
   font-family: var(--font-mono);
   font-size: var(--text-2xs);
@@ -683,10 +683,10 @@
 
 .acp-tool-body {
   border-top: 1px solid var(--border-subtle);
-  padding: 8px 10px;
+  padding: var(--space-2) var(--space-2-5);
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: var(--space-2);
   background: var(--background);
 }
 
@@ -696,12 +696,12 @@
   text-transform: uppercase;
   letter-spacing: 0.05em;
   color: var(--muted-foreground);
-  margin-bottom: 3px;
+  margin-bottom: var(--space-1);
 }
 
 .acp-tool-pre {
   margin: 0;
-  padding: 8px 10px;
+  padding: var(--space-2) var(--space-2-5);
   border-radius: var(--radius-sm);
   background: var(--chat-code-surface);
   border: 1px solid var(--border);
@@ -728,7 +728,7 @@
   align-items: center;
   justify-content: space-between;
   gap: var(--space-2);
-  padding: 6px 10px;
+  padding: var(--space-1-5) var(--space-2-5);
   border: none;
   background: transparent;
   color: var(--foreground);
@@ -743,16 +743,16 @@
 
 .acp-child-steps {
   border-top: 1px solid color-mix(in srgb, var(--callout-important) 18%, transparent);
-  padding: 6px 10px 8px;
+  padding: var(--space-1-5) var(--space-2-5) var(--space-2);
   display: flex;
   flex-direction: column;
-  gap: 5px;
+  gap: var(--space-1-5);
 }
 
 .acp-child-step {
   display: flex;
   align-items: baseline;
-  gap: 8px;
+  gap: var(--space-2);
   font-size: var(--text-2xs);
   color: var(--text-secondary);
 }
@@ -767,7 +767,7 @@
    Composer Dock (centered 46rem rounded hairline card)
    ===================================================================== */
 .acp-composer-wrap {
-  padding: 8px 20px 14px;
+  padding: var(--space-2) var(--space-5) var(--space-3);
   background: var(--chat-canvas);
 }
 
@@ -777,11 +777,11 @@
   margin: 0 auto;
   display: flex;
   flex-direction: column;
-  gap: 6px;
-  padding: 10px 12px 8px;
+  gap: var(--space-1-5);
+  padding: var(--space-2-5) var(--space-3) var(--space-2);
   background: var(--chat-composer-surface);
   border: 1px solid var(--chat-composer-border);
-  border-radius: 12px;
+  border-radius: var(--radius-xl);
   transition: border-color 140ms ease, box-shadow 140ms ease;
 }
 
@@ -792,7 +792,7 @@
 .acp-composer-row {
   display: flex;
   align-items: flex-end;
-  gap: 8px;
+  gap: var(--space-2);
 }
 
 .acp-composer-input {
@@ -802,7 +802,7 @@
   resize: vertical;
   background: transparent;
   border: none;
-  padding: 2px 2px 4px;
+  padding: var(--space-0-5) var(--space-0-5) var(--space-1);
   font-size: var(--text-sm);
   line-height: 1.5;
   color: var(--foreground);
@@ -817,7 +817,7 @@
 .acp-composer-send {
   height: 28px;
   min-width: 28px;
-  padding: 0 9px;
+  padding: 0 var(--space-2-5);
   border-radius: var(--radius-md);
 }
 
@@ -827,7 +827,7 @@
   justify-content: space-between;
   font-size: var(--text-3xs);
   color: var(--chat-foreground-faint);
-  padding-top: 2px;
+  padding-top: var(--space-0-5);
 }
 
 /* =====================================================================
@@ -868,14 +868,14 @@
   align-items: center;
   justify-content: space-between;
   gap: var(--space-2);
-  padding: 12px 16px;
+  padding: var(--space-3) var(--space-4);
   border-bottom: 1px solid var(--border);
 }
 
 .acp-modal-title {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: var(--space-2);
   font-size: var(--text-md);
   font-weight: 600;
   letter-spacing: -0.015em;
@@ -883,33 +883,33 @@
 }
 
 .acp-modal-body {
-  padding: 16px;
+  padding: var(--space-4);
   overflow-y: auto;
   display: flex;
   flex-direction: column;
-  gap: 12px;
+  gap: var(--space-3);
 }
 
 .acp-modal-footer {
   display: flex;
   align-items: center;
   justify-content: flex-end;
-  gap: 8px;
-  padding: 12px 16px;
+  gap: var(--space-2);
+  padding: var(--space-3) var(--space-4);
   border-top: 1px solid var(--border);
 }
 
 .acp-tabs {
   display: flex;
-  gap: 4px;
+  gap: var(--space-1);
   border-bottom: 1px solid var(--border);
-  padding: 8px 14px;
+  padding: var(--space-2) var(--space-3);
   background: var(--background);
 }
 
 .acp-tab {
   height: var(--pill-height);
-  padding: 0 10px;
+  padding: 0 var(--space-2-5);
   border: none;
   border-radius: var(--radius-md);
   background: transparent;
@@ -932,7 +932,7 @@
 .acp-field {
   display: flex;
   flex-direction: column;
-  gap: 5px;
+  gap: var(--space-1-5);
 }
 
 .acp-field-label {
@@ -951,32 +951,32 @@
 .acp-radio-row {
   display: flex;
   flex-wrap: wrap;
-  gap: 6px;
+  gap: var(--space-1-5);
 }
 
 .acp-checkbox-label {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
+  gap: var(--space-1-5);
   font-size: var(--text-xs);
   color: var(--foreground);
   cursor: pointer;
 }
 
 .acp-result-card {
-  padding: 10px 12px;
+  padding: var(--space-2-5) var(--space-3);
   border-radius: var(--radius-md);
   border: 1px solid var(--status-success-border);
   background: var(--status-success-bg);
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: var(--space-1-5);
 }
 
 .acp-result-kv {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
+  gap: var(--space-2);
   font-size: var(--text-xs);
 }

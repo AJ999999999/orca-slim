@@ -1,8 +1,9 @@
 use crate::dispatch::DaemonState;
-use orca_mcp::{McpRegistry, McpServerConfig, McpTransport, ResolvedMcpServer};
+use orca_mcp::{McpRegistry, McpServerConfig, ResolvedMcpServer};
+use orca_storage::compute_dispatch_nonce_hmac;
 use serde_json::{json, Value};
+use std::path::PathBuf;
 use std::sync::Arc;
-use tracing::warn;
 
 const MCP_SERVERS_SETTING_KEY: &str = "mcp.servers";
 
@@ -43,10 +44,111 @@ fn filter_allowed_servers(
     merged
 }
 
-/// Resolves merged MCP servers for a project, ensures shared stdio servers are running
-/// (restarting only when their SHA-256 config digest changes), and renders ACP `mcpServers`.
-/// When `allowed_servers` is `Some`, only servers whose id or name is listed are returned
-/// (and started); `None` inherits the full merged set.
+/// Resolves `orca-cli` next to the running `orca-daemon` executable so packaged builds
+/// find the bundled CLI even when it is not on global `PATH`.
+pub fn resolve_orca_cli_binary() -> String {
+    let bin_name = if cfg!(windows) {
+        "orca-cli.exe"
+    } else {
+        "orca-cli"
+    };
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let sibling = dir.join(bin_name);
+            if sibling.is_file() {
+                return sibling.to_string_lossy().into_owned();
+            }
+            // In `cargo test`, `current_exe()` lives in `target/debug/deps/`; check parent dir.
+            if let Some(parent_dir) = dir.parent() {
+                let parent_sibling = parent_dir.join(bin_name);
+                if parent_sibling.is_file() {
+                    return parent_sibling.to_string_lossy().into_owned();
+                }
+            }
+        }
+    }
+    PathBuf::from(bin_name).to_string_lossy().into_owned()
+}
+
+/// Computes the signed per-turn HMAC token binding `(work_item_id, bot_id, hop_depth)`.
+/// When `hop_depth == 0`, uses the base `(work_item_id, bot_id)` scope; when `hop_depth > 0`,
+/// binds `format!("{bot_id}:hop{hop_depth}")` so nested consults cannot forge a lower hop depth.
+pub fn compute_turn_token(
+    hmac_secret: &[u8],
+    work_item_id: &str,
+    bot_id: &str,
+    hop_depth: u32,
+) -> String {
+    if hop_depth == 0 {
+        compute_dispatch_nonce_hmac(hmac_secret, work_item_id, bot_id)
+    } else {
+        compute_dispatch_nonce_hmac(
+            hmac_secret,
+            work_item_id,
+            &format!("{bot_id}:hop{hop_depth}"),
+        )
+    }
+}
+
+/// Builds the ACP `mcpServers` stdio descriptor for the built-in `orca-work` MCP bridge.
+/// Passes a per-turn HMAC token via CLI argument (never via stripped `ORCA_*` env vars)
+/// and strictly honors `BotContract.envelope.allowed_servers`.
+pub fn build_builtin_orca_work_mcp_server(
+    state: &DaemonState,
+    work_item_id: Option<&str>,
+    bot_id: Option<&str>,
+    allowed_servers: Option<&[String]>,
+    read_only: bool,
+    hop_depth: u32,
+) -> Option<Value> {
+    if let Some(allowed) = allowed_servers {
+        if !allowed.iter().any(|s| s == "orca-work") {
+            return None;
+        }
+    }
+    let mut args = vec![
+        "--endpoint".to_string(),
+        state.endpoint.clone(),
+        "mcp-serve".to_string(),
+    ];
+    if read_only {
+        args.push("--read-only".into());
+    }
+    if hop_depth > 0 {
+        args.push("--hop-depth".into());
+        args.push(hop_depth.to_string());
+    }
+    if let Some(wi) = work_item_id.filter(|s| !s.trim().is_empty()) {
+        args.push("--work-item-id".into());
+        args.push(wi.to_string());
+    }
+    if let Some(bot) = bot_id.filter(|s| !s.trim().is_empty()) {
+        args.push("--bot-id".into());
+        args.push(bot.to_string());
+    }
+    if let Some(wi) = work_item_id.filter(|s| !s.trim().is_empty()) {
+        let token = compute_turn_token(
+            &state.hmac_secret,
+            wi,
+            bot_id.unwrap_or("bot"),
+            hop_depth,
+        );
+        args.push("--turn-token".into());
+        args.push(token);
+    }
+    Some(json!({
+        "name": "orca-work",
+        "command": resolve_orca_cli_binary(),
+        "args": args,
+        "env": [],
+    }))
+}
+
+/// Resolves merged MCP servers for a project and renders ACP `mcpServers`.
+/// ACP owns the stdio child lifecycle directly per session, so we do NOT pre-spawn
+/// disconnected dummy stdio children in `SharedMcpHost`.
+/// When `allowed_servers` is `Some`, only servers whose id or name is listed are returned;
+/// `None` inherits the full merged set.
 pub async fn resolve_mcp_servers_for_project(
     state: &Arc<DaemonState>,
     project_id: &str,
@@ -65,13 +167,6 @@ pub async fn resolve_mcp_servers_for_project(
         McpRegistry::merge(&global, &project_overrides),
         allowed_servers,
     );
-    for srv in &merged {
-        if srv.config.enabled && srv.config.shared && srv.config.transport == McpTransport::Stdio {
-            if let Err(e) = state.mcp_host.ensure_started(&srv.config).await {
-                warn!("failed to start shared MCP server '{}': {e}", srv.config.id);
-            }
-        }
-    }
     McpRegistry::to_acp_mcp_servers(&merged)
 }
 
@@ -138,18 +233,10 @@ async fn handle_mcp_upsert(
     }
     save_global_mcp_servers(state, &global)?;
 
-    let runtime = if cfg.enabled && cfg.shared && cfg.transport == McpTransport::Stdio {
-        Some(
-            state
-                .mcp_host
-                .ensure_started(&cfg)
-                .await
-                .map_err(|e| (-32000, e.to_string()))?,
-        )
-    } else {
+    if !cfg.enabled {
         let _ = state.mcp_host.stop(&cfg.id).await;
-        None
-    };
+    }
+    let runtime = state.mcp_host.status(&cfg.id).await;
 
     let digest = orca_mcp::compute_config_digest(&cfg);
     Ok(json!({
@@ -216,7 +303,7 @@ async fn handle_mcp_restart(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use orca_protocol::McpServerConfig;
+    use orca_protocol::{McpServerConfig, McpTransport};
 
     fn srv(id: &str, name: Option<&str>) -> ResolvedMcpServer {
         ResolvedMcpServer {

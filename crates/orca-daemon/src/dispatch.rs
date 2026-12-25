@@ -4,9 +4,9 @@ use crate::events::EventBus;
 use crate::watchers::WorktreeWatcherRegistry;
 use chrono::Utc;
 use orca_acp::{
-    discover_agent_capabilities, parse_session_capabilities, AcpEvent, AcpLaunchOptions,
-    AcpTransportSession, AgyBrainObserver, CompactionAction, IdleCompactionController,
-    RewindCheckpointService,
+    discover_agent_capabilities, parse_session_capabilities, AcpEvent, AcpImageAttachment,
+    AcpLaunchOptions, AcpTransportSession, AgyBrainObserver, CompactionAction,
+    IdleCompactionController, RewindCheckpointService, WarmAcpPool,
 };
 use orca_context::{
     build_immutable_kernel, compile_prompt_ir, load_skill_index,
@@ -27,7 +27,7 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use tokio::sync::{mpsc, Mutex, Notify};
+use tokio::sync::{mpsc, Mutex, Notify, Semaphore};
 use uuid::Uuid;
 
 pub struct DaemonState {
@@ -46,6 +46,10 @@ pub struct DaemonState {
     pub self_writes: Arc<SelfWriteRegistry>,
     pub ledger_dir: PathBuf,
     pub hmac_secret: Vec<u8>,
+    /// Per-hop read-only consult semaphores (level 0 -> level 1) to prevent re-entrant deadlocks.
+    pub consult_semaphores: [Arc<Semaphore>; 2],
+    pub consult_counts: Mutex<HashMap<String, u32>>,
+    pub acp_pool: Arc<WarmAcpPool>,
     pub shutdown: Arc<Notify>,
 }
 
@@ -759,7 +763,9 @@ async fn dispatch_inner(
             let now = Utc::now().timestamp_millis();
             let counts = state.core_db.scheduler_counts().map_err(internal)?;
             let pending_prompts = state.pending_prompts.lock().await.len();
-            let review_wip = counts.ready_for_review + counts.in_review + pending_prompts;
+            let pending_questions = state.core_db.count_open_pending_questions().unwrap_or(0);
+            let review_wip =
+                counts.ready_for_review + counts.in_review + pending_prompts + pending_questions;
             let metrics = state
                 .core_db
                 .compute_scheduler_metrics(window_minutes, now, review_wip)
@@ -785,6 +791,7 @@ async fn dispatch_inner(
                 "max_review_wip": max_review_wip,
                 "counts": counts,
                 "pending_prompts": pending_prompts,
+                "pending_questions": pending_questions,
                 "review_wip": review_wip,
                 "paused_reason": paused_reason,
                 "littles_law_check": metrics.littles_law_check,
@@ -938,6 +945,7 @@ async fn dispatch_inner(
                     project_env: resolved_cfg.env_vars,
                     mcp_servers,
                     require_pinned_model: false,
+                    pool_role: None,
                     command_override: None,
                 },
                 ev_tx.clone(),
@@ -1004,7 +1012,33 @@ async fn dispatch_inner(
         }
         "session.prompt" => {
             let session_id = req_str(&params, "session_id")?;
-            let text = req_str(&params, "text")?;
+            let text = params
+                .get("text")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            let images: Vec<AcpImageAttachment> = match params.get("images") {
+                None | Some(Value::Null) => Vec::new(),
+                Some(v) => serde_json::from_value(v.clone())
+                    .map_err(|e| (-32602, format!("invalid images array: {e}")))?,
+            };
+            if text.trim().is_empty() && images.is_empty() {
+                return Err((-32602, "session.prompt requires non-empty text or images".into()));
+            }
+            if images.len() > 6 {
+                return Err((-32602, "at most 6 image attachments per prompt".into()));
+            }
+            for img in &images {
+                if !img.mime_type.to_ascii_lowercase().starts_with("image/") {
+                    return Err((
+                        -32602,
+                        format!("unsupported image mime_type: {}", img.mime_type),
+                    ));
+                }
+                if img.data.is_empty() || img.data.len() > 11_000_000 {
+                    return Err((-32602, "image attachment exceeds 8 MiB limit or is empty".into()));
+                }
+            }
             let turn_id = Uuid::new_v4().to_string();
 
             let rec = state
@@ -1035,7 +1069,10 @@ async fn dispatch_inner(
                 rec.context_epoch,
                 Some(&turn_id),
                 "user.prompt",
-                &json!({ "text": text }),
+                &json!({
+                    "text": text,
+                    "image_count": images.len(),
+                }),
                 None,
             );
 
@@ -1046,7 +1083,10 @@ async fn dispatch_inner(
                 .get(&session_id)
                 .cloned()
                 .ok_or_else(|| (-32004, format!("session not live: {session_id}")))?;
-            let result = acp.prompt(&text).await.map_err(internal)?;
+            let result = acp
+                .prompt_with_images(&text, &images)
+                .await
+                .map_err(internal)?;
 
             {
                 let mut comp = state.compaction.lock().await;

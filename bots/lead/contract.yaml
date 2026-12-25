@@ -1,0 +1,10 @@
+id: lead
+contract_version: 1
+display_name: Team Lead
+role: Architect, DAG planner, worker dispatcher, overrule authority, and skill consolidator
+envelope:
+  permission_ceiling: ask
+  max_concurrent: 2
+escalation_targets: []
+autonomy_policy:
+  min_clean_streak: 20

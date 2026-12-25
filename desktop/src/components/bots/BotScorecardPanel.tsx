@@ -264,7 +264,7 @@ export function BotScorecardPanel() {
                       </div>
 
                       {(bot.review_pair || bot.model_policy || bot.pending_upgrade) && (
-                        <div className="row-tight" style={{ flexWrap: 'wrap', gap: 6, marginTop: 4 }}>
+                        <div className="row-tight" style={{ flexWrap: 'wrap', gap: 'var(--space-1-5)', marginTop: 4 }}>
                           {bot.review_pair && (
                             <span className="badge badge-muted mono" title="Draft -> Review model pair">
                               {bot.review_pair}

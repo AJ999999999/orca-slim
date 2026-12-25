@@ -766,7 +766,7 @@ mod tests {
             id: "wi-d-1".into(),
             app_id: "billing".into(),
             app_kind: AppKind::Service,
-            owner_bot: BotId::App,
+            owner_bot: BotId::Worker,
             dedupe_key: "k-d-1".into(),
             title: "Tune retries".into(),
             priority: 10,
@@ -782,7 +782,7 @@ mod tests {
             id: "gate-d-1".into(),
             work_item_id: "wi-d-1".into(),
             app_id: "billing".into(),
-            owner_bot: BotId::App,
+            owner_bot: BotId::Worker,
             title: "Retry budget".into(),
             summary: DecisionSummary {
                 headline: "Cap retries".into(),

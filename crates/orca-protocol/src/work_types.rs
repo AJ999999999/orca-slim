@@ -27,6 +27,7 @@ pub enum WorkItemState {
     Queued,
     Leased,
     Executing,
+    WaitingForAnswer,
     EvalRunning,
     CriticReview,
     ReviewReady,
@@ -41,6 +42,7 @@ impl WorkItemState {
             Self::Queued => "queued",
             Self::Leased => "leased",
             Self::Executing => "executing",
+            Self::WaitingForAnswer => "waiting_for_answer",
             Self::EvalRunning => "eval_running",
             Self::CriticReview => "critic_review",
             Self::ReviewReady => "review_ready",
@@ -55,6 +57,7 @@ impl WorkItemState {
             "queued" => Some(Self::Queued),
             "leased" => Some(Self::Leased),
             "executing" => Some(Self::Executing),
+            "waiting_for_answer" => Some(Self::WaitingForAnswer),
             "eval_running" => Some(Self::EvalRunning),
             "critic_review" => Some(Self::CriticReview),
             "review_ready" => Some(Self::ReviewReady),
@@ -69,7 +72,13 @@ impl WorkItemState {
         match self {
             Self::Queued => &[Self::Leased, Self::Failed],
             Self::Leased => &[Self::Executing, Self::Queued, Self::Failed],
-            Self::Executing => &[Self::EvalRunning, Self::Queued, Self::Failed],
+            Self::Executing => &[
+                Self::WaitingForAnswer,
+                Self::EvalRunning,
+                Self::Queued,
+                Self::Failed,
+            ],
+            Self::WaitingForAnswer => &[Self::Queued, Self::Failed],
             Self::EvalRunning => &[
                 Self::CriticReview,
                 Self::Executing,
@@ -127,34 +136,46 @@ impl AppKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BotId {
-    Cos,
-    Sre,
-    Cicd,
-    Triage,
-    App,
-    Etl,
+    #[serde(alias = "cos")]
+    Lead,
+    #[serde(
+        alias = "app",
+        alias = "etl",
+        alias = "sre",
+        alias = "cicd",
+        alias = "triage"
+    )]
+    Worker,
+    Ea,
 }
 
 impl BotId {
     pub fn as_str(&self) -> &'static str {
         match self {
-            Self::Cos => "cos",
-            Self::Sre => "sre",
-            Self::Cicd => "cicd",
-            Self::Triage => "triage",
-            Self::App => "app",
-            Self::Etl => "etl",
+            Self::Lead => "lead",
+            Self::Worker => "worker",
+            Self::Ea => "ea",
         }
     }
 
     pub fn from_str(s: &str) -> Option<Self> {
         match s {
-            "cos" => Some(Self::Cos),
-            "sre" => Some(Self::Sre),
-            "cicd" => Some(Self::Cicd),
-            "triage" => Some(Self::Triage),
-            "app" => Some(Self::App),
-            "etl" => Some(Self::Etl),
+            "lead" | "cos" => Some(Self::Lead),
+            "worker" | "app" | "etl" | "sre" | "cicd" | "triage" => Some(Self::Worker),
+            "ea" => Some(Self::Ea),
+            _ => None,
+        }
+    }
+
+    /// Maps legacy specialist bot slugs (`sre`, `cicd`, `triage`, `app`, `etl`) to their
+    /// default runtime `role_profile` on the universal `worker`.
+    pub fn legacy_profile(raw: &str) -> Option<&'static str> {
+        match raw {
+            "sre" => Some("readonly-diag"),
+            "triage" => Some("issue-triage"),
+            "app" => Some("code-builder"),
+            "etl" => Some("data-builder"),
+            "cicd" => Some("ci-builder"),
             _ => None,
         }
     }
@@ -802,6 +823,39 @@ pub struct GoldenEvalSummary {
     pub failed_cases: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_run_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingQuestionOption {
+    pub id: String,
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub recommended: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingQuestionRecord {
+    pub id: String,
+    pub work_item_id: String,
+    pub owner_bot: BotId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chat_id: Option<String>,
+    pub question: String,
+    #[serde(default)]
+    pub options: Vec<PendingQuestionOption>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recommended_option: Option<String>,
+    /// `"open"` | `"answered"` | `"dismissed"`
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answer_text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answered_by: Option<String>,
+    pub created_at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answered_at: Option<i64>,
 }
 
 #[cfg(test)]

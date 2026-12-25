@@ -1,11 +1,12 @@
-import { Suspense, type ReactNode } from 'react'
+import { Suspense, useEffect, useState, type ReactNode } from 'react'
 import { Group, Panel, Separator, useDefaultLayout } from 'react-resizable-panels'
-import { FileCode2, GitCompare, X } from 'lucide-react'
+import { FileCode2, GitCompare, Users, X } from 'lucide-react'
 import { useLayoutStore } from '../../stores/layoutStore'
 import { ConfirmDialog } from '../ui/ConfirmDialog'
 import { PanelSkeleton } from '../ui/PanelSkeleton'
 import { ActivityRail } from './ActivityRail'
 import {
+  LazyBotHomeChatPanel,
   LazyDiffPanel,
   LazyFileEditorPanel,
   LazyFleetWorkspace,
@@ -13,6 +14,7 @@ import {
   LazyTriageWorkspace,
   LazyVisibleTerminalPanel,
   LazyWorktreeCreateDialog,
+  loadBotHomeChatPanel,
   loadDiffPanel,
   loadFileEditorPanel,
   prefetchChunk,
@@ -47,8 +49,27 @@ export function WorkbenchLayout({
   const worktreeDialogMode = useLayoutStore((s) => s.worktreeDialogMode)
   const setBuildInspectorOpen = useLayoutStore((s) => s.setBuildInspectorOpen)
   const openBuildInspector = useLayoutStore((s) => s.openBuildInspector)
+  const setSidebarOpen = useLayoutStore((s) => s.setSidebarOpen)
   const setTerminalDockOpen = useLayoutStore((s) => s.setTerminalDockOpen)
   const toggleTerminalDockMaximized = useLayoutStore((s) => s.toggleTerminalDockMaximized)
+
+  // Track Fluent 2 Compact breakpoint (< 640px) for single-pane mobile layout + drawer sidebar.
+  const [isCompactViewport, setIsCompactViewport] = useState<boolean>(() =>
+    typeof window !== 'undefined' ? window.matchMedia('(max-width: 639px)').matches : false,
+  )
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return
+    const mq = window.matchMedia('(max-width: 639px)')
+    const onChange = (e: MediaQueryListEvent) => {
+      setIsCompactViewport(e.matches)
+      if (e.matches) setSidebarOpen(false)
+    }
+    setIsCompactViewport(mq.matches)
+    if (mq.matches) setSidebarOpen(false)
+    mq.addEventListener('change', onChange)
+    return () => mq.removeEventListener('change', onChange)
+  }, [setSidebarOpen])
 
   const outerLayoutId = `orca.wb.v2.outer.${sidebarOpen ? 's1' : 's0'}`
   const { defaultLayout: outerDefaultLayout, onLayoutChanged: onOuterLayoutChanged } =
@@ -103,6 +124,85 @@ export function WorkbenchLayout({
             style={{ display: isBuild ? 'flex' : 'none' }}
             aria-hidden={!isBuild}
           >
+            {isCompactViewport ? (
+              <div className="wb-workspace-slot" style={{ width: '100%' }}>
+                <div className="wb-workspace-card">
+                  {buildInspectorOpen ? (
+                    <div className="wb-right-pane">
+                      <div className="right-pane-header">
+                        <div className="row-tight" role="tablist" aria-label="Build inspector">
+                          <button
+                            type="button"
+                            role="tab"
+                            aria-selected={buildInspectorTab === 'diff'}
+                            className={`pane-tab ${buildInspectorTab === 'diff' ? 'active' : ''}`}
+                            onClick={() => openBuildInspector('diff')}
+                          >
+                            <GitCompare size={12} />
+                            <span>Diff</span>
+                          </button>
+                          <button
+                            type="button"
+                            role="tab"
+                            aria-selected={buildInspectorTab === 'editor'}
+                            className={`pane-tab ${buildInspectorTab === 'editor' ? 'active' : ''}`}
+                            onClick={() => openBuildInspector('editor')}
+                          >
+                            <FileCode2 size={12} />
+                            <span>Editor</span>
+                          </button>
+                          <button
+                            type="button"
+                            role="tab"
+                            aria-selected={buildInspectorTab === 'war-room'}
+                            className={`pane-tab ${buildInspectorTab === 'war-room' ? 'active' : ''}`}
+                            onClick={() => openBuildInspector('war-room')}
+                          >
+                            <Users size={12} />
+                            <span>War Room</span>
+                          </button>
+                        </div>
+                        <button
+                          type="button"
+                          className="icon-btn"
+                          onClick={() => setBuildInspectorOpen(false)}
+                          title="Close inspector"
+                          aria-label="Close inspector"
+                        >
+                          <X size={14} />
+                        </button>
+                      </div>
+                      <div className="right-pane-content">
+                        {isBuild && (
+                          <PanelErrorBoundary key={buildInspectorTab} label={`${buildInspectorTab} inspector`}>
+                            <Suspense fallback={<PanelSkeleton variant="inspector" label={`Loading ${buildInspectorTab}`} />}>
+                              {buildInspectorTab === 'diff' && <LazyDiffPanel worktreeId={activeWorktreeId} />}
+                              {buildInspectorTab === 'editor' && <LazyFileEditorPanel worktreeId={activeWorktreeId} />}
+                              {buildInspectorTab === 'war-room' && <LazyBotHomeChatPanel />}
+                            </Suspense>
+                          </PanelErrorBoundary>
+                        )}
+                      </div>
+                    </div>
+                  ) : (
+                    <div className="wb-center-pane">
+                      <PanelErrorBoundary label="Agent Chat">{centerPane}</PanelErrorBoundary>
+                    </div>
+                  )}
+                </div>
+                {sidebarOpen && (
+                  <div
+                    className="wb-mobile-drawer-backdrop"
+                    onClick={() => setSidebarOpen(false)}
+                    data-testid="mobile-sidebar-drawer"
+                  >
+                    <div className="wb-mobile-drawer-panel" onClick={(e) => e.stopPropagation()}>
+                      <Sidebar />
+                    </div>
+                  </div>
+                )}
+              </div>
+            ) : (
             <Group
               key={outerLayoutId}
               orientation="horizontal"
@@ -212,6 +312,17 @@ export function WorkbenchLayout({
                                     <FileCode2 size={12} />
                                     <span>Editor</span>
                                   </button>
+                                  <button
+                                    type="button"
+                                    role="tab"
+                                    aria-selected={buildInspectorTab === 'war-room'}
+                                    className={`pane-tab ${buildInspectorTab === 'war-room' ? 'active' : ''}`}
+                                    onMouseEnter={() => prefetchChunk('war-room', loadBotHomeChatPanel)}
+                                    onClick={() => openBuildInspector('war-room')}
+                                  >
+                                    <Users size={12} />
+                                    <span>War Room</span>
+                                  </button>
                                 </div>
 
                                 <button
@@ -226,22 +337,26 @@ export function WorkbenchLayout({
                               </div>
 
                               <div className="right-pane-content">
-                                <PanelErrorBoundary key={buildInspectorTab} label={`${buildInspectorTab} inspector`}>
-                                  <Suspense
-                                    fallback={
-                                      <PanelSkeleton
-                                        variant="inspector"
-                                        label={`Loading ${buildInspectorTab}`}
-                                      />
-                                    }
-                                  >
-                                    {buildInspectorTab === 'editor' ? (
-                                      <LazyFileEditorPanel worktreeId={activeWorktreeId} />
-                                    ) : (
-                                      <LazyDiffPanel worktreeId={activeWorktreeId} />
-                                    )}
-                                  </Suspense>
-                                </PanelErrorBoundary>
+                                {isBuild ? (
+                                  <PanelErrorBoundary key={buildInspectorTab} label={`${buildInspectorTab} inspector`}>
+                                    <Suspense
+                                      fallback={
+                                        <PanelSkeleton
+                                          variant="inspector"
+                                          label={`Loading ${buildInspectorTab}`}
+                                        />
+                                      }
+                                    >
+                                      {buildInspectorTab === 'editor' ? (
+                                        <LazyFileEditorPanel worktreeId={activeWorktreeId} />
+                                      ) : buildInspectorTab === 'war-room' ? (
+                                        <LazyBotHomeChatPanel />
+                                      ) : (
+                                        <LazyDiffPanel worktreeId={activeWorktreeId} />
+                                      )}
+                                    </Suspense>
+                                  </PanelErrorBoundary>
+                                ) : null}
                               </div>
                             </div>
                           </Panel>
@@ -252,6 +367,7 @@ export function WorkbenchLayout({
                 </div>
               </Panel>
             </Group>
+            )}
           </div>
 
           {/* Layer 1B: Full-Canvas Control Plane Workspaces (strictly lazy-loaded on demand) */}

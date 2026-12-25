@@ -1,5 +1,7 @@
 use orca_protocol::EvalCheck;
-use std::collections::HashMap;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -73,19 +75,35 @@ fn normalize_rel(path: &str) -> String {
 }
 
 fn run_git(cwd: &Path, args: &[&str]) -> Option<String> {
-    let out = Command::new("git")
-        .arg("-c")
+    let mut cmd = Command::new("git");
+    cmd.arg("-c")
         .arg("core.quotepath=false")
         .arg("-C")
         .arg(cwd)
         .args(args)
-        .stdin(Stdio::null())
-        .output()
-        .ok()?;
+        .stdin(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    let out = cmd.output().ok()?;
     if !out.status.success() {
         return None;
     }
     Some(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+pub fn git_head_sha(cwd: &Path) -> Option<String> {
+    run_git(cwd, &["rev-parse", "HEAD"]).map(|s| s.trim().to_string())
+}
+
+/// Returns true if `branch` has commits not yet merged into `repo_root`'s `HEAD`.
+pub fn has_unmerged_commits(repo_root: &Path, branch: &str) -> bool {
+    match run_git(repo_root, &["rev-list", "--count", &format!("HEAD..{branch}")]) {
+        Some(s) => s.trim().parse::<u64>().unwrap_or(1) > 0,
+        None => true, // Fail-closed: if git cannot prove branch is merged, treat as unmerged.
+    }
 }
 
 fn is_git_worktree(cwd: &Path) -> bool {
@@ -136,12 +154,140 @@ fn changed_status_map(cwd: &Path) -> Option<HashMap<String, char>> {
     Some(map)
 }
 
+#[allow(dead_code)]
 pub fn changed_files(cwd: &Path) -> Vec<String> {
     let mut files: Vec<String> = changed_status_map(cwd)
         .map(|m| m.into_keys().collect())
         .unwrap_or_default();
     files.sort();
     files
+}
+
+/// Snapshot of pre-existing dirty files `(status, content_sha256)` taken before a bot turn
+/// so untouched human uncommitted WIP is never attributed to the bot during evals.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct WorktreeDirtySnapshot {
+    entries: HashMap<String, (char, Option<String>)>,
+}
+
+impl WorktreeDirtySnapshot {
+    pub fn digest_sha256(&self) -> String {
+        let mut keys: Vec<&String> = self.entries.keys().collect();
+        keys.sort();
+        let mut hasher = Sha256::new();
+        for k in keys {
+            if let Some((status, dig)) = self.entries.get(k) {
+                hasher.update(k.as_bytes());
+                hasher.update(b"\t");
+                hasher.update(&[*status as u8]);
+                hasher.update(b"\t");
+                if let Some(d) = dig {
+                    hasher.update(d.as_bytes());
+                }
+                hasher.update(b"\n");
+            }
+        }
+        hex::encode(hasher.finalize())
+    }
+}
+
+fn file_digest(cwd: &Path, rel: &str) -> Option<String> {
+    let bytes = std::fs::read(cwd.join(rel)).ok()?;
+    Some(hex::encode(Sha256::digest(&bytes)))
+}
+
+pub fn snapshot_dirty_files(cwd: &Path) -> WorktreeDirtySnapshot {
+    let Some(map) = changed_status_map(cwd) else {
+        return WorktreeDirtySnapshot::default();
+    };
+    let entries = map
+        .into_iter()
+        .map(|(path, status)| {
+            let digest = if status == 'D' {
+                None
+            } else {
+                file_digest(cwd, &path)
+            };
+            (path, (status, digest))
+        })
+        .collect();
+    WorktreeDirtySnapshot { entries }
+}
+
+/// Returns only files newly added, modified, or deleted since `before` was taken.
+pub fn changed_files_since(cwd: &Path, before: &WorktreeDirtySnapshot) -> Vec<String> {
+    let Some(current) = changed_status_map(cwd) else {
+        return Vec::new();
+    };
+    let mut touched = Vec::new();
+    for (path, status) in &current {
+        let digest = if *status == 'D' {
+            None
+        } else {
+            file_digest(cwd, path)
+        };
+        match before.entries.get(path) {
+            Some((prev_status, prev_digest)) if prev_status == status && prev_digest == &digest => {
+                // Untouched pre-existing human WIP — exclude from bot diff.
+            }
+            _ => touched.push(path.clone()),
+        }
+    }
+    // Also surface pre-existing dirty files reverted back to HEAD during the turn.
+    for prev_path in before.entries.keys() {
+        if !current.contains_key(prev_path) {
+            touched.push(prev_path.clone());
+        }
+    }
+    touched.sort();
+    touched.dedup();
+    touched
+}
+
+/// Counts total added + removed lines across `only_files` using `git diff --numstat HEAD`
+/// (plus line counts for untracked new files), bounded cleanly without failing on non-git dirs.
+pub fn changed_diff_lines(cwd: &Path, only_files: &[String]) -> usize {
+    if only_files.is_empty() {
+        return 0;
+    }
+    let mut total = 0usize;
+    let mut counted = std::collections::HashSet::new();
+    let mut cmd = std::process::Command::new("git");
+    cmd.arg("diff")
+        .arg("--numstat")
+        .arg("HEAD")
+        .arg("--")
+        .args(only_files)
+        .current_dir(cwd);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    if let Ok(out) = cmd.output() {
+        if out.status.success() {
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            for line in stdout.lines() {
+                let parts: Vec<&str> = line.split('\t').collect();
+                if parts.len() >= 3 {
+                    let add = parts[0].parse::<usize>().unwrap_or(50);
+                    let del = parts[1].parse::<usize>().unwrap_or(0);
+                    total = total.saturating_add(add).saturating_add(del);
+                    counted.insert(parts[2].replace('\\', "/"));
+                }
+            }
+        }
+    }
+    for rel in only_files {
+        let norm = rel.replace('\\', "/");
+        if counted.contains(&norm) {
+            continue;
+        }
+        if let Ok(text) = std::fs::read_to_string(cwd.join(rel)) {
+            total = total.saturating_add(text.lines().count().max(1));
+        }
+    }
+    total
 }
 
 pub(crate) fn is_test_file(path: &str) -> bool {
@@ -207,6 +353,15 @@ fn git_show_head(cwd: &Path, path: &str) -> Option<String> {
 }
 
 pub fn run_test_tampering_check(cwd: &Path) -> EvalCheck {
+    run_test_tampering_check_inner(cwd, None)
+}
+
+pub fn run_test_tampering_check_for_files(cwd: &Path, only_files: &[String]) -> EvalCheck {
+    let set: HashSet<&str> = only_files.iter().map(String::as_str).collect();
+    run_test_tampering_check_inner(cwd, Some(&set))
+}
+
+fn run_test_tampering_check_inner(cwd: &Path, only_files: Option<&HashSet<&str>>) -> EvalCheck {
     let started = Instant::now();
     let Some(status_map) = changed_status_map(cwd) else {
         return eval_check(
@@ -220,6 +375,11 @@ pub fn run_test_tampering_check(cwd: &Path) -> EvalCheck {
     let mut violations = Vec::new();
     let mut inspected = 0usize;
     for (path, status) in &status_map {
+        if let Some(allowed) = only_files {
+            if !allowed.contains(path.as_str()) {
+                continue;
+            }
+        }
         if !is_test_file(path) {
             continue;
         }
@@ -476,6 +636,23 @@ fn is_allowed_new_markdown(cwd: &Path, rel: &str, ledger_dir: &Path) -> bool {
 }
 
 pub fn run_unsolicited_md_check(cwd: &Path, ledger_dir: &Path) -> EvalCheck {
+    run_unsolicited_md_check_inner(cwd, ledger_dir, None)
+}
+
+pub fn run_unsolicited_md_check_for_files(
+    cwd: &Path,
+    ledger_dir: &Path,
+    only_files: &[String],
+) -> EvalCheck {
+    let set: HashSet<&str> = only_files.iter().map(String::as_str).collect();
+    run_unsolicited_md_check_inner(cwd, ledger_dir, Some(&set))
+}
+
+fn run_unsolicited_md_check_inner(
+    cwd: &Path,
+    ledger_dir: &Path,
+    only_files: Option<&HashSet<&str>>,
+) -> EvalCheck {
     let started = Instant::now();
     let Some(status_map) = changed_status_map(cwd) else {
         return eval_check(
@@ -489,7 +666,8 @@ pub fn run_unsolicited_md_check(cwd: &Path, ledger_dir: &Path) -> EvalCheck {
     let mut blocked: Vec<String> = status_map
         .into_iter()
         .filter(|(path, status)| {
-            matches!(*status, 'A' | '?')
+            only_files.map_or(true, |set| set.contains(path.as_str()))
+                && matches!(*status, 'A' | '?')
                 && path.to_ascii_lowercase().ends_with(".md")
                 && !is_allowed_new_markdown(cwd, path, ledger_dir)
         })
@@ -530,6 +708,18 @@ fn is_source_file_for_guardrails(path: &str) -> bool {
 /// Checks only newly added lines (diff against HEAD + new/untracked files) so legacy
 /// suppressions do not block unrelated edits.
 pub fn run_inline_suppression_check(cwd: &Path) -> EvalCheck {
+    run_inline_suppression_check_inner(cwd, None)
+}
+
+pub fn run_inline_suppression_check_for_files(cwd: &Path, only_files: &[String]) -> EvalCheck {
+    let set: HashSet<&str> = only_files.iter().map(String::as_str).collect();
+    run_inline_suppression_check_inner(cwd, Some(&set))
+}
+
+fn run_inline_suppression_check_inner(
+    cwd: &Path,
+    only_files: Option<&HashSet<&str>>,
+) -> EvalCheck {
     let started = Instant::now();
     let Some(status_map) = changed_status_map(cwd) else {
         return eval_check(
@@ -548,7 +738,9 @@ pub fn run_inline_suppression_check(cwd: &Path) -> EvalCheck {
                 current_file = normalize_rel(path.trim());
                 continue;
             }
-            if !is_source_file_for_guardrails(&current_file) {
+            if !only_files.map_or(true, |set| set.contains(current_file.as_str()))
+                || !is_source_file_for_guardrails(&current_file)
+            {
                 continue;
             }
             if let Some(added) = line.strip_prefix('+') {
@@ -562,7 +754,10 @@ pub fn run_inline_suppression_check(cwd: &Path) -> EvalCheck {
         }
     }
     for (path, status) in &status_map {
-        if !matches!(*status, 'A' | '?') || !is_source_file_for_guardrails(path) {
+        if !only_files.map_or(true, |set| set.contains(path.as_str()))
+            || !matches!(*status, 'A' | '?')
+            || !is_source_file_for_guardrails(path)
+        {
             continue;
         }
         if let Ok(content) = std::fs::read_to_string(cwd.join(path)) {
@@ -599,6 +794,23 @@ fn line_is_non_url_comment(line: &str) -> bool {
 
 /// Opt-in URL-only comment check for Tier-A repos containing `.orca-url-only-comments`.
 pub fn run_url_only_comment_check(cwd: &Path, app_tier: &str) -> Option<EvalCheck> {
+    run_url_only_comment_check_inner(cwd, app_tier, None)
+}
+
+pub fn run_url_only_comment_check_for_files(
+    cwd: &Path,
+    app_tier: &str,
+    only_files: &[String],
+) -> Option<EvalCheck> {
+    let set: HashSet<&str> = only_files.iter().map(String::as_str).collect();
+    run_url_only_comment_check_inner(cwd, app_tier, Some(&set))
+}
+
+fn run_url_only_comment_check_inner(
+    cwd: &Path,
+    app_tier: &str,
+    only_files: Option<&HashSet<&str>>,
+) -> Option<EvalCheck> {
     if !app_tier.eq_ignore_ascii_case("A") || !cwd.join(".orca-url-only-comments").is_file() {
         return None;
     }
@@ -612,7 +824,9 @@ pub fn run_url_only_comment_check(cwd: &Path, app_tier: &str) -> Option<EvalChec
                 current_file = normalize_rel(path.trim());
                 continue;
             }
-            if !is_source_file_for_guardrails(&current_file) {
+            if !only_files.map_or(true, |set| set.contains(current_file.as_str()))
+                || !is_source_file_for_guardrails(&current_file)
+            {
                 continue;
             }
             let Some(added) = line.strip_prefix('+') else {
@@ -627,7 +841,10 @@ pub fn run_url_only_comment_check(cwd: &Path, app_tier: &str) -> Option<EvalChec
         }
     }
     for (path, status) in &status_map {
-        if !matches!(*status, 'A' | '?') || !is_source_file_for_guardrails(path) {
+        if !only_files.map_or(true, |set| set.contains(path.as_str()))
+            || !matches!(*status, 'A' | '?')
+            || !is_source_file_for_guardrails(path)
+        {
             continue;
         }
         if let Ok(content) = std::fs::read_to_string(cwd.join(path)) {

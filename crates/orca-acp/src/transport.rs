@@ -8,10 +8,18 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, Command};
 use tokio::sync::{mpsc, oneshot, Mutex};
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AcpImageAttachment {
+    pub mime_type: String,
+    pub data: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+}
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AcpModelOption {
@@ -120,67 +128,47 @@ pub struct AcpLaunchOptions {
     /// When true, fail startup if the requested model is absent from the reported catalog
     /// or if `session/set_config_option("model")` returns an error.
     pub require_pinned_model: bool,
+    /// Optional role partition tag (`"writer"`, `"critic"`, `"consult"`) included in
+    /// `WarmPoolKey` so Critic turns never share an OS process with Writer turns.
+    pub pool_role: Option<String>,
     /// Optional binary/args override for deterministic tests.
     pub command_override: Option<(String, Vec<String>)>,
 }
 
-/// Single-protocol ACP JSON-RPC stdio transport supporting `copilot --acp` and `agy acp`.
-pub struct AcpTransportSession {
-    pub session_id: String,
-    pub native_session_id: String,
-    pub profile: AcpProviderProfile,
-    pub capabilities: AcpSessionCapabilities,
+/// Low-level initialized ACP JSON-RPC stdio child process (pre-`session/new`).
+/// May be pooled across turns by `WarmAcpPool` under an exact seal key; never carries
+/// any `native_session_id` or per-turn `ORCA_AGENT_SESSION_ID`.
+pub(crate) struct InitializedAcpProcess {
+    pub(crate) profile: AcpProviderProfile,
     next_id: AtomicU64,
-    instructions_text: Option<String>,
-    sent_instructions: AtomicBool,
     stdin: Arc<Mutex<ChildStdin>>,
     pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, String>>>>>,
     child: Mutex<Child>,
+    event_sink: Arc<StdMutex<Option<mpsc::UnboundedSender<AcpEvent>>>>,
+    alive: Arc<AtomicBool>,
+    pid: Option<u32>,
 }
 
-impl AcpTransportSession {
-    pub async fn start(
-        opts: AcpLaunchOptions,
-        events_tx: mpsc::UnboundedSender<AcpEvent>,
+impl InitializedAcpProcess {
+    pub(crate) async fn spawn_and_initialize(
+        profile: AcpProviderProfile,
+        bin: &str,
+        args: &[String],
+        cwd: &std::path::Path,
+        sealed_env: &BTreeMap<String, String>,
+        initial_sink: Option<mpsc::UnboundedSender<AcpEvent>>,
     ) -> AcpResult<Arc<Self>> {
-        let profile = profile_for(opts.agent);
-        let (bin, args) = match opts.command_override {
-            Some((b, a)) => (b, a),
-            None => (
-                profile.binary.to_string(),
-                profile.build_spawn_args(opts.permission_mode, &opts.additional_dirs),
-            ),
-        };
-
-        let base_env: BTreeMap<String, String> = std::env::vars().collect();
-        let mut proj_env = opts.project_env.clone();
-        for (k, v) in profile.extra_spawn_env(&opts.skill_dirs) {
-            proj_env.insert(k, v);
-        }
-
-        let sealed_env = build_sealed_child_env(&SealedEnvRequest {
-            base_env,
-            project_env: proj_env,
-            extra_scrub_keys: profile
-                .extra_scrub_keys
-                .iter()
-                .map(|s| (*s).to_string())
-                .collect(),
-            session_id: Some(opts.session_id.clone()),
-            role: ChildEnvRole::StructuredAgent,
-            case_insensitive_keys: cfg!(windows),
-        });
-
-        let mut cmd = build_acp_command(&bin, &args, &sealed_env);
-        cmd.current_dir(&opts.cwd)
+        let mut cmd = build_acp_command(bin, args, sealed_env);
+        cmd.current_dir(cwd)
             .env_clear()
-            .envs(&sealed_env)
+            .envs(sealed_env)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .kill_on_drop(true);
 
         let mut child = cmd.spawn()?;
+        let pid = child.id();
         let stdin = child
             .stdin
             .take()
@@ -192,9 +180,14 @@ impl AcpTransportSession {
 
         let pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, String>>>>> =
             Arc::new(Mutex::new(HashMap::new()));
+        let event_sink: Arc<StdMutex<Option<mpsc::UnboundedSender<AcpEvent>>>> =
+            Arc::new(StdMutex::new(initial_sink));
+        let alive = Arc::new(AtomicBool::new(true));
+
         let pending_reader = Arc::clone(&pending);
+        let sink_reader = Arc::clone(&event_sink);
+        let alive_reader = Arc::clone(&alive);
         let reader_profile = profile.clone();
-        let ev_tx = events_tx.clone();
 
         tokio::spawn(async move {
             let mut lines = BufReader::new(stdout).lines();
@@ -227,6 +220,11 @@ impl AcpTransportSession {
                     .unwrap_or_default();
                 let params = msg.get("params").cloned().unwrap_or(Value::Null);
 
+                let maybe_tx = sink_reader.lock().ok().and_then(|g| g.clone());
+                let Some(ev_tx) = maybe_tx else {
+                    continue;
+                };
+
                 // Incoming request from agent (permission approval or elicitation form)
                 if let Some(req_id) = msg.get("id") {
                     let _ = ev_tx.send(AcpEvent::RequestPrompt {
@@ -246,32 +244,30 @@ impl AcpTransportSession {
                     }
                 }
             }
+            alive_reader.store(false, Ordering::SeqCst);
             for (_, tx) in pending_reader.lock().await.drain() {
                 let _ = tx.send(Err("acp stdout closed before response".into()));
             }
-            let _ = ev_tx.send(AcpEvent::SessionExit {
-                reason: "stdout closed".into(),
-            });
+            if let Some(ev_tx) = sink_reader.lock().ok().and_then(|mut g| g.take()) {
+                let _ = ev_tx.send(AcpEvent::SessionExit {
+                    reason: "stdout closed".into(),
+                });
+            }
         });
 
-        let session = Arc::new(Self {
-            session_id: opts.session_id,
-            native_session_id: String::new(),
-            profile: profile.clone(),
-            capabilities: AcpSessionCapabilities::default(),
+        let proc = Arc::new(Self {
+            profile,
             next_id: AtomicU64::new(1),
-            instructions_text: opts
-                .instructions_text
-                .clone()
-                .filter(|s| !s.trim().is_empty()),
-            sent_instructions: AtomicBool::new(false),
             stdin: Arc::new(Mutex::new(stdin)),
             pending,
             child: Mutex::new(child),
+            event_sink,
+            alive,
+            pid,
         });
 
-        // 1. ACP `initialize` handshake
-        session
+        // ACP `initialize` handshake
+        if let Err(err) = proc
             .request(
                 "initialize",
                 json!({
@@ -279,211 +275,37 @@ impl AcpTransportSession {
                     "clientCapabilities": { "elicitation": { "form": {} } }
                 }),
             )
-            .await?;
-
-        // 2. ACP `session/new` (or `session/resume`)
-        let mut session_params = json!({
-            "cwd": opts.cwd.to_string_lossy(),
-            "mcpServers": opts.mcp_servers,
-        });
-        if profile.instructions_delivery == InstructionsDelivery::SessionInit {
-            if let Some(ref instr) = opts.instructions_text {
-                session_params["_meta"] = json!({
-                    "antigravity": { "systemPrompt": { "append": instr } }
-                });
-            }
-        }
-        let create_method = if let Some(ref resume_id) = opts.resume_native_id {
-            session_params["sessionId"] = json!(resume_id);
-            "session/resume"
-        } else {
-            "session/new"
-        };
-
-        let created = session.request(create_method, session_params).await?;
-        let native_id = created
-            .get("sessionId")
-            .and_then(Value::as_str)
-            .unwrap_or("acp-session")
-            .to_string();
-        let mut capabilities = parse_session_capabilities(&created);
-
-        // 3. Apply permission, model, effort, and context_window options if requested
-        if let Some((cfg_id, cfg_val)) = profile.permission_config_option(opts.permission_mode) {
-            let _ = session
-                .request(
-                    "session/set_config_option",
-                    json!({ "sessionId": native_id, "configId": cfg_id, "value": cfg_val }),
-                )
-                .await;
-        }
-        if let Some(ref model) = opts.model.as_deref().filter(|s| !s.trim().is_empty()) {
-            let requested = model.trim();
-            if opts.require_pinned_model
-                && !capabilities.models.is_empty()
-                && !capabilities.models.iter().any(|m| m.id == requested)
-            {
-                let _ = session.child.lock().await.kill().await;
-                return Err(AcpError::Protocol(format!(
-                    "pinned model '{requested}' is not available in provider catalog"
-                )));
-            }
-            match session
-                .request(
-                    "session/set_config_option",
-                    json!({ "sessionId": native_id, "configId": "model", "value": requested }),
-                )
-                .await
-            {
-                Ok(_) => {
-                    capabilities.current_model = Some(requested.to_string());
-                }
-                Err(err) if opts.require_pinned_model => {
-                    let _ = session.child.lock().await.kill().await;
-                    return Err(AcpError::Protocol(format!(
-                        "failed to set pinned model '{requested}': {err}"
-                    )));
-                }
-                Err(_) => {
-                    // Leave capabilities.current_model unchanged so drift is visible to callers.
-                }
-            }
-        }
-        if let Some(ref effort) = opts.effort.as_deref().filter(|s| !s.trim().is_empty()) {
-            let cfg_id = capabilities
-                .effort_config_id
-                .as_deref()
-                .unwrap_or("reasoning_effort");
-            let _ = session
-                .request(
-                    "session/set_config_option",
-                    json!({ "sessionId": native_id, "configId": cfg_id, "value": effort }),
-                )
-                .await;
-            capabilities.current_effort = Some((*effort).to_string());
-        }
-        if let Some(cw) = opts.context_window {
-            let cfg_id = capabilities
-                .context_window_config_id
-                .as_deref()
-                .unwrap_or("context_window");
-            let _ = session
-                .request(
-                    "session/set_config_option",
-                    json!({ "sessionId": native_id, "configId": cfg_id, "value": cw }),
-                )
-                .await;
-            capabilities.current_context_window = Some(cw);
-        }
-
-        let _ = events_tx.send(AcpEvent::SessionReady {
-            native_session_id: native_id.clone(),
-            capabilities: capabilities.clone(),
-        });
-
-        // Return Arc with native_session_id and capabilities populated
-        let mut inner = Arc::try_unwrap(session)
-            .map_err(|_| AcpError::Protocol("internal arc unwrap failed".into()))?;
-        inner.native_session_id = native_id;
-        inner.capabilities = capabilities;
-        Ok(Arc::new(inner))
-    }
-
-    pub async fn prompt(&self, text: &str) -> AcpResult<Value> {
-        let final_text = if self.profile.instructions_delivery == InstructionsDelivery::EachStart
-            && !self.sent_instructions.swap(true, Ordering::SeqCst)
+            .await
         {
-            if let Some(ref instr) = self.instructions_text {
-                format!("{instr}\n\n---\n\n{text}")
-            } else {
-                text.to_string()
-            }
-        } else {
-            text.to_string()
-        };
-        self.request(
-            "session/prompt",
-            json!({
-                "sessionId": self.native_session_id,
-                "prompt": [{ "type": "text", "text": final_text }]
-            }),
-        )
-        .await
-    }
-
-    pub async fn cancel(&self) -> AcpResult<()> {
-        self.notify(
-            "session/cancel",
-            json!({ "sessionId": self.native_session_id }),
-        )
-        .await
-    }
-
-    pub async fn set_config_option(&self, config_id: &str, value: Value) -> AcpResult<Value> {
-        self.request(
-            "session/set_config_option",
-            json!({
-                "sessionId": self.native_session_id,
-                "configId": config_id,
-                "value": value,
-            }),
-        )
-        .await
-    }
-
-    /// Profile-aware ACP compaction respecting `compaction_custom_instructions`
-    /// and `compaction_usage_is_stale`.
-    pub async fn compact(&self, instructions: Option<&str>) -> AcpResult<Value> {
-        let mut params = json!({
-            "sessionId": self.native_session_id,
-        });
-        if self.profile.compaction_custom_instructions {
-            if let Some(instr) = instructions.filter(|s| !s.trim().is_empty()) {
-                params["instructions"] = json!(instr);
-            }
+            let _ = proc.kill().await;
+            return Err(err);
         }
-        let mut result = self.request("session/compact", params).await?;
-        if self.profile.compaction_usage_is_stale {
-            if let Some(obj) = result.as_object_mut() {
-                obj.insert("usageIsStale".into(), json!(true));
-            }
+
+        Ok(proc)
+    }
+
+    pub(crate) fn is_alive(&self) -> bool {
+        self.alive.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn pid(&self) -> Option<u32> {
+        self.pid
+    }
+
+    pub(crate) fn set_event_sink(&self, sink: Option<mpsc::UnboundedSender<AcpEvent>>) {
+        if let Ok(mut guard) = self.event_sink.lock() {
+            *guard = sink;
         }
-        Ok(result)
     }
 
-    pub async fn reply_prompt(&self, request_id: Value, result: Value) -> AcpResult<()> {
-        let payload = json!({
-            "jsonrpc": "2.0",
-            "id": request_id,
-            "result": result,
-        });
-        self.write_json(&payload).await
-    }
-
-    pub async fn reply_prompt_error(
-        &self,
-        request_id: Value,
-        code: i32,
-        message: &str,
-    ) -> AcpResult<()> {
-        let payload = json!({
-            "jsonrpc": "2.0",
-            "id": request_id,
-            "error": {
-                "code": code,
-                "message": message,
-            },
-        });
-        self.write_json(&payload).await
-    }
-
-    pub async fn close(&self) -> AcpResult<()> {
+    pub(crate) async fn kill(&self) {
+        self.alive.store(false, Ordering::SeqCst);
+        self.set_event_sink(None);
         let mut child = self.child.lock().await;
         let _ = child.kill().await;
-        Ok(())
     }
 
-    async fn request(&self, method: &str, params: Value) -> AcpResult<Value> {
+    pub(crate) async fn request(&self, method: &str, params: Value) -> AcpResult<Value> {
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
         let (tx, rx) = oneshot::channel();
         self.pending.lock().await.insert(id, tx);
@@ -502,6 +324,7 @@ impl AcpTransportSession {
         let timeout_dur = match method {
             "session/prompt" => std::time::Duration::from_secs(900),
             "session/compact" => std::time::Duration::from_secs(120),
+            "session/delete" => std::time::Duration::from_secs(5),
             _ => std::time::Duration::from_secs(60),
         };
         match tokio::time::timeout(timeout_dur, rx).await {
@@ -518,7 +341,7 @@ impl AcpTransportSession {
         }
     }
 
-    async fn notify(&self, method: &str, params: Value) -> AcpResult<()> {
+    pub(crate) async fn notify(&self, method: &str, params: Value) -> AcpResult<()> {
         let msg = json!({
             "jsonrpc": "2.0",
             "method": method,
@@ -527,13 +350,367 @@ impl AcpTransportSession {
         self.write_json(&msg).await
     }
 
-    async fn write_json(&self, val: &Value) -> AcpResult<()> {
+    pub(crate) async fn write_json(&self, val: &Value) -> AcpResult<()> {
         let mut line = serde_json::to_string(val)?;
         line.push('\n');
         let mut stdin = self.stdin.lock().await;
         stdin.write_all(line.as_bytes()).await?;
         stdin.flush().await?;
         Ok(())
+    }
+}
+
+pub(crate) fn resolve_spawn_plan(
+    opts: &AcpLaunchOptions,
+    include_session_id_in_env: bool,
+) -> (AcpProviderProfile, String, Vec<String>, BTreeMap<String, String>) {
+    let profile = profile_for(opts.agent);
+    let (bin, args) = match &opts.command_override {
+        Some((b, a)) => (b.clone(), a.clone()),
+        None => (
+            profile.binary.to_string(),
+            profile.build_spawn_args(opts.permission_mode, &opts.additional_dirs),
+        ),
+    };
+
+    let base_env: BTreeMap<String, String> = std::env::vars().collect();
+    let mut sealed_env = build_sealed_child_env(&SealedEnvRequest {
+        base_env,
+        project_env: opts.project_env.clone(),
+        extra_scrub_keys: profile
+            .extra_scrub_keys
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect(),
+        session_id: if include_session_id_in_env {
+            Some(opts.session_id.clone())
+        } else {
+            None
+        },
+        role: ChildEnvRole::StructuredAgent,
+        case_insensitive_keys: cfg!(windows),
+    });
+    // Stamp provider-managed env keys AFTER sealing so project_env/base_env can never
+    // leak or case-fold-overwrite `COPILOT_SKILLS_DIRS` (especially on Critic/Consult turns).
+    for (k, v) in profile.extra_spawn_env(&opts.skill_dirs) {
+        sealed_env.insert(k, v);
+    }
+
+    (profile, bin, args, sealed_env)
+}
+
+/// Single-protocol ACP JSON-RPC stdio transport supporting `copilot --acp` and `agy acp`.
+pub struct AcpTransportSession {
+    pub session_id: String,
+    pub native_session_id: String,
+    pub profile: AcpProviderProfile,
+    pub capabilities: AcpSessionCapabilities,
+    instructions_text: Option<String>,
+    sent_instructions: AtomicBool,
+    pub(crate) proc: Arc<InitializedAcpProcess>,
+}
+
+impl AcpTransportSession {
+    pub async fn start(
+        opts: AcpLaunchOptions,
+        events_tx: mpsc::UnboundedSender<AcpEvent>,
+    ) -> AcpResult<Arc<Self>> {
+        let (profile, bin, args, sealed_env) = resolve_spawn_plan(&opts, true);
+        let proc = InitializedAcpProcess::spawn_and_initialize(
+            profile,
+            &bin,
+            &args,
+            &opts.cwd,
+            &sealed_env,
+            Some(events_tx.clone()),
+        )
+        .await?;
+
+        match Self::start_on_process(proc.clone(), &opts, &events_tx).await {
+            Ok(sess) => Ok(sess),
+            Err(err) => {
+                proc.kill().await;
+                Err(err)
+            }
+        }
+    }
+
+    pub(crate) async fn start_on_process(
+        proc: Arc<InitializedAcpProcess>,
+        opts: &AcpLaunchOptions,
+        events_tx: &mpsc::UnboundedSender<AcpEvent>,
+    ) -> AcpResult<Arc<Self>> {
+        proc.set_event_sink(Some(events_tx.clone()));
+        let profile = proc.profile.clone();
+
+        // ACP `session/new` (or `session/resume`)
+        let mut session_params = json!({
+            "cwd": opts.cwd.to_string_lossy(),
+            "mcpServers": opts.mcp_servers,
+        });
+        if profile.instructions_delivery == InstructionsDelivery::SessionInit {
+            if let Some(ref instr) = opts.instructions_text {
+                session_params["_meta"] = json!({
+                    "antigravity": { "systemPrompt": { "append": instr } }
+                });
+            }
+        }
+        let create_method = if let Some(ref resume_id) = opts.resume_native_id {
+            session_params["sessionId"] = json!(resume_id);
+            "session/resume"
+        } else {
+            "session/new"
+        };
+
+        let created = proc.request(create_method, session_params).await?;
+        let native_id = created
+            .get("sessionId")
+            .and_then(Value::as_str)
+            .unwrap_or("acp-session")
+            .to_string();
+        let mut capabilities = parse_session_capabilities(&created);
+
+        // Apply permission, model, effort, and context_window options if requested
+        if let Some((cfg_id, cfg_val)) = profile.permission_config_option(opts.permission_mode) {
+            let _ = proc
+                .request(
+                    "session/set_config_option",
+                    json!({ "sessionId": native_id, "configId": cfg_id, "value": cfg_val }),
+                )
+                .await;
+        }
+        if let Some(ref model) = opts.model.as_deref().filter(|s| !s.trim().is_empty()) {
+            let requested = model.trim();
+            if opts.require_pinned_model
+                && !capabilities.models.is_empty()
+                && !capabilities.models.iter().any(|m| m.id == requested)
+            {
+                let _ = proc
+                    .request("session/delete", json!({ "sessionId": native_id }))
+                    .await;
+                cleanup_copilot_session_state(opts.agent, &native_id);
+                return Err(AcpError::Protocol(format!(
+                    "pinned model '{requested}' is not available in provider catalog"
+                )));
+            }
+            match proc
+                .request(
+                    "session/set_config_option",
+                    json!({ "sessionId": native_id, "configId": "model", "value": requested }),
+                )
+                .await
+            {
+                Ok(_) => {
+                    capabilities.current_model = Some(requested.to_string());
+                }
+                Err(err) if opts.require_pinned_model => {
+                    let _ = proc
+                        .request("session/delete", json!({ "sessionId": native_id }))
+                        .await;
+                    cleanup_copilot_session_state(opts.agent, &native_id);
+                    return Err(AcpError::Protocol(format!(
+                        "failed to set pinned model '{requested}': {err}"
+                    )));
+                }
+                Err(_) => {
+                    // Leave capabilities.current_model unchanged so drift is visible to callers.
+                }
+            }
+        }
+        if let Some(ref effort) = opts.effort.as_deref().filter(|s| !s.trim().is_empty()) {
+            let cfg_id = capabilities
+                .effort_config_id
+                .as_deref()
+                .unwrap_or("reasoning_effort");
+            let _ = proc
+                .request(
+                    "session/set_config_option",
+                    json!({ "sessionId": native_id, "configId": cfg_id, "value": effort }),
+                )
+                .await;
+            capabilities.current_effort = Some((*effort).to_string());
+        }
+        if let Some(cw) = opts.context_window {
+            let cfg_id = capabilities
+                .context_window_config_id
+                .as_deref()
+                .unwrap_or("context_window");
+            let _ = proc
+                .request(
+                    "session/set_config_option",
+                    json!({ "sessionId": native_id, "configId": cfg_id, "value": cw }),
+                )
+                .await;
+            capabilities.current_context_window = Some(cw);
+        }
+
+        let _ = events_tx.send(AcpEvent::SessionReady {
+            native_session_id: native_id.clone(),
+            capabilities: capabilities.clone(),
+        });
+
+        Ok(Arc::new(Self {
+            session_id: opts.session_id.clone(),
+            native_session_id: native_id,
+            profile,
+            capabilities,
+            instructions_text: opts
+                .instructions_text
+                .clone()
+                .filter(|s| !s.trim().is_empty()),
+            sent_instructions: AtomicBool::new(false),
+            proc,
+        }))
+    }
+
+    pub async fn prompt(&self, text: &str) -> AcpResult<Value> {
+        self.prompt_with_images(text, &[]).await
+    }
+
+    pub async fn prompt_with_images(
+        &self,
+        text: &str,
+        images: &[AcpImageAttachment],
+    ) -> AcpResult<Value> {
+        let final_text = if self.profile.instructions_delivery == InstructionsDelivery::EachStart
+            && !self.sent_instructions.swap(true, Ordering::SeqCst)
+        {
+            if let Some(ref instr) = self.instructions_text {
+                format!("{instr}\n\n---\n\n{text}")
+            } else {
+                text.to_string()
+            }
+        } else {
+            text.to_string()
+        };
+        let mut blocks = Vec::with_capacity(1 + images.len());
+        if !final_text.is_empty() || images.is_empty() {
+            blocks.push(json!({ "type": "text", "text": final_text }));
+        }
+        for img in images {
+            blocks.push(json!({
+                "type": "image",
+                "data": img.data,
+                "mimeType": img.mime_type,
+            }));
+        }
+        self.proc
+            .request(
+                "session/prompt",
+                json!({
+                    "sessionId": self.native_session_id,
+                    "prompt": blocks
+                }),
+            )
+            .await
+    }
+
+    pub async fn cancel(&self) -> AcpResult<()> {
+        self.proc
+            .notify(
+                "session/cancel",
+                json!({ "sessionId": self.native_session_id }),
+            )
+            .await
+    }
+
+    pub async fn set_config_option(&self, config_id: &str, value: Value) -> AcpResult<Value> {
+        self.proc
+            .request(
+                "session/set_config_option",
+                json!({
+                    "sessionId": self.native_session_id,
+                    "configId": config_id,
+                    "value": value,
+                }),
+            )
+            .await
+    }
+
+    /// Profile-aware ACP compaction respecting `compaction_custom_instructions`
+    /// and `compaction_usage_is_stale`.
+    pub async fn compact(&self, instructions: Option<&str>) -> AcpResult<Value> {
+        let mut params = json!({
+            "sessionId": self.native_session_id,
+        });
+        if self.profile.compaction_custom_instructions {
+            if let Some(instr) = instructions.filter(|s| !s.trim().is_empty()) {
+                params["instructions"] = json!(instr);
+            }
+        }
+        let mut result = self.proc.request("session/compact", params).await?;
+        if self.profile.compaction_usage_is_stale {
+            if let Some(obj) = result.as_object_mut() {
+                obj.insert("usageIsStale".into(), json!(true));
+            }
+        }
+        Ok(result)
+    }
+
+    pub async fn delete_session(&self) -> AcpResult<()> {
+        self.proc
+            .request("session/delete", json!({ "sessionId": self.native_session_id }))
+            .await?;
+        Ok(())
+    }
+
+    pub async fn reply_prompt(&self, request_id: Value, result: Value) -> AcpResult<()> {
+        let payload = json!({
+            "jsonrpc": "2.0",
+            "id": request_id,
+            "result": result,
+        });
+        self.proc.write_json(&payload).await
+    }
+
+    pub async fn reply_prompt_error(
+        &self,
+        request_id: Value,
+        code: i32,
+        message: &str,
+    ) -> AcpResult<()> {
+        let payload = json!({
+            "jsonrpc": "2.0",
+            "id": request_id,
+            "error": {
+                "code": code,
+                "message": message,
+            },
+        });
+        self.proc.write_json(&payload).await
+    }
+
+    pub async fn close(&self) -> AcpResult<()> {
+        self.proc.kill().await;
+        Ok(())
+    }
+}
+
+/// Best-effort cleanup of Copilot's disposable `~/.copilot/session-state/<native_id>` dir.
+/// Enforces slug containment and rejects symlinks.
+pub(crate) fn cleanup_copilot_session_state(agent: AgentKind, native_id: &str) {
+    if agent != AgentKind::Copilot || !is_safe_probe_session_id(native_id) {
+        return;
+    }
+    if let Ok(home) = std::env::var("COPILOT_HOME").or_else(|_| {
+        std::env::var("USERPROFILE")
+            .or_else(|_| std::env::var("HOME"))
+            .map(|h| format!("{h}/.copilot"))
+    }) {
+        let state_root = PathBuf::from(home).join("session-state");
+        let state_dir = state_root.join(native_id);
+        if let (Ok(canon_root), Ok(meta)) = (
+            std::fs::canonicalize(&state_root),
+            std::fs::symlink_metadata(&state_dir),
+        ) {
+            if !meta.file_type().is_symlink() && meta.is_dir() {
+                if let Ok(canon_dir) = std::fs::canonicalize(&state_dir) {
+                    if canon_dir.starts_with(&canon_root) && canon_dir != canon_root {
+                        let _ = std::fs::remove_dir_all(canon_dir);
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -567,6 +744,7 @@ pub async fn discover_agent_capabilities(
                 project_env: BTreeMap::new(),
                 mcp_servers: vec![],
                 require_pinned_model: false,
+                pool_role: None,
                 command_override,
             },
             ev_tx,
@@ -578,34 +756,9 @@ pub async fn discover_agent_capabilities(
         Ok(Ok(sess)) => {
             let caps = sess.capabilities.clone();
             let native_id = sess.native_session_id.clone();
-            let _ = sess
-                .request("session/delete", json!({ "sessionId": native_id }))
-                .await;
+            let _ = sess.delete_session().await;
             let _ = sess.close().await;
-
-            // Copilot cannot delete sessions over ACP; clean up its disposable session-state dir if present.
-            if agent == AgentKind::Copilot && is_safe_probe_session_id(&native_id) {
-                if let Ok(home) = std::env::var("COPILOT_HOME").or_else(|_| {
-                    std::env::var("USERPROFILE")
-                        .or_else(|_| std::env::var("HOME"))
-                        .map(|h| format!("{h}/.copilot"))
-                }) {
-                    let state_root = PathBuf::from(home).join("session-state");
-                    let state_dir = state_root.join(&native_id);
-                    if let (Ok(canon_root), Ok(meta)) = (
-                        std::fs::canonicalize(&state_root),
-                        std::fs::symlink_metadata(&state_dir),
-                    ) {
-                        if !meta.file_type().is_symlink() && meta.is_dir() {
-                            if let Ok(canon_dir) = std::fs::canonicalize(&state_dir) {
-                                if canon_dir.starts_with(&canon_root) && canon_dir != canon_root {
-                                    let _ = std::fs::remove_dir_all(canon_dir);
-                                }
-                            }
-                        }
-                    }
-                }
-            }
+            cleanup_copilot_session_state(agent, &native_id);
             Ok(caps)
         }
         Ok(Err(e)) => Err(e),
@@ -1030,6 +1183,7 @@ rl.on('line', (line) => {
                     "env": []
                 })],
                 require_pinned_model: false,
+                pool_role: None,
                 command_override: Some((
                     "node".into(),
                     vec![script.to_string_lossy().into_owned()],
@@ -1233,6 +1387,7 @@ for line in sys.stdin:
                 project_env: BTreeMap::new(),
                 mcp_servers: vec![],
                 require_pinned_model: false,
+                pool_role: None,
                 command_override: Some((
                     "python".into(),
                     vec![
@@ -1257,5 +1412,79 @@ for line in sys.stdin:
         assert!(lines[0].contains("first user message"));
         assert!(!lines[1].contains("SENTINEL_SOUL_INSTRUCTIONS"));
         assert!(lines[1].contains("second user message"));
+    }
+
+    #[tokio::test]
+    async fn acp_prompt_with_images_sends_multimodal_content_blocks() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("mock-img-acp.mjs");
+        std::fs::write(
+            &script,
+            r#"
+import readline from 'node:readline';
+const rl = readline.createInterface({ input: process.stdin });
+rl.on('line', (line) => {
+  const msg = JSON.parse(line);
+  if (msg.method === 'initialize') {
+    console.log(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1 } }));
+  } else if (msg.method === 'session/new') {
+    console.log(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 'img-1' } }));
+  } else if (msg.method === 'session/set_config_option') {
+    console.log(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { ok: true } }));
+  } else if (msg.method === 'session/prompt') {
+    console.log(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { receivedBlocks: msg.params.prompt } }));
+  }
+});
+"#,
+        )
+        .unwrap();
+
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let session = AcpTransportSession::start(
+            AcpLaunchOptions {
+                session_id: "sess-img".into(),
+                agent: AgentKind::Antigravity,
+                cwd: dir.path().to_path_buf(),
+                additional_dirs: vec![],
+                skill_dirs: vec![],
+                permission_mode: PermissionMode::Ask,
+                model: None,
+                effort: None,
+                context_window: None,
+                instructions_text: None,
+                resume_native_id: None,
+                project_env: BTreeMap::new(),
+                mcp_servers: vec![],
+                require_pinned_model: false,
+                pool_role: None,
+                command_override: Some((
+                    "node".into(),
+                    vec![script.to_string_lossy().into_owned()],
+                )),
+            },
+            tx,
+        )
+        .await
+        .unwrap();
+
+        let res = session
+            .prompt_with_images(
+                "Inspect this screenshot",
+                &[AcpImageAttachment {
+                    mime_type: "image/png".into(),
+                    data: "iVBORw0KGgo=".into(),
+                    name: Some("ui.png".into()),
+                }],
+            )
+            .await
+            .unwrap();
+        let blocks = res["receivedBlocks"].as_array().unwrap();
+        assert_eq!(blocks.len(), 2);
+        assert_eq!(blocks[0]["type"], "text");
+        assert_eq!(blocks[0]["text"], "Inspect this screenshot");
+        assert_eq!(blocks[1]["type"], "image");
+        assert_eq!(blocks[1]["mimeType"], "image/png");
+        assert_eq!(blocks[1]["data"], "iVBORw0KGgo=");
+        session.close().await.unwrap();
     }
 }

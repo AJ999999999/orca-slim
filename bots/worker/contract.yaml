@@ -1,0 +1,15 @@
+id: worker
+contract_version: 1
+display_name: Worker
+role: Universal Copilot engineer equipped dynamically with execution profiles and runtime skills
+envelope:
+  permission_ceiling: auto
+  max_concurrent: 4
+escalation_targets:
+  - lead
+autonomy_policy:
+  min_clean_streak: 20
+  eligible_tiers:
+    - tier_b
+    - tier_c
+  max_diff_lines: 300

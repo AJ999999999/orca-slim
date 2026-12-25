@@ -230,7 +230,7 @@ export function ElicitationModal({
             <HelpCircle size={17} style={{ color: 'var(--muted-foreground)' }} />
             <span>{parsed.title}</span>
           </div>
-          <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 'var(--space-1-5)' }}>
             <span className="acp-pill">session {record.session_id.slice(0, 8)}</span>
             {queueLength > 1 && <span className="acp-pill amber">1 of {queueLength}</span>}
           </div>
@@ -262,7 +262,7 @@ export function ElicitationModal({
               )}
 
               {field.kind === 'multiselect' && (
-                <div style={{ display: 'flex', flexDirection: 'column', gap: 5 }}>
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 'var(--space-1-5)' }}>
                   {field.options.map((opt) => {
                     const selected =
                       Array.isArray(values[field.key]) &&
@@ -273,7 +273,7 @@ export function ElicitationModal({
                         style={{
                           display: 'flex',
                           alignItems: 'center',
-                          gap: 8,
+                          gap: 'var(--space-2)',
                           fontSize: 'var(--text-sm)',
                           cursor: 'pointer',
                         }}
@@ -295,7 +295,7 @@ export function ElicitationModal({
                   style={{
                     display: 'flex',
                     alignItems: 'center',
-                    gap: 8,
+                    gap: 'var(--space-2)',
                     fontSize: 'var(--text-sm)',
                     cursor: 'pointer',
                   }}

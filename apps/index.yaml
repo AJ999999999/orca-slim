@@ -13,7 +13,7 @@ apps:
   - id: sample-web-portal
     name: Sample Web Portal (Template Example)
     kind: web
-    owner_bot: app
+    owner_bot: worker
     tier: tier-1
     status: example
     card: apps/sample-web-portal.md
@@ -26,7 +26,7 @@ apps:
   - id: sample-billing-api
     name: Sample Billing API (Template Example)
     kind: service
-    owner_bot: app
+    owner_bot: worker
     tier: tier-1
     status: example
     card: apps/sample-billing-api.md
@@ -39,7 +39,7 @@ apps:
   - id: sample-orders-etl
     name: Sample Orders ETL (Template Example)
     kind: etl
-    owner_bot: etl
+    owner_bot: worker
     tier: tier-2
     status: example
     card: apps/sample-orders-etl.md

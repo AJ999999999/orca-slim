@@ -359,7 +359,9 @@ pub async fn run_scheduler_tick(state: &Arc<DaemonState>, now_ms: i64) -> Option
 
     let counts = state.core_db.scheduler_counts().ok()?;
     let pending_prompts = state.pending_prompts.lock().await.len();
-    let review_wip = counts.ready_for_review + counts.in_review + pending_prompts;
+    let pending_questions = state.core_db.count_open_pending_questions().unwrap_or(0);
+    let review_wip =
+        counts.ready_for_review + counts.in_review + pending_prompts + pending_questions;
 
     let (cfg, last_dispatch_at_ms, prev_paused_reason) = {
         let rt = state.scheduler.lock().await;
@@ -459,7 +461,8 @@ pub async fn run_scheduler_tick(state: &Arc<DaemonState>, now_ms: i64) -> Option
                 active_agents: updated_counts.active_agents,
                 review_wip: updated_counts.ready_for_review
                     + updated_counts.in_review
-                    + pending_prompts,
+                    + pending_prompts
+                    + pending_questions,
                 queued_count: updated_counts.queued,
                 pending_bg_jobs: updated_counts.pending_bg_jobs,
                 paused_reason,
@@ -527,6 +530,12 @@ mod tests {
             self_writes: Arc::new(orca_workspace::fs_ops::SelfWriteRegistry::new()),
             ledger_dir: crate::ledger::resolve_ledger_dir(),
             hmac_secret: b"secret".to_vec(),
+            consult_semaphores: [
+                Arc::new(tokio::sync::Semaphore::new(2)),
+                Arc::new(tokio::sync::Semaphore::new(2)),
+            ],
+            consult_counts: Mutex::new(HashMap::new()),
+            acp_pool: Arc::new(orca_acp::WarmAcpPool::default()),
             shutdown: Arc::new(Notify::new()),
         });
         (state, run.id, dir)

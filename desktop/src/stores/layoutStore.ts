@@ -61,7 +61,7 @@ function isTriageTab(v: unknown): v is TriageTab {
 }
 
 function isMemoryTab(v: unknown): v is MemoryTab {
-  return v === 'rules' || v === 'vault' || v === 'briefings' || v === 'health'
+  return v === 'rules' || v === 'skills' || v === 'vault' || v === 'briefings' || v === 'health'
 }
 
 function isFleetOverviewTab(v: unknown): v is FleetOverviewTab {
@@ -69,7 +69,7 @@ function isFleetOverviewTab(v: unknown): v is FleetOverviewTab {
 }
 
 function isBuildInspectorTab(v: unknown): v is BuildInspectorTab {
-  return v === 'diff' || v === 'editor'
+  return v === 'diff' || v === 'editor' || v === 'war-room'
 }
 
 function isThemeMode(v: unknown): v is ThemeMode {

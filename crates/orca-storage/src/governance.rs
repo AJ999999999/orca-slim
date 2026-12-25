@@ -157,7 +157,9 @@ CREATE TABLE IF NOT EXISTS governance_events (
     'waiver_created', 'waiver_expired', 'waiver_resolved',
     'escape_hatch_triggered', 'chaos_drill_run',
     'watchdog_alert', 'circuit_breaker_tripped',
-    'outbox_approved', 'outbox_edited', 'outbox_rejected'
+    'outbox_approved', 'outbox_edited', 'outbox_rejected',
+    'batch_approve_executed', 'lead_overrule_cancel', 'lead_overrule_rescope',
+    'skill_candidate_detected'
   )),
   project_id TEXT,
   entity_id TEXT,
@@ -369,6 +371,56 @@ pub fn migrate_governance_phase3(conn: &rusqlite::Connection) -> StorageResult<(
            SELECT id, event_type, project_id, entity_id, meta_json, created_at FROM governance_events;
          DROP TABLE governance_events;
          ALTER TABLE governance_events_phase3 RENAME TO governance_events;
+         CREATE INDEX IF NOT EXISTS idx_gov_events_type_created
+           ON governance_events(event_type, created_at DESC);",
+    )?;
+    tx.commit()?;
+    Ok(())
+}
+
+/// Phase 4 idempotent table-rebuild migration for `governance_events`:
+/// extends `event_type CHECK(...)` with batch approve, Team Lead overrule, and STC skill candidate events.
+pub fn migrate_governance_phase4(conn: &rusqlite::Connection) -> StorageResult<()> {
+    let existing_sql: Option<String> = conn
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'governance_events'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(existing_sql) = existing_sql else {
+        return Ok(());
+    };
+    if existing_sql.contains("'batch_approve_executed'")
+        && existing_sql.contains("'lead_overrule_cancel'")
+        && existing_sql.contains("'skill_candidate_detected'")
+    {
+        return Ok(());
+    }
+    let tx = conn.unchecked_transaction()?;
+    tx.execute_batch(
+        "CREATE TABLE governance_events_phase4 (
+           id INTEGER PRIMARY KEY AUTOINCREMENT,
+           event_type TEXT NOT NULL CHECK(event_type IN (
+             'briefing_published', 'briefing_opened', 'briefing_ignored',
+             'candidate_created', 'candidate_promoted', 'candidate_edited', 'candidate_rejected',
+             'handoff_edited', 'knowledge_cited',
+             'waiver_created', 'waiver_expired', 'waiver_resolved',
+             'escape_hatch_triggered', 'chaos_drill_run',
+             'watchdog_alert', 'circuit_breaker_tripped',
+             'outbox_approved', 'outbox_edited', 'outbox_rejected',
+             'batch_approve_executed', 'lead_overrule_cancel', 'lead_overrule_rescope',
+             'skill_candidate_detected'
+           )),
+           project_id TEXT,
+           entity_id TEXT,
+           meta_json TEXT NOT NULL DEFAULT '{}',
+           created_at INTEGER NOT NULL
+         );
+         INSERT INTO governance_events_phase4 (id, event_type, project_id, entity_id, meta_json, created_at)
+           SELECT id, event_type, project_id, entity_id, meta_json, created_at FROM governance_events;
+         DROP TABLE governance_events;
+         ALTER TABLE governance_events_phase4 RENAME TO governance_events;
          CREATE INDEX IF NOT EXISTS idx_gov_events_type_created
            ON governance_events(event_type, created_at DESC);",
     )?;
@@ -2871,5 +2923,48 @@ mod tests {
         assert_eq!(runs.len(), 2);
         assert_eq!(runs[0].overall_status, "alert");
         assert_eq!(runs[1].overall_status, "warn");
+    }
+
+    #[test]
+    fn phase4_migration_upgrades_phase3_governance_events_and_accepts_phase4_types() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE governance_events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                event_type TEXT NOT NULL CHECK(event_type IN ('candidate_created','waiver_created')),
+                project_id TEXT,
+                entity_id TEXT,
+                meta_json TEXT NOT NULL,
+                created_at INTEGER NOT NULL
+            );
+            INSERT INTO governance_events (event_type, project_id, entity_id, meta_json, created_at)
+            VALUES ('candidate_created','a','e','{}',100);",
+        )
+        .unwrap();
+
+        migrate_governance_phase4(&conn).unwrap();
+        // Idempotent second run
+        migrate_governance_phase4(&conn).unwrap();
+
+        for (idx, ev_type) in [
+            "batch_approve_executed",
+            "lead_overrule_cancel",
+            "lead_overrule_rescope",
+            "skill_candidate_detected",
+        ]
+        .iter()
+        .enumerate()
+        {
+            conn.execute(
+                "INSERT INTO governance_events (event_type, project_id, entity_id, meta_json, created_at)
+                 VALUES (?1, 'demo', 'wi-1', '{}', ?2)",
+                params![ev_type, 200 + idx as i64],
+            )
+            .unwrap();
+        }
+        let count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM governance_events", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, 5);
     }
 }

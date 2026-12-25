@@ -2,7 +2,7 @@ id: replatform-2026
 name: Portfolio Replatform Campaign (3-6 Months)
 status: active
 duration_months: 6
-owner_bot: cos
+owner_bot: lead
 archive_after_month: 6
 
 waves:

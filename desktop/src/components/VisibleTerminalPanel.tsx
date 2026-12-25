@@ -4,8 +4,14 @@ import { FitAddon } from '@xterm/addon-fit'
 import { WebLinksAddon } from '@xterm/addon-web-links'
 import '@xterm/xterm/css/xterm.css'
 import { Maximize2, Minimize2, Plus, TerminalSquare, Trash2, X } from 'lucide-react'
+import { useShallow } from 'zustand/react/shallow'
+import { toRepoRelativePath } from '../rpc'
+import { useEditorStore } from '../stores/editorStore'
 import { useLayoutStore } from '../stores/layoutStore'
 import { useTerminalStore } from '../stores/terminalStore'
+
+const TERMINAL_FILE_LINE_RE =
+  /(?:^|[\s([{'"])((?:[A-Za-z]:[\\/])?(?:[A-Za-z0-9_.-]+[\\/])+[A-Za-z0-9_.-]+\.[A-Za-z0-9]+):(\d+)(?::(\d+))?/g
 
 function terminalThemeFor(mode: 'dark' | 'light') {
   return mode === 'light'
@@ -56,7 +62,21 @@ export function VisibleTerminalPanel({
     resizePty,
     killPty,
     subscribePtyOutput,
-  } = useTerminalStore()
+  } = useTerminalStore(
+    useShallow((s) => ({
+      ptys: s.ptys,
+      activePtyId: s.activePtyId,
+      error: s.error,
+      refresh: s.refresh,
+      spawn: s.spawn,
+      selectPty: s.selectPty,
+      fetchSnapshot: s.fetchSnapshot,
+      writeInput: s.writeInput,
+      resizePty: s.resizePty,
+      killPty: s.killPty,
+      subscribePtyOutput: s.subscribePtyOutput,
+    })),
+  )
 
   const theme = useLayoutStore((s) => s.theme)
   const hostRef = useRef<HTMLDivElement | null>(null)
@@ -89,10 +109,12 @@ export function VisibleTerminalPanel({
     if (!host || !activePtyId) return
 
     let disposed = false
+    const rootFontPx =
+      Number.parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--text-xs')) || 12
     const term = new Terminal({
       cols: 120,
       rows: 24,
-      fontSize: 12.5,
+      fontSize: rootFontPx,
       lineHeight: 1.25,
       fontFamily: "var(--font-mono), 'Cascadia Code', 'Fira Code', Consolas, monospace",
       theme: terminalThemeFor(useLayoutStore.getState().theme),
@@ -107,6 +129,50 @@ export function VisibleTerminalPanel({
     term.loadAddon(fitAddon)
     term.loadAddon(linksAddon)
     term.open(host)
+
+    const fileLinkDisposable = term.registerLinkProvider({
+      provideLinks(bufferLineNumber, callback) {
+        if (!worktreeId) {
+          callback(undefined)
+          return
+        }
+        const line = term.buffer.active.getLine(bufferLineNumber - 1)
+        const text = line?.translateToString(true) ?? ''
+        if (!text) {
+          callback(undefined)
+          return
+        }
+        const links: Array<{
+          range: { start: { x: number; y: number }; end: { x: number; y: number } }
+          text: string
+          activate: () => void
+        }> = []
+        TERMINAL_FILE_LINE_RE.lastIndex = 0
+        let match: RegExpExecArray | null
+        while ((match = TERMINAL_FILE_LINE_RE.exec(text)) !== null) {
+          const rawPath = match[1]
+          const relPath = worktreePath
+            ? toRepoRelativePath(worktreePath, rawPath).replace(/\\/g, '/')
+            : rawPath.replace(/\\/g, '/')
+          const lineNum = Number(match[2])
+          const token = match[3] ? `${rawPath}:${match[2]}:${match[3]}` : `${rawPath}:${match[2]}`
+          const tokenStart = text.indexOf(token, match.index)
+          if (tokenStart < 0) continue
+          links.push({
+            range: {
+              start: { x: tokenStart + 1, y: bufferLineNumber },
+              end: { x: tokenStart + token.length, y: bufferLineNumber },
+            },
+            text: token,
+            activate: () => {
+              void useEditorStore.getState().openFile(worktreeId, relPath, lineNum)
+              useLayoutStore.getState().openBuildInspector('editor')
+            },
+          })
+        }
+        callback(links.length > 0 ? links : undefined)
+      },
+    })
 
     termRef.current = term
     fitRef.current = fitAddon
@@ -136,15 +202,47 @@ export function VisibleTerminalPanel({
       void writeInput(data, activePtyId)
     })
 
-    // Queue live chunks arriving before the initial 1-shot snapshot settles.
+    // Coalesce burst PTY output per animation frame so high-volume logs never stall React.
     let hydrated = false
     const pendingChunks: Uint8Array[] = []
+    let frameChunks: Uint8Array[] = []
+    let writeRafId: number | null = null
+
+    const flushFrameChunks = () => {
+      writeRafId = null
+      if (disposed || frameChunks.length === 0) {
+        frameChunks = []
+        return
+      }
+      if (frameChunks.length === 1) {
+        term.write(frameChunks[0])
+      } else {
+        let total = 0
+        for (const c of frameChunks) total += c.length
+        const merged = new Uint8Array(total)
+        let offset = 0
+        for (const c of frameChunks) {
+          merged.set(c, offset)
+          offset += c.length
+        }
+        term.write(merged)
+      }
+      frameChunks = []
+    }
+
+    const enqueueWrite = (chunk: Uint8Array) => {
+      frameChunks.push(chunk)
+      if (writeRafId === null) {
+        writeRafId = window.requestAnimationFrame(flushFrameChunks)
+      }
+    }
+
     const unsubOutput = subscribePtyOutput(activePtyId, (chunk) => {
       if (disposed || chunk.length === 0) return
       if (!hydrated) {
         pendingChunks.push(chunk)
       } else {
-        term.write(chunk)
+        enqueueWrite(chunk)
       }
     })
 
@@ -155,7 +253,7 @@ export function VisibleTerminalPanel({
         term.write(snap.screen_text.replace(/\r?\n/g, '\r\n'))
       }
       for (const chunk of pendingChunks) {
-        term.write(chunk)
+        enqueueWrite(chunk)
       }
       pendingChunks.length = 0
     })
@@ -163,15 +261,17 @@ export function VisibleTerminalPanel({
     return () => {
       disposed = true
       window.cancelAnimationFrame(rafId)
+      if (writeRafId !== null) window.cancelAnimationFrame(writeRafId)
       if (resizeTimer) clearTimeout(resizeTimer)
       resizeObserver.disconnect()
       unsubOutput()
+      fileLinkDisposable.dispose()
       inputDisposable.dispose()
       term.dispose()
       termRef.current = null
       fitRef.current = null
     }
-  }, [activePtyId, fetchSnapshot, resizePty, subscribePtyOutput, writeInput])
+  }, [activePtyId, fetchSnapshot, resizePty, subscribePtyOutput, worktreeId, worktreePath, writeInput])
 
   const handleSpawn = () => {
     if (!worktreePath) return

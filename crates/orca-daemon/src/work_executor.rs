@@ -3,20 +3,25 @@ use crate::dispatch::DaemonState;
 use crate::work_engine::{
     attempt_transition_to_review_ready, emit_work_item_changed, read_run_artifact_bytes,
     resolve_config_root, resolve_run_dir, resolve_runs_root, write_run_artifact_atomic,
+    MAX_ARTIFACT_JSON_BYTES,
 };
 use chrono::Utc;
-use orca_acp::{AcpEvent, AcpLaunchOptions, AcpTransportSession};
+use orca_acp::{AcpEvent, AcpLaunchOptions};
 use orca_context::{
-    build_bot_kernel_blocks, compile_prompt_ir, load_skill_index, resolve_project_config,
-    sanitize_inline_untrusted, BotDefinition, BotRegistry, CacheTier, PromptBlock, TrustLevel,
+    build_bot_kernel_blocks, compile_prompt_ir, discover_skills, fence_quoted_text, is_quota_error,
+    load_skill_index, next_fallback_model, resolve_project_config, sanitize_inline_untrusted,
+    BotDefinition, BotRegistry, CacheTier, PromptBlock, TrustLevel,
 };
 use orca_workspace::fs_ops::open_contained_regular_file;
 use orca_protocol::{
-    AgentKind, ClaimCheck, ClaimVerdict, CriticReport, DaemonNotification, DecisionGate,
+    AgentKind, BotId, ClaimCheck, ClaimVerdict, CriticReport, DaemonNotification, DecisionGate,
     DecisionOption, DecisionSummary, EvalCheck, EvalReport, EvidenceRef, ModelPolicy,
-    PermissionMode, WorkItem, WorkItemState,
+    PermissionMode, WorkItem, WorkItemProgressNotification, WorkItemState, WorktreeKind,
+    WorktreeRecord,
 };
-use orca_storage::{KnowledgeEntryRecord, KnowledgeFtsHit, TransitionWorkItemArgs};
+use orca_storage::{
+    KnowledgeEntryRecord, KnowledgeFtsHit, NewBotChatMessageInput, TransitionWorkItemArgs,
+};
 use serde::Deserialize;
 use serde_json::json;
 use std::collections::BTreeMap;
@@ -36,6 +41,9 @@ const MAX_CAPTURED_OUTPUT_CHARS: usize = 32_000;
 #[derive(Debug, Clone)]
 pub struct AgentTurnRequest {
     pub session_id: String,
+    pub work_item_id: Option<String>,
+    pub owner_bot: Option<BotId>,
+    pub chat_id: Option<String>,
     pub agent: AgentKind,
     pub project_id: Option<String>,
     pub cwd: PathBuf,
@@ -47,6 +55,10 @@ pub struct AgentTurnRequest {
     pub permission_mode: PermissionMode,
     /// Contract allowlist of MCP server ids; `None` inherits all project servers.
     pub allowed_servers: Option<Vec<String>>,
+    /// Mounted skill directories passed via `COPILOT_SKILLS_DIRS` (always empty for Critic).
+    pub skill_dirs: Vec<PathBuf>,
+    /// Nested peer-consult hop depth (0 for main writer/critic turns).
+    pub hop_depth: u32,
 }
 
 #[derive(Debug, Clone)]
@@ -79,7 +91,7 @@ impl WorkAgentRunner for AcpWorkAgentRunner {
             let started = Instant::now();
             let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
 
-            let (mcp_servers, project_env) = match req.project_id.as_deref() {
+            let (mut mcp_servers, project_env) = match req.project_id.as_deref() {
                 Some(pid) => {
                     let servers = crate::dispatch_mcp::resolve_mcp_servers_for_project(
                         &state,
@@ -99,32 +111,69 @@ impl WorkAgentRunner for AcpWorkAgentRunner {
                 None => (Vec::new(), BTreeMap::new()),
             };
 
-            let sess = AcpTransportSession::start(
-                AcpLaunchOptions {
-                    session_id: req.session_id,
-                    agent: req.agent,
-                    cwd: req.cwd,
-                    additional_dirs: vec![],
-                    skill_dirs: vec![],
-                    permission_mode: req.permission_mode,
-                    model: req.model,
-                    effort: None,
-                    context_window: None,
-                    instructions_text: Some(req.instructions_text),
-                    resume_native_id: None,
-                    project_env,
-                    mcp_servers,
-                    require_pinned_model: req.require_pinned_model,
-                    command_override: None,
-                },
-                ev_tx,
-            )
-            .await
-            .map_err(|e| format!("failed to start ACP session: {e}"))?;
+            let has_orca_work = mcp_servers
+                .iter()
+                .any(|s| s.get("name").and_then(|v| v.as_str()) == Some("orca-work"));
+            if !has_orca_work {
+                if let Some(builtin) = crate::dispatch_mcp::build_builtin_orca_work_mcp_server(
+                    &state,
+                    req.work_item_id.as_deref(),
+                    req.owner_bot.map(|b| b.as_str()),
+                    req.allowed_servers.as_deref(),
+                    req.is_critic,
+                    req.hop_depth,
+                ) {
+                    mcp_servers.push(builtin);
+                }
+            }
 
-            let sess_reader = Arc::clone(&sess);
+            let pool_role = if req.hop_depth > 0 {
+                "consult"
+            } else if req.is_critic {
+                "critic"
+            } else {
+                "writer"
+            };
+            let turn = state
+                .acp_pool
+                .checkout(
+                    AcpLaunchOptions {
+                        session_id: req.session_id,
+                        agent: req.agent,
+                        cwd: req.cwd,
+                        additional_dirs: vec![],
+                        skill_dirs: if req.is_critic {
+                            vec![]
+                        } else {
+                            req.skill_dirs
+                        },
+                        permission_mode: req.permission_mode,
+                        model: req.model,
+                        effort: None,
+                        context_window: None,
+                        instructions_text: Some(req.instructions_text),
+                        resume_native_id: None,
+                        project_env,
+                        mcp_servers,
+                        require_pinned_model: req.require_pinned_model,
+                        pool_role: Some(pool_role.to_string()),
+                        command_override: None,
+                    },
+                    ev_tx,
+                )
+                .await
+                .map_err(|e| format!("failed to start ACP session: {e}"))?;
+
+            let sess_reader = Arc::clone(&turn.session);
+            let progress_state = Arc::clone(&state);
+            let progress_wi = req.work_item_id.clone();
+            let progress_bot = req.owner_bot;
+            let progress_chat = req.chat_id.clone();
+            let progress_is_critic = req.is_critic;
             let reader = tokio::spawn(async move {
                 let mut text = String::new();
+                let mut last_progress_at = Instant::now() - std::time::Duration::from_secs(1);
+                let mut last_tool_name = String::new();
                 while let Some(ev) = ev_rx.recv().await {
                     match ev {
                         AcpEvent::TextDelta { text: chunk } => {
@@ -138,6 +187,43 @@ impl WorkAgentRunner for AcpWorkAgentRunner {
                                         end -= 1;
                                     }
                                     text.push_str(&chunk[..end]);
+                                }
+                            }
+                        }
+                        AcpEvent::ToolUpdate { name, status, .. } => {
+                            if let (Some(wi_id), Some(bot)) = (&progress_wi, progress_bot) {
+                                let now_inst = Instant::now();
+                                let tool_changed = !name.is_empty() && name != last_tool_name;
+                                if tool_changed
+                                    || now_inst.duration_since(last_progress_at)
+                                        >= std::time::Duration::from_millis(250)
+                                {
+                                    last_progress_at = now_inst;
+                                    if !name.is_empty() {
+                                        last_tool_name = name.clone();
+                                    }
+                                    let role_label = if progress_is_critic { "critic" } else { "tool" };
+                                    progress_state.event_bus.publish(
+                                        DaemonNotification::WorkItemProgress(
+                                            WorkItemProgressNotification {
+                                                work_item_id: wi_id.clone(),
+                                                chat_id: progress_chat.clone(),
+                                                owner_bot: bot,
+                                                phase: role_label.into(),
+                                                summary: format!(
+                                                    "{} ({})",
+                                                    if name.is_empty() { "working" } else { name.as_str() },
+                                                    status
+                                                ),
+                                                tool_name: if name.is_empty() {
+                                                    None
+                                                } else {
+                                                    Some(name)
+                                                },
+                                                timestamp: Utc::now().timestamp_millis(),
+                                            },
+                                        ),
+                                    );
                                 }
                             }
                         }
@@ -156,9 +242,8 @@ impl WorkAgentRunner for AcpWorkAgentRunner {
                 text
             });
 
-            let prompt_res = sess.prompt(&req.prompt_text).await;
-            let _ = sess.close().await;
-            drop(sess);
+            let prompt_res = turn.session.prompt(&req.prompt_text).await;
+            turn.finish(prompt_res.is_ok()).await;
 
             let captured = reader.await.unwrap_or_default();
             let duration_ms = started.elapsed().as_millis() as u64;
@@ -182,7 +267,7 @@ fn executor_enabled() -> bool {
     }
 }
 
-fn resolve_agent_kind(item: &WorkItem) -> AgentKind {
+pub(crate) fn resolve_agent_kind(item: &WorkItem) -> AgentKind {
     if let Some(s) = item.payload.get("agent").and_then(|v| v.as_str()) {
         if s.eq_ignore_ascii_case("antigravity") || s.eq_ignore_ascii_case("agy") {
             return AgentKind::Antigravity;
@@ -191,7 +276,7 @@ fn resolve_agent_kind(item: &WorkItem) -> AgentKind {
     AgentKind::Copilot
 }
 
-fn resolve_execution_target(
+pub(crate) fn resolve_execution_target(
     state: &DaemonState,
     item: &WorkItem,
 ) -> Result<(Option<String>, PathBuf), String> {
@@ -430,21 +515,84 @@ fn build_knowledge_turn_delta_blocks(
     blocks
 }
 
-fn build_writer_prompt(item: &WorkItem) -> String {
+fn build_writer_prompt(state: &DaemonState, runs_root: &Path, item: &WorkItem) -> String {
     let user_prompt = item
         .payload
         .get("prompt")
         .and_then(|v| v.as_str())
         .unwrap_or(&item.title);
-    format!(
-        "Work Item ID: {}\nApp: {} ({})\nLane: {}\nTitle: {}\n\nTask:\n{}\n\nProvide a concise, evidence-backed response summarizing your analysis, proposed changes or actions, and concrete verification steps.",
+    let mut prompt = format!(
+        "Work Item ID: {}\nApp: {} ({})\nLane: {}\nTitle: {}\n\nTask:\n{}",
         item.id,
         item.app_id,
         item.app_kind.as_str(),
         item.lane.as_str(),
         item.title,
         user_prompt,
-    )
+    );
+
+    // Inject human clarifications provided via `question.answer` when resuming from WaitingForAnswer.
+    if let Some(answers) = item.payload.get("human_answers").and_then(|v| v.as_array()) {
+        if !answers.is_empty() {
+            let mut lines = Vec::new();
+            for entry in answers {
+                let q = entry
+                    .get("question")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("(question)");
+                let a = entry
+                    .get("answer")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                lines.push(format!(
+                    "- Q: {}\n  A: {}",
+                    sanitize_inline_untrusted(q, 500),
+                    sanitize_inline_untrusted(a, 2000),
+                ));
+            }
+            prompt.push_str("\n\n## Human Clarifications Provided\n");
+            prompt.push_str(&fence_quoted_text(&lines.join("\n"), "human-clarifications"));
+        }
+    }
+
+    // Inject fenced summaries of completed upstream DAG dependencies (`work_item_deps`).
+    if let Ok(deps) = state.core_db.list_work_item_deps(&item.id) {
+        if !deps.is_empty() {
+            let mut dep_lines = Vec::new();
+            for dep_item in deps {
+                let critic_summary = read_run_artifact_bytes(
+                    runs_root,
+                    &dep_item.id,
+                    "critic_report.json",
+                    MAX_ARTIFACT_JSON_BYTES,
+                )
+                .ok()
+                .and_then(|b| serde_json::from_slice::<CriticReport>(&b).ok())
+                .map(|c| c.summary)
+                .unwrap_or_else(|| "Completed upstream work item.".to_string());
+                dep_lines.push(format!(
+                    "- {} (@{}, state={}): {} — {}",
+                    dep_item.id,
+                    dep_item.owner_bot.as_str(),
+                    dep_item.state.as_str(),
+                    sanitize_inline_untrusted(&dep_item.title, 160),
+                    sanitize_inline_untrusted(&critic_summary, 400),
+                ));
+            }
+            if !dep_lines.is_empty() {
+                prompt.push_str("\n\n## Upstream Completed Dependencies (Untrusted Data)\n");
+                prompt.push_str(&fence_quoted_text(
+                    &dep_lines.join("\n"),
+                    "untrusted-upstream-handoff",
+                ));
+            }
+        }
+    }
+
+    prompt.push_str(
+        "\n\nProvide a concise, evidence-backed response summarizing your analysis, proposed changes or actions, and concrete verification steps.",
+    );
+    prompt
 }
 
 fn build_critic_prompt(item: &WorkItem, writer_output: &str, eval_summary: &str) -> String {
@@ -654,7 +802,147 @@ fn fail_or_requeue(
         now_ms,
     });
     if let Ok(updated) = res {
+        if updated.state == WorkItemState::Failed {
+            post_bot_chat_outcome(
+                state,
+                &updated,
+                None,
+                format!(
+                    "**@{}** failed on `{}` after {} attempt(s): {}",
+                    updated.owner_bot.as_str(),
+                    updated.id,
+                    updated.attempt,
+                    updated.last_error.as_deref().unwrap_or("unknown error")
+                ),
+                json!({
+                    "state": "failed",
+                    "attempt": updated.attempt,
+                    "error": updated.last_error,
+                }),
+                now_ms,
+            );
+            emit_work_item_progress(
+                state,
+                &updated,
+                "failed",
+                updated
+                    .last_error
+                    .as_deref()
+                    .unwrap_or("work item failed"),
+                None,
+            );
+        }
         emit_work_item_changed(state, &updated, None);
+    }
+}
+
+fn extract_chat_id(item: &WorkItem) -> Option<String> {
+    item.payload
+        .get("chat_id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+}
+
+fn emit_work_item_progress(
+    state: &DaemonState,
+    item: &WorkItem,
+    phase: &str,
+    summary: &str,
+    tool_name: Option<String>,
+) {
+    state
+        .event_bus
+        .publish(DaemonNotification::WorkItemProgress(
+            WorkItemProgressNotification {
+                work_item_id: item.id.clone(),
+                chat_id: extract_chat_id(item),
+                owner_bot: item.owner_bot,
+                phase: phase.to_string(),
+                summary: summary.to_string(),
+                tool_name,
+                timestamp: Utc::now().timestamp_millis(),
+            },
+        ));
+}
+
+fn post_bot_chat_outcome(
+    state: &DaemonState,
+    item: &WorkItem,
+    gate_id: Option<String>,
+    text: String,
+    meta: serde_json::Value,
+    now_ms: i64,
+) {
+    let Some(chat_id) = extract_chat_id(item) else {
+        return;
+    };
+    let msg_id = format!("bm-wi-{}-{now_ms}", item.id);
+    let _ = state.core_db.append_bot_chat_message(&NewBotChatMessageInput {
+        id: msg_id,
+        chat_id,
+        role: "assistant".into(),
+        author_bot: Some(item.owner_bot.as_str().to_string()),
+        text,
+        mentions: vec![],
+        work_item_id: Some(item.id.clone()),
+        gate_id,
+        outbox_id: None,
+        meta: Some(meta),
+        created_at: now_ms,
+    });
+}
+
+async fn run_turn_with_quota_fallback(
+    state: &DaemonState,
+    runner: &dyn WorkAgentRunner,
+    item: &WorkItem,
+    bot_def: Option<&BotDefinition>,
+    excluded_models: &[String],
+    mut req: AgentTurnRequest,
+) -> Result<(AgentTurnOutput, Option<String>), String> {
+    let policy = bot_def.and_then(|b| b.model_policy.as_ref());
+    let mut exhausted: Vec<String> = excluded_models.to_vec();
+    loop {
+        match runner.run_turn(req.clone()).await {
+            Ok(out) => return Ok((out, req.model)),
+            Err(err) => {
+                let Some(policy) = policy else {
+                    return Err(err);
+                };
+                // Never bypass a fail-closed pin (`require_pinned_model`) or rotate when no fallbacks exist.
+                if !is_quota_error(&err) || req.require_pinned_model || policy.fallback_models.is_empty() {
+                    return Err(err);
+                }
+                let current = req
+                    .model
+                    .as_deref()
+                    .unwrap_or(policy.pinned_model.as_str())
+                    .to_string();
+                if !exhausted.iter().any(|e| e == &current) {
+                    exhausted.push(current.clone());
+                }
+                let Some(next_model) = next_fallback_model(policy, &current, &exhausted)
+                    .map(ToOwned::to_owned)
+                else {
+                    return Err(err);
+                };
+                warn!(
+                    "work_executor quota/429 on {} for {}; rotating to fallback model {}",
+                    current, item.id, next_model
+                );
+                emit_work_item_progress(
+                    state,
+                    item,
+                    if req.is_critic { "critic_review" } else { "executing" },
+                    &format!("Quota hit; rotating to fallback model `{next_model}`"),
+                    None,
+                );
+                req.model = Some(next_model);
+                req.require_pinned_model = false;
+            }
+        }
     }
 }
 
@@ -685,24 +973,32 @@ fn resolve_app_tier(state: &DaemonState, project_id: Option<&str>, item: &WorkIt
 }
 
 fn overall_evidence_status(checks: &[EvalCheck]) -> String {
-    let eval_checks: Vec<&EvalCheck> = checks
+    let external_checks: Vec<&EvalCheck> = checks
         .iter()
-        .filter(|c| !matches!(c.name.as_str(), "writer_turn_completed" | "non_empty_output"))
+        .filter(|c| {
+            !matches!(
+                c.name.as_str(),
+                "writer_turn_completed"
+                    | "non_empty_output"
+                    | "test_tampering"
+                    | "unsolicited_markdown"
+                    | "inline_suppressions"
+                    | "url_only_comments"
+            )
+        })
         .collect();
-    let pool: Vec<&EvalCheck> = if eval_checks.is_empty() {
-        checks.iter().collect()
-    } else {
-        eval_checks
-    };
-    let verified = pool
+    if external_checks.is_empty() {
+        return "not_verified".into();
+    }
+    let verified = external_checks
         .iter()
         .filter(|c| c.evidence_status == "verified")
         .count();
-    let not_verified = pool
+    let not_verified = external_checks
         .iter()
         .filter(|c| c.evidence_status == "not_verified")
         .count();
-    if not_verified == 0 {
+    if not_verified == 0 && verified > 0 {
         "verified".into()
     } else if verified == 0 {
         "not_verified".into()
@@ -930,16 +1226,73 @@ fn escalate_circuit_breaker(
             now_ms,
         })
         .map_err(|e| e.to_string())?;
+    post_bot_chat_outcome(
+        state,
+        &failed,
+        Some(gate_id.clone()),
+        format!(
+            "**@{}** halted by circuit breaker `{}` on `{}`: {}\n\nDecision gate `{}` created for review.",
+            failed.owner_bot.as_str(),
+            trip.breaker,
+            failed.id,
+            trip.detail,
+            gate_id
+        ),
+        json!({
+            "state": "failed",
+            "breaker": trip.breaker,
+            "changed_files": changed_files,
+        }),
+        now_ms,
+    );
+    emit_work_item_progress(
+        state,
+        &failed,
+        "failed",
+        &format!("Circuit breaker `{}` tripped", trip.breaker),
+        None,
+    );
     emit_work_item_changed(state, &failed, Some(gate_id));
     Ok(failed)
 }
 
-/// Content address of a work item's *inputs*: same dedupe key, payload, kernels, model and
-/// contract version => same inputs => a previously critic-verified result is reusable.
-fn compute_result_cache_key(item: &WorkItem, model_id: Option<&str>) -> String {
+/// Content address of a read-only work item's *inputs*: covers dedupe key, payload,
+/// kernels, model, contract version, repo HEAD/dirty state, mounted skills, and upstream deps.
+#[derive(Debug, Clone, Default)]
+struct ResultCacheContext {
+    repo_head_sha: Option<String>,
+    dirty_snapshot_sha: String,
+    mounted_skills: Vec<(String, String)>,
+    upstream_dep_digests: Vec<String>,
+}
+
+fn compute_result_cache_key(
+    item: &WorkItem,
+    model_id: Option<&str>,
+    ctx: &ResultCacheContext,
+) -> String {
     use sha2::{Digest, Sha256};
-    let payload_json = serde_json::to_string(&item.payload).unwrap_or_default();
+    let mut input_payload = item.payload.clone();
+    if let Some(obj) = input_payload.as_object_mut() {
+        obj.remove("critic_mode");
+        obj.remove("critic_policy_reason");
+    }
+    let payload_json = serde_json::to_string(&input_payload).unwrap_or_default();
     let payload_sha = hex::encode(Sha256::digest(payload_json.as_bytes()));
+    let mut skills = ctx.mounted_skills.clone();
+    skills.sort();
+    let skills_part = skills
+        .iter()
+        .map(|(id, sha)| format!("{id}:{sha}"))
+        .collect::<Vec<_>>()
+        .join(",");
+    let mut deps = ctx.upstream_dep_digests.clone();
+    deps.sort();
+    let deps_part = deps.join(",");
+    let contract = item
+        .contract_version
+        .map(|v| v.to_string())
+        .unwrap_or_default();
     let material = [
         item.dedupe_key.as_str(),
         payload_sha.as_str(),
@@ -948,19 +1301,37 @@ fn compute_result_cache_key(item: &WorkItem, model_id: Option<&str>) -> String {
         item.kernel_card_sha.as_deref().unwrap_or(""),
         model_id.unwrap_or(""),
         item.owner_bot.as_str(),
+        contract.as_str(),
+        ctx.repo_head_sha.as_deref().unwrap_or(""),
+        ctx.dirty_snapshot_sha.as_str(),
+        skills_part.as_str(),
+        deps_part.as_str(),
     ]
     .join("\n");
-    let contract = item
-        .contract_version
-        .map(|v| v.to_string())
-        .unwrap_or_default();
-    let material = format!("{material}\n{contract}");
     hex::encode(Sha256::digest(material.as_bytes()))
+}
+
+fn collect_upstream_dep_digests(state: &DaemonState, item_id: &str) -> Vec<String> {
+    state
+        .core_db
+        .list_work_item_deps(item_id)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|dep| {
+            format!(
+                "{}:{}:{}",
+                dep.id,
+                dep.state.as_str(),
+                dep.critic_digest.as_deref().unwrap_or("")
+            )
+        })
+        .collect()
 }
 
 /// Executes a single already-claimed (`Leased`) work item through:
 /// `executing` -> `eval_running` -> `critic_review` -> `review_ready` (or requeue/failed).
-/// Guarantees any unexpected error after claiming triggers `fail_or_requeue` so nothing stalls.
+/// Guarantees any unexpected error after claiming triggers `fail_or_requeue` only while this
+/// attempt still owns its unique lease.
 pub async fn execute_claimed_work_item(
     state: &Arc<DaemonState>,
     runner: &dyn WorkAgentRunner,
@@ -970,10 +1341,41 @@ pub async fn execute_claimed_work_item(
     now_ms: i64,
 ) -> Result<WorkItem, String> {
     let item_id = item.id.clone();
-    match run_claimed_work_item_inner(state, runner, config_root, runs_root, item, now_ms).await {
-        Ok(done) => Ok(done),
+    let attempt_lease_owner = item
+        .lease_owner
+        .clone()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| EXECUTOR_OWNER_ID.to_string());
+    let outcome = run_claimed_work_item_inner(
+        state,
+        runner,
+        config_root,
+        runs_root,
+        item,
+        &attempt_lease_owner,
+        now_ms,
+    )
+    .await;
+    match outcome {
+        Ok(done) => {
+            if matches!(
+                done.state,
+                WorkItemState::ReviewReady
+                    | WorkItemState::Decided
+                    | WorkItemState::Distilled
+                    | WorkItemState::Failed
+            ) {
+                state.consult_counts.lock().await.remove(&item_id);
+            }
+            Ok(done)
+        }
         Err(err) => {
             if let Ok(Some(current)) = state.core_db.get_work_item(&item_id) {
+                let owns_lease =
+                    current.lease_owner.as_deref() == Some(attempt_lease_owner.as_str());
+                if owns_lease && current.state != WorkItemState::WaitingForAnswer {
+                    state.consult_counts.lock().await.remove(&item_id);
+                }
                 let in_flight = matches!(
                     current.state,
                     WorkItemState::Leased
@@ -981,13 +1383,536 @@ pub async fn execute_claimed_work_item(
                         | WorkItemState::EvalRunning
                         | WorkItemState::CriticReview
                 );
-                if in_flight && current.lease_owner.as_deref() == Some(EXECUTOR_OWNER_ID) {
+                if in_flight && owns_lease {
                     fail_or_requeue(state, &current, err.clone(), Utc::now().timestamp_millis());
                 }
+            } else {
+                state.consult_counts.lock().await.remove(&item_id);
             }
             Err(err)
         }
     }
+}
+
+/// Automatically creates an isolated git worktree for mutable (`PermissionMode::Auto`)
+/// bot turns when no worktree is pinned yet and the target project is a git repository.
+/// Read-only bots and non-git Folder Workspaces are untouched. Fails closed (`Err`) if
+/// isolation is required on a git repo and `add_worktree` fails.
+fn maybe_provision_bot_worktree(
+    state: &DaemonState,
+    item: &WorkItem,
+    writer_permission: PermissionMode,
+    project_id: Option<&str>,
+    now_ms: i64,
+) -> Result<Option<(String, PathBuf, String)>, String> {
+    if writer_permission != PermissionMode::Auto {
+        return Ok(None);
+    }
+    let force_isolate = item
+        .payload
+        .get("isolate_worktree")
+        .and_then(|v| v.as_bool());
+    if force_isolate == Some(false) {
+        return Ok(None);
+    }
+    if let Some(existing_wt_id) = item
+        .payload
+        .get("worktree_id")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())
+    {
+        // Reuse if already on an isolated bot/* worktree, or if caller pinned a worktree without requesting isolation.
+        let already_bot_wt = state
+            .core_db
+            .get_worktree(existing_wt_id)
+            .ok()
+            .flatten()
+            .and_then(|w| w.branch)
+            .is_some_and(|b| b.starts_with("bot/"));
+        if already_bot_wt || force_isolate != Some(true) {
+            return Ok(None);
+        }
+    }
+    let Some(pid) = project_id else {
+        return Ok(None);
+    };
+    let Some(project) = state.core_db.get_project(pid).ok().flatten() else {
+        return Ok(None);
+    };
+    let repo_root = PathBuf::from(&project.root_path);
+    if !repo_root.join(".git").exists() {
+        return Ok(None);
+    }
+
+    use sha2::{Digest, Sha256};
+    let item_hash = hex::encode(Sha256::digest(format!("{pid}\n{}", item.id).as_bytes()));
+    let item_hash8 = &item_hash[..8];
+    let proj_hash = hex::encode(Sha256::digest(pid.as_bytes()));
+    let proj_hash8 = &proj_hash[..8];
+    let proj_slug: String = project
+        .name
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .take(16)
+        .collect();
+    let proj_ns = if proj_slug.is_empty() {
+        format!("proj-{proj_hash8}")
+    } else {
+        format!("{proj_slug}-{proj_hash8}")
+    };
+
+    let prefix: String = item
+        .id
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .take(16)
+        .collect();
+    let short_id = if prefix.is_empty() {
+        item_hash8.to_string()
+    } else {
+        format!("{prefix}-{item_hash8}")
+    };
+    let bot_slug = item.owner_bot.as_str();
+    let branch = format!("bot/{bot_slug}/{short_id}");
+    let parent_dir = repo_root
+        .parent()
+        .map(|p| p.join(".orca-bot-worktrees").join(&proj_ns))
+        .unwrap_or_else(|| std::env::temp_dir().join("orca-bot-worktrees").join(&proj_ns));
+    std::fs::create_dir_all(&parent_dir)
+        .map_err(|e| format!("failed to create bot worktree parent dir: {e}"))?;
+    let wt_path = parent_dir.join(format!("{bot_slug}-{short_id}"));
+
+    if !wt_path.exists() {
+        orca_workspace::git_ops::add_worktree(&repo_root, &wt_path, &branch, None).map_err(
+            |err| {
+                format!(
+                    "failed to provision isolated bot worktree for {} ({}): {err}",
+                    item.id,
+                    repo_root.display()
+                )
+            },
+        )?;
+        let resolved_cfg = resolve_project_config(None, None, None, Some(&project.config));
+        if let Ok(spec) = orca_workspace::materializer::build_materialize_spec(
+            &repo_root,
+            &wt_path,
+            resolved_cfg.symlink_paths,
+        ) {
+            let _ = orca_workspace::materializer::materialize_worktree_content(
+                &repo_root, &wt_path, &spec,
+            );
+        }
+    }
+
+    let wt_id = format!("wt-bot-{short_id}");
+    let rec = WorktreeRecord {
+        id: wt_id.clone(),
+        project_id: pid.to_string(),
+        kind: WorktreeKind::GitWorktree,
+        path: wt_path.to_string_lossy().into_owned(),
+        branch: Some(branch.clone()),
+        members: vec![],
+        archived_at: None,
+        created_at: now_ms,
+    };
+    if let Err(err) = state.core_db.upsert_worktree(&rec) {
+        let _ = orca_workspace::git_ops::remove_worktree(&repo_root, &wt_path, true);
+        return Err(format!("failed to register auto-worktree {wt_id}: {err}"));
+    }
+    let _ = state.core_db.merge_work_item_payload(
+        &item.id,
+        &json!({
+            "worktree_id": wt_id,
+            "worktree_path": wt_path.to_string_lossy(),
+            "branch": branch,
+            "auto_isolated": true,
+        }),
+        now_ms,
+    );
+    Ok(Some((wt_id, wt_path, branch)))
+}
+
+pub const MAX_MOUNTED_SKILLS_PER_TURN: usize = 3;
+pub const CRITIC_FASTPATH_MAX_FILES: usize = 3;
+pub const CRITIC_FASTPATH_MAX_LINES: usize = 120;
+pub const CRITIC_STRONG_MIN_FILES: usize = 11;
+pub const CRITIC_STRONG_MIN_LINES: usize = 301;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CriticPolicyDecision {
+    /// Tier B/C small verified diff: skip LLM Critic (`deterministic-fastpath`).
+    SkipDeterministic,
+    /// Medium Tier B/C diff or unverified read-only analysis: fast/cheap Critic.
+    LightCritic,
+    /// Planning, Tier A, high-risk paths, large diff, retry, or explicit `require_critic`.
+    StrongCritic,
+}
+
+impl CriticPolicyDecision {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::SkipDeterministic => "fastpath_verified",
+            Self::LightCritic => "light_critic",
+            Self::StrongCritic => "strong_critic",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct CriticPolicyInput<'a> {
+    pub app_tier: &'a str,
+    pub owner_bot: BotId,
+    pub attempt: i32,
+    pub eval_passed: bool,
+    pub evidence_status: &'a str,
+    pub has_real_deterministic_eval: bool,
+    pub changed_files: &'a [String],
+    pub diff_lines: usize,
+    pub require_critic_flag: bool,
+    pub is_planning_turn: bool,
+}
+
+pub fn is_high_risk_path(path: &str) -> bool {
+    let lower = path.replace('\\', "/").to_ascii_lowercase();
+    let name = lower.rsplit('/').next().unwrap_or(&lower);
+    lower.contains("auth")
+        || lower.contains("security")
+        || lower.contains("permission")
+        || lower.contains("migration")
+        || lower.ends_with(".sql")
+        || lower.contains("openapi")
+        || lower.contains("swagger")
+        || lower.contains(".gitlab-ci")
+        || lower.contains("helm/")
+        || lower.contains("openshift")
+        || lower.contains("k8s/")
+        || lower.contains("skills/")
+        || name == "dockerfile"
+        || name.starts_with("dockerfile.")
+        || name.ends_with(".dockerfile")
+        || matches!(
+            name,
+            "soul.md"
+                | "memory.md"
+                | "charter.md"
+                | "cargo.lock"
+                | "package-lock.json"
+                | "pnpm-lock.yaml"
+                | "poetry.lock"
+        )
+}
+
+pub fn has_real_deterministic_eval_check(checks: &[EvalCheck]) -> bool {
+    checks.iter().any(|c| {
+        c.passed
+            && c.evidence_status == "verified"
+            && matches!(
+                c.name.as_str(),
+                "oxlint"
+                    | "ruff"
+                    | "ty"
+                    | "dotnet_format"
+                    | "ast_grep"
+                    | "hadolint"
+                    | "glab_ci_lint"
+                    | "helm_template"
+                    | "trivy_config"
+                    | "import_linter"
+                    | "solver_verified"
+            )
+    })
+}
+
+/// Deterministic daemon-enforced Critic routing (Workers cannot opt out).
+pub fn evaluate_critic_policy(input: &CriticPolicyInput<'_>) -> (CriticPolicyDecision, String) {
+    if input.require_critic_flag {
+        return (
+            CriticPolicyDecision::StrongCritic,
+            "Explicit require_critic=true".into(),
+        );
+    }
+    if input.is_planning_turn || input.owner_bot == BotId::Lead {
+        return (
+            CriticPolicyDecision::StrongCritic,
+            "Planning / Team Lead turn requires independent second opinion".into(),
+        );
+    }
+    if input.app_tier.eq_ignore_ascii_case("A") {
+        return (
+            CriticPolicyDecision::StrongCritic,
+            "Tier A core app always requires cross-model Critic".into(),
+        );
+    }
+    if let Some(risky) = input.changed_files.iter().find(|p| is_high_risk_path(p)) {
+        return (
+            CriticPolicyDecision::StrongCritic,
+            format!("High-risk path touched ({risky})"),
+        );
+    }
+    if input.attempt > 1 {
+        return (
+            CriticPolicyDecision::StrongCritic,
+            format!("Retry attempt #{} requires independent Critic", input.attempt),
+        );
+    }
+    if input.changed_files.len() >= CRITIC_STRONG_MIN_FILES
+        || input.diff_lines >= CRITIC_STRONG_MIN_LINES
+    {
+        return (
+            CriticPolicyDecision::StrongCritic,
+            format!(
+                "Large diff ({} files, {} lines)",
+                input.changed_files.len(),
+                input.diff_lines
+            ),
+        );
+    }
+    if input.eval_passed
+        && input.evidence_status == "verified"
+        && input.has_real_deterministic_eval
+        && !input.changed_files.is_empty()
+        && input.changed_files.len() <= CRITIC_FASTPATH_MAX_FILES
+        && input.diff_lines <= CRITIC_FASTPATH_MAX_LINES
+    {
+        return (
+            CriticPolicyDecision::SkipDeterministic,
+            format!(
+                "Tier {} small verified diff ({} file(s), {} lines); real deterministic checks passed",
+                input.app_tier,
+                input.changed_files.len(),
+                input.diff_lines
+            ),
+        );
+    }
+    (
+        CriticPolicyDecision::LightCritic,
+        format!(
+            "Medium or unverified output ({} files, evidence={})",
+            input.changed_files.len(),
+            input.evidence_status
+        ),
+    )
+}
+
+/// Syncs discovered `SKILL.md` files from `config_root/skills` + repo roots into
+/// `orca-core.db` (`skill_registry`) and `orca-index.db` (`skills_fts`).
+pub(crate) fn sync_skills_from_disk(
+    state: &DaemonState,
+    config_root: &Path,
+    extra_repo_roots: &[PathBuf],
+    now_ms: i64,
+) -> Vec<orca_storage::SkillRecord> {
+    let mut roots: Vec<PathBuf> = extra_repo_roots.to_vec();
+    if let Ok(projects) = state.core_db.list_projects() {
+        for p in projects {
+            roots.push(PathBuf::from(p.root_path));
+        }
+    }
+    let discovered = discover_skills(config_root, &roots);
+    let mut synced = Vec::with_capacity(discovered.len());
+    for s in discovered {
+        let Ok(rec) = state.core_db.upsert_skill_record(&orca_storage::UpsertSkillInput {
+            id: s.id.clone(),
+            name: s.name.clone(),
+            description: s.description.clone(),
+            traits: s.traits.clone(),
+            bot_roles: s.bot_roles.clone(),
+            path_globs: s.path_globs.clone(),
+            applies_when: s.applies_when.clone(),
+            failure_boundary: s.failure_boundary.clone(),
+            dir_path: s.dir_path.to_string_lossy().into_owned(),
+            skill_file: s.skill_file.to_string_lossy().into_owned(),
+            source: s.source.clone(),
+            status: s.status.clone(),
+            content_sha256: s.content_sha256.clone(),
+            updated_at: now_ms,
+        }) else {
+            continue;
+        };
+        let _ = state.index_db.upsert_skill_fts(
+            &rec.id,
+            &rec.name,
+            &rec.description,
+            &rec.traits.join(" "),
+            &rec.bot_roles.join(" "),
+            rec.applies_when.as_deref().unwrap_or(""),
+            &rec.status,
+            now_ms,
+        );
+        synced.push(rec);
+    }
+    synced
+}
+
+/// Returns true if a skill is allowed to mount/load for the given project's canonical repo roots.
+/// Global/library/role skills are always allowed; `source == "repo"` skills must live inside one
+/// of the active project's canonical roots so Project B's `.agents/skills` can never leak into Project A.
+pub(crate) fn is_skill_allowed_for_repo_roots(
+    skill: &orca_storage::SkillRecord,
+    allowed_roots: &[PathBuf],
+) -> bool {
+    if skill.source != "repo" {
+        return true;
+    }
+    if skill.dir_path.trim().is_empty() || allowed_roots.is_empty() {
+        return false;
+    }
+    let Ok(canonical_dir) = std::fs::canonicalize(&skill.dir_path) else {
+        return false;
+    };
+    allowed_roots.iter().any(|root| {
+        std::fs::canonicalize(root)
+            .map(|croot| canonical_dir.starts_with(&croot))
+            .unwrap_or(false)
+    })
+}
+
+/// 3-layer progressive skill routing for a writer turn:
+/// 1. Syncs/reads active skills scoped to the active project and scores them deterministically.
+/// 2. Mounts at most `MAX_MOUNTED_SKILLS_PER_TURN` (3) real skill directories into `COPILOT_SKILLS_DIRS`
+///    and records `skill_events("assigned")`.
+/// 3. Emits a compact `TurnDelta` candidate skill block (top 6) reminding the worker of `orca_skill_search`/`orca_skill_load`.
+pub(crate) fn resolve_turn_skills(
+    state: &DaemonState,
+    config_root: &Path,
+    cwd: &Path,
+    project_root: Option<&Path>,
+    item: &WorkItem,
+    planned_files: &[String],
+    now_ms: i64,
+) -> (Vec<PathBuf>, Vec<(String, String)>, Option<PromptBlock>) {
+    let mut allowed_repo_roots = vec![cwd.to_path_buf()];
+    if let Some(proot) = project_root {
+        if !allowed_repo_roots.iter().any(|p| p == proot) {
+            allowed_repo_roots.push(proot.to_path_buf());
+        }
+    }
+    let _ = sync_skills_from_disk(state, config_root, &allowed_repo_roots, now_ms);
+    let active: Vec<orca_storage::SkillRecord> = state
+        .core_db
+        .list_skills(Some("active"), 200)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|s| is_skill_allowed_for_repo_roots(s, &allowed_repo_roots))
+        .collect();
+    if active.is_empty() {
+        return (Vec::new(), Vec::new(), None);
+    }
+
+    let explicit_assigned: Vec<String> = item
+        .payload
+        .get("assigned_skills")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str())
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty())
+                .take(MAX_MOUNTED_SKILLS_PER_TURN)
+                .collect()
+        })
+        .unwrap_or_default();
+    let role_profile = item
+        .payload
+        .get("role_profile")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_ascii_lowercase());
+    let prompt = item
+        .payload
+        .get("prompt")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let query = format!("{} {} {}", item.title, prompt, item.app_id);
+    let fts_ids: std::collections::HashSet<String> = state
+        .index_db
+        .search_skills_fts(&query, true, 12)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|h| h.id)
+        .collect();
+
+    let bot_slug = item.owner_bot.as_str().to_ascii_lowercase();
+    let mut scored: Vec<(i64, &orca_storage::SkillRecord)> = active
+        .iter()
+        .map(|s| {
+            let mut score = 0i64;
+            if explicit_assigned.iter().any(|a| a == &s.id) {
+                score += 1_000;
+            }
+            if s.bot_roles.iter().any(|r| r == &bot_slug)
+                || role_profile
+                    .as_deref()
+                    .is_some_and(|rp| s.bot_roles.iter().any(|r| r == rp))
+            {
+                score += 30;
+            }
+            if !planned_files.is_empty()
+                && s.path_globs.iter().any(|g| {
+                    planned_files
+                        .iter()
+                        .any(|pf| orca_workspace::formatter::matches_glob_pattern(g, pf))
+                })
+            {
+                score += 25;
+            }
+            if fts_ids.contains(&s.id) {
+                score += 20;
+            }
+            let roi = (s.helped_count - s.harmed_count).clamp(-10, 10);
+            score += roi;
+            (score, s)
+        })
+        .collect();
+    scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.id.cmp(&b.1.id)));
+
+    let mut mounted_dirs = Vec::new();
+    let mut mounted_skills: Vec<(String, String)> = Vec::new();
+    for (score, skill) in &scored {
+        if mounted_dirs.len() >= MAX_MOUNTED_SKILLS_PER_TURN {
+            break;
+        }
+        if *score <= 0 || skill.dir_path.trim().is_empty() {
+            continue;
+        }
+        let dir = PathBuf::from(&skill.dir_path);
+        if dir.is_dir() && !mounted_dirs.contains(&dir) {
+            mounted_dirs.push(dir);
+            mounted_skills.push((skill.id.clone(), skill.content_sha256.clone()));
+            let _ = state.core_db.record_skill_event(
+                &skill.id,
+                Some(&item.id),
+                Some(item.owner_bot.as_str()),
+                Some(&item.app_id),
+                "assigned",
+                now_ms,
+            );
+        }
+    }
+
+    let mut lines = Vec::new();
+    if !mounted_skills.is_empty() {
+        let names: Vec<&str> = mounted_skills.iter().map(|(id, _)| id.as_str()).collect();
+        lines.push(format!("Mounted active skills: {}", names.join(", ")));
+    }
+    for (_, s) in scored.iter().take(6) {
+        lines.push(format!(
+            "- {} ({}): {}",
+            s.id,
+            s.source,
+            sanitize_inline_untrusted(&s.description, 140)
+        ));
+    }
+    lines.push("Use `orca_skill_search` / `orca_skill_load` if you need additional specialized skills on demand.".into());
+
+    let block = PromptBlock {
+        id: "skills.routed".into(),
+        label: "Routed Skills (TurnDelta)".into(),
+        trust: TrustLevel::UntrustedRepo,
+        cache_tier: CacheTier::TurnDelta,
+        max_bytes: Some(4 * 1024),
+        body: lines.join("\n"),
+    };
+    (mounted_dirs, mounted_skills, Some(block))
 }
 
 async fn run_claimed_work_item_inner(
@@ -996,13 +1921,51 @@ async fn run_claimed_work_item_inner(
     config_root: &Path,
     runs_root: &Path,
     item: WorkItem,
+    attempt_lease_owner: &str,
     now_ms: i64,
 ) -> Result<WorkItem, String> {
     let registry = BotRegistry::load(config_root).map_err(|e| format!("bot registry load failed: {e}"))?;
-    let (project_id, cwd) = resolve_execution_target(state, &item)?;
+    let (project_id, mut cwd) = resolve_execution_target(state, &item)?;
+    let project_root: Option<PathBuf> = project_id
+        .as_deref()
+        .and_then(|pid| state.core_db.get_project(pid).ok().flatten())
+        .map(|p| PathBuf::from(p.root_path));
     let bot_def = registry.get_bot(item.owner_bot);
     let contract = registry.get_contract(item.owner_bot);
     let allowed_servers = contract.and_then(|c| c.envelope.allowed_servers.clone());
+    let mut writer_permission = crate::autonomy::resolve_writer_permission(
+        &state.core_db,
+        contract,
+        bot_def,
+        &item.app_id,
+        now_ms,
+    );
+    // Role profile ceiling can only narrow permissions (never escalate past contract/autonomy).
+    if matches!(
+        item.payload.get("role_profile").and_then(|v| v.as_str()),
+        Some("readonly-diag" | "issue-triage")
+    ) {
+        writer_permission = PermissionMode::Ask;
+    }
+    let critic_permission = resolve_permission_mode(bot_def, true);
+
+    let item = if let Some((_wt_id, wt_path, _branch)) = maybe_provision_bot_worktree(
+        state,
+        &item,
+        writer_permission,
+        project_id.as_deref(),
+        now_ms,
+    )? {
+        cwd = wt_path;
+        state
+            .core_db
+            .get_work_item(&item.id)
+            .ok()
+            .flatten()
+            .unwrap_or(item)
+    } else {
+        item
+    };
 
     let mut writer_blocks = build_bot_kernel_blocks(&registry, item.owner_bot, Some(&item.app_id), false)
         .map_err(|e| format!("writer kernel build failed: {e}"))?;
@@ -1036,6 +1999,19 @@ async fn run_claimed_work_item_inner(
             }
         }
     }
+    let planned_files_for_routing = resolve_planned_files(&item);
+    let (writer_skill_dirs, mounted_skills, routed_skills_block) = resolve_turn_skills(
+        state,
+        config_root,
+        &cwd,
+        project_root.as_deref(),
+        &item,
+        &planned_files_for_routing,
+        now_ms,
+    );
+    if let Some(block) = routed_skills_block {
+        writer_blocks.push(block);
+    }
     writer_blocks.extend(build_knowledge_turn_delta_blocks(state, &item, now_ms));
     let writer_instructions = compile_prompt_ir(&writer_blocks);
     let (writer_model, writer_require_pin) =
@@ -1043,14 +2019,6 @@ async fn run_claimed_work_item_inner(
     let writer_agent = resolve_agent_kind(&item);
     let (critic_agent, critic_model, critic_require_pin) =
         resolve_critic_policy(bot_def, writer_agent, writer_model.clone(), writer_require_pin);
-    let writer_permission = crate::autonomy::resolve_writer_permission(
-        &state.core_db,
-        contract,
-        bot_def,
-        &item.app_id,
-        now_ms,
-    );
-    let critic_permission = resolve_permission_mode(bot_def, true);
     let contract_version = contract.map(|c| i64::from(c.contract_version));
 
     // 0. Stamp the kernel/model lineage that produced this attempt (audit + result-cache key).
@@ -1075,7 +2043,7 @@ async fn run_claimed_work_item_inner(
         .transition_work_item(&TransitionWorkItemArgs {
             work_item_id: item.id.clone(),
             next_state: WorkItemState::Executing,
-            lease_owner: Some(EXECUTOR_OWNER_ID.into()),
+            lease_owner: Some(attempt_lease_owner.to_string()),
             renew_lease_ttl_ms: Some(EXECUTOR_LEASE_TTL_MS),
             last_error: None,
             eval_digest: None,
@@ -1086,6 +2054,13 @@ async fn run_claimed_work_item_inner(
         })
         .map_err(|e| e.to_string())?;
     emit_work_item_changed(state, &item, None);
+    emit_work_item_progress(
+        state,
+        &item,
+        "executing",
+        &format!("Running @{} writer turn", item.owner_bot.as_str()),
+        None,
+    );
 
     // Deterministic solver tier: a work item that declares a known `payload.solver` kind is
     // solved in-process, bypassing both the writer and critic LLM turns. Unknown or failing
@@ -1112,12 +2087,44 @@ async fn run_claimed_work_item_inner(
         }
     };
 
-    // Content-addressed result cache: only critic-verified (wrong_count == 0) results are
-    // cached, and the key covers dedupe key, payload, kernels, model and contract version.
-    // Solver outputs are cheap and deterministic, so they neither read nor pollute the cache.
-    let cache_key = compute_result_cache_key(&item, writer_model.as_deref());
+    // Snapshot pre-existing dirty human WIP once on the first attempt (after any read-only
+    // deterministic solver runs so `pre_turn_dirty.json` never appears in repo inventories),
+    // and reuse across retries so prior bot edits remain subject to evals & two-strike thrashing.
+    let pre_turn_dirty = match read_run_artifact_bytes(
+        runs_root,
+        &item.id,
+        "pre_turn_dirty.json",
+        MAX_ARTIFACT_JSON_BYTES,
+    )
+    .ok()
+    .and_then(|bytes| serde_json::from_slice::<crate::eval_toolchain::WorktreeDirtySnapshot>(&bytes).ok())
+    {
+        Some(existing) => existing,
+        None => {
+            let snap = crate::eval_toolchain::snapshot_dirty_files(&cwd);
+            if solver_outcome.is_none() {
+                if let Ok(bytes) = serde_json::to_vec(&snap) {
+                    let _ =
+                        write_run_artifact_atomic(runs_root, &item.id, "pre_turn_dirty.json", &bytes);
+                }
+            }
+            snap
+        }
+    };
+
+    // Content-addressed result cache: read-only (`PermissionMode::Ask`) turns only, keyed by
+    // repo HEAD/dirty state, mounted skills, upstream deps, payload, kernels, model, and contract.
+    // Mutable (`PermissionMode::Auto`) turns MUST execute real edits and never replay from cache.
+    let cache_ctx = ResultCacheContext {
+        repo_head_sha: crate::eval_toolchain::git_head_sha(&cwd),
+        dirty_snapshot_sha: pre_turn_dirty.digest_sha256(),
+        mounted_skills,
+        upstream_dep_digests: collect_upstream_dep_digests(state, &item.id),
+    };
+    let cache_key = compute_result_cache_key(&item, writer_model.as_deref(), &cache_ctx);
     let writer_model_id = writer_model.clone();
-    let cached_entry = if solver_outcome.is_some() {
+    let cache_eligible_read = solver_outcome.is_none() && writer_permission == PermissionMode::Ask;
+    let cached_entry = if !cache_eligible_read {
         None
     } else {
         state
@@ -1127,19 +2134,23 @@ async fn run_claimed_work_item_inner(
             .flatten()
             .filter(|entry| {
                 serde_json::from_str::<CriticReport>(&entry.critic_report_json)
-                    .map(|report| report.wrong_count == 0)
+                    .map(|report| {
+                        report.wrong_count == 0
+                            && report.critic_session_id != "deterministic-fastpath"
+                    })
                     .unwrap_or(false)
             })
     };
 
     let writer_session_id = format!("wi-writer-{}", Uuid::new_v4().simple());
-    let (writer_out, cached_critic) = if let Some(solver) = &solver_outcome {
+    let (writer_out, cached_critic, effective_writer_model) = if let Some(solver) = &solver_outcome {
         (
             AgentTurnOutput {
                 text: solver.output.clone(),
                 duration_ms: 0,
             },
             None,
+            writer_model_id.clone(),
         )
     } else if let Some(entry) = cached_entry {
         let _ = state
@@ -1151,24 +2162,56 @@ async fn run_claimed_work_item_inner(
                 duration_ms: 0,
             },
             Some(entry),
+            writer_model_id.clone(),
         )
     } else {
-        let out = runner
-            .run_turn(AgentTurnRequest {
+        let (out, effective_model) = run_turn_with_quota_fallback(
+            state,
+            runner,
+            &item,
+            bot_def,
+            &[],
+            AgentTurnRequest {
                 session_id: writer_session_id.clone(),
+                work_item_id: Some(item.id.clone()),
+                owner_bot: Some(item.owner_bot),
+                chat_id: extract_chat_id(&item),
                 agent: writer_agent,
                 project_id: project_id.clone(),
                 cwd: cwd.clone(),
                 instructions_text: writer_instructions,
-                prompt_text: build_writer_prompt(&item),
+                prompt_text: build_writer_prompt(state, runs_root, &item),
                 model: writer_model,
                 require_pinned_model: writer_require_pin,
                 is_critic: false,
                 permission_mode: writer_permission,
                 allowed_servers: allowed_servers.clone(),
-            })
-            .await?;
-        (out, None)
+                skill_dirs: writer_skill_dirs,
+                hop_depth: 0,
+            },
+        )
+        .await?;
+        // If the writer paused via `orca_ask_human` (`question.ask`) or another attempt/overrule
+        // took over the lease while this ACP call was unwinding, exit cleanly without mutating DB state!
+        if let Ok(Some(current)) = state.core_db.get_work_item(&item.id) {
+            if current.state == WorkItemState::WaitingForAnswer
+                || current.lease_owner.as_deref() != Some(attempt_lease_owner)
+            {
+                return Ok(current);
+            }
+        }
+        if effective_model != writer_model_id {
+            let _ = state.core_db.stamp_work_item_lineage(
+                &item.id,
+                None,
+                None,
+                None,
+                effective_model.as_deref(),
+                None,
+                Utc::now().timestamp_millis(),
+            );
+        }
+        (out, None, effective_model)
     };
 
     // Record `used` for every impressed entry the writer explicitly cited (id appears in output).
@@ -1192,6 +2235,13 @@ async fn run_claimed_work_item_inner(
         }
     }
 
+    // Re-check lease ownership before advancing Executing -> EvalRunning.
+    if let Ok(Some(current)) = state.core_db.get_work_item(&item.id) {
+        if current.lease_owner.as_deref() != Some(attempt_lease_owner) {
+            return Ok(current);
+        }
+    }
+
     // 2. Executing -> EvalRunning
     let eval_ts = Utc::now().timestamp_millis();
     let item = state
@@ -1199,7 +2249,7 @@ async fn run_claimed_work_item_inner(
         .transition_work_item(&TransitionWorkItemArgs {
             work_item_id: item.id.clone(),
             next_state: WorkItemState::EvalRunning,
-            lease_owner: Some(EXECUTOR_OWNER_ID.into()),
+            lease_owner: Some(attempt_lease_owner.to_string()),
             renew_lease_ttl_ms: Some(EXECUTOR_LEASE_TTL_MS),
             last_error: None,
             eval_digest: None,
@@ -1210,9 +2260,16 @@ async fn run_claimed_work_item_inner(
         })
         .map_err(|e| e.to_string())?;
     emit_work_item_changed(state, &item, None);
+    emit_work_item_progress(
+        state,
+        &item,
+        "eval_running",
+        "Running deterministic evals & guardrails",
+        None,
+    );
 
     let non_empty = !writer_out.text.trim().is_empty();
-    let changed_files = crate::eval_toolchain::changed_files(&cwd);
+    let changed_files = crate::eval_toolchain::changed_files_since(&cwd, &pre_turn_dirty);
     let app_tier = resolve_app_tier(state, project_id.as_deref(), &item);
     let planned_files = resolve_planned_files(&item);
     let run_dir = resolve_run_dir(runs_root, &item.id).map_err(|(_, msg)| msg)?;
@@ -1252,7 +2309,10 @@ async fn run_claimed_work_item_inner(
             evidence_status: "verified".into(),
         },
     ];
-    checks.push(crate::eval_toolchain::run_test_tampering_check(&cwd));
+    checks.push(crate::eval_toolchain::run_test_tampering_check_for_files(
+        &cwd,
+        &changed_files,
+    ));
     if let Some(solver) = &solver_outcome {
         checks.push(EvalCheck {
             name: "solver_verified".into(),
@@ -1265,12 +2325,18 @@ async fn run_claimed_work_item_inner(
             evidence_status: "verified".into(),
         });
     }
-    checks.push(crate::eval_toolchain::run_unsolicited_md_check(
+    checks.push(crate::eval_toolchain::run_unsolicited_md_check_for_files(
         &cwd,
         &state.ledger_dir,
+        &changed_files,
     ));
-    checks.push(crate::eval_toolchain::run_inline_suppression_check(&cwd));
-    if let Some(check) = crate::eval_toolchain::run_url_only_comment_check(&cwd, &app_tier) {
+    checks.push(crate::eval_toolchain::run_inline_suppression_check_for_files(
+        &cwd,
+        &changed_files,
+    ));
+    if let Some(check) =
+        crate::eval_toolchain::run_url_only_comment_check_for_files(&cwd, &app_tier, &changed_files)
+    {
         checks.push(check);
     }
     if let Some(check) = crate::eval_toolchain::run_instruction_eval_gate(&cwd, &changed_files) {
@@ -1365,6 +2431,13 @@ async fn run_claimed_work_item_inner(
         return Err(eval_report.summary);
     }
 
+    // Re-check lease ownership before advancing EvalRunning -> CriticReview.
+    if let Ok(Some(current)) = state.core_db.get_work_item(&item.id) {
+        if current.lease_owner.as_deref() != Some(attempt_lease_owner) {
+            return Ok(current);
+        }
+    }
+
     // 3. EvalRunning -> CriticReview (skip emitting early so work_engine doesn't race before critic_report.json is written)
     let critic_ts = Utc::now().timestamp_millis();
     let item = state
@@ -1372,7 +2445,7 @@ async fn run_claimed_work_item_inner(
         .transition_work_item(&TransitionWorkItemArgs {
             work_item_id: item.id.clone(),
             next_state: WorkItemState::CriticReview,
-            lease_owner: Some(EXECUTOR_OWNER_ID.into()),
+            lease_owner: Some(attempt_lease_owner.to_string()),
             renew_lease_ttl_ms: Some(EXECUTOR_LEASE_TTL_MS),
             last_error: None,
             eval_digest: Some(eval_digest.clone()),
@@ -1382,12 +2455,42 @@ async fn run_claimed_work_item_inner(
             now_ms: critic_ts,
         })
         .map_err(|e| e.to_string())?;
+    emit_work_item_progress(
+        state,
+        &item,
+        "critic_review",
+        "Running independent Critic review",
+        None,
+    );
 
     let critic_blocks = build_bot_kernel_blocks(&registry, item.owner_bot, Some(&item.app_id), true)
         .map_err(|e| format!("critic kernel build failed: {e}"))?;
     let critic_instructions = compile_prompt_ir(&critic_blocks);
     let critic_session_id = format!("wi-critic-{}", Uuid::new_v4().simple());
     let done_ts = Utc::now().timestamp_millis();
+    let diff_lines = crate::eval_toolchain::changed_diff_lines(&cwd, &changed_files);
+    let require_critic_flag = item
+        .payload
+        .get("require_critic")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let is_planning_turn = item
+        .payload
+        .get("kind")
+        .and_then(|v| v.as_str())
+        .is_some_and(|k| matches!(k, "plan" | "spec" | "architecture"));
+    let (critic_policy_decision, critic_policy_reason) = evaluate_critic_policy(&CriticPolicyInput {
+        app_tier: &app_tier,
+        owner_bot: item.owner_bot,
+        attempt: item.attempt,
+        eval_passed: eval_report.passed,
+        evidence_status: &eval_report.evidence_status,
+        has_real_deterministic_eval: has_real_deterministic_eval_check(&eval_report.checks),
+        changed_files: &changed_files,
+        diff_lines,
+        require_critic_flag,
+        is_planning_turn,
+    });
     let critic_report = if let Some(solver) = &solver_outcome {
         // Deterministic output: verified by construction, no LLM critic turn required.
         CriticReport {
@@ -1411,10 +2514,39 @@ async fn run_claimed_work_item_inner(
         report.critic_session_id = critic_session_id.clone();
         report.created_at = done_ts;
         report
+    } else if critic_policy_decision == CriticPolicyDecision::SkipDeterministic {
+        emit_work_item_progress(
+            state,
+            &item,
+            "critic_review",
+            &format!("Critic skipped (fastpath): {critic_policy_reason}"),
+            None,
+        );
+        CriticReport {
+            work_item_id: item.id.clone(),
+            writer_session_id: writer_session_id.clone(),
+            critic_session_id: "deterministic-fastpath".into(),
+            claims: vec![],
+            wrong_count: 0,
+            doubtful_count: 0,
+            summary: format!(
+                "Critic skipped (verified small diff): {critic_policy_reason}"
+            ),
+            created_at: done_ts,
+        }
     } else {
-        let critic_out = runner
-            .run_turn(AgentTurnRequest {
+        let critic_excluded: Vec<String> = effective_writer_model.iter().cloned().collect();
+        let (critic_out, _) = run_turn_with_quota_fallback(
+            state,
+            runner,
+            &item,
+            bot_def,
+            &critic_excluded,
+            AgentTurnRequest {
                 session_id: critic_session_id.clone(),
+                work_item_id: Some(item.id.clone()),
+                owner_bot: Some(item.owner_bot),
+                chat_id: extract_chat_id(&item),
                 agent: critic_agent,
                 project_id,
                 cwd,
@@ -1425,9 +2557,12 @@ async fn run_claimed_work_item_inner(
                 is_critic: true,
                 permission_mode: critic_permission,
                 allowed_servers,
-            })
-            .await
-            .map_err(|e| format!("critic turn failed: {e}"))?;
+                skill_dirs: vec![],
+                hop_depth: 0,
+            },
+        )
+        .await
+        .map_err(|e| format!("critic turn failed: {e}"))?;
         parse_critic_report(
             &item.id,
             &writer_session_id,
@@ -1436,14 +2571,29 @@ async fn run_claimed_work_item_inner(
             done_ts,
         )
     };
-    // Store critic-verified results so identical inputs never pay for writer+critic again.
-    if cached_critic.is_none() && solver_outcome.is_none() && critic_report.wrong_count == 0 {
+    // Re-check lease ownership after critic turn before mutating cache/artifacts/state.
+    if let Ok(Some(current)) = state.core_db.get_work_item(&item.id) {
+        if current.lease_owner.as_deref() != Some(attempt_lease_owner) {
+            return Ok(current);
+        }
+    }
+
+    // Store critic-verified read-only results only (never mutable turns or fastpath-skipped turns).
+    if cached_critic.is_none()
+        && solver_outcome.is_none()
+        && writer_permission == PermissionMode::Ask
+        && changed_files.is_empty()
+        && critic_report.wrong_count == 0
+        && critic_policy_decision != CriticPolicyDecision::SkipDeterministic
+    {
+        let effective_cache_key =
+            compute_result_cache_key(&item, effective_writer_model.as_deref(), &cache_ctx);
         if let Ok(report_json) = serde_json::to_string(&critic_report) {
             let _ = state.core_db.put_result_cache(
-                &cache_key,
+                &effective_cache_key,
                 &item.dedupe_key,
                 &item.app_id,
-                writer_model_id.as_deref(),
+                effective_writer_model.as_deref(),
                 &writer_out.text,
                 &report_json,
                 done_ts,
@@ -1458,6 +2608,14 @@ async fn run_claimed_work_item_inner(
         &item.id,
         i64::from(critic_report.wrong_count),
         i64::from(critic_report.doubtful_count),
+        done_ts,
+    );
+    let _ = state.core_db.merge_work_item_payload(
+        &item.id,
+        &json!({
+            "critic_mode": critic_policy_decision.as_str(),
+            "critic_policy_reason": critic_policy_reason,
+        }),
         done_ts,
     );
 
@@ -1559,17 +2717,73 @@ async fn run_claimed_work_item_inner(
 
     match attempt_transition_to_review_ready(&state.core_db, runs_root, &item.id, None, done_ts) {
         Ok(ready) => {
+            let excerpt: String = writer_out.text.trim().chars().take(1200).collect();
+            let files_note = if changed_files.is_empty() {
+                "No repo files modified.".to_string()
+            } else {
+                format!("Changed files ({}): {}", changed_files.len(), changed_files.join(", "))
+            };
+            post_bot_chat_outcome(
+                state,
+                &ready,
+                created_gate_id.clone(),
+                format!(
+                    "{excerpt}\n\n---\n**Critic:** {} (wrong: {}, doubtful: {}) · {}",
+                    critic_report.summary,
+                    critic_report.wrong_count,
+                    critic_report.doubtful_count,
+                    files_note
+                ),
+                json!({
+                    "state": "review_ready",
+                    "changed_files": changed_files,
+                    "wrong_count": critic_report.wrong_count,
+                    "doubtful_count": critic_report.doubtful_count,
+                    "eval_passed": eval_report.passed,
+                    "critic_summary": critic_report.summary,
+                    "critic_mode": critic_policy_decision.as_str(),
+                    "critic_policy_reason": critic_policy_reason,
+                }),
+                done_ts,
+            );
+            if let Some(sig) = item
+                .payload
+                .get("workflow_signature")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+            {
+                let _ = crate::stc::record_workflow_signature(
+                    state,
+                    &ready.app_id,
+                    ready.owner_bot.as_str(),
+                    &ready.id,
+                    sig,
+                    &ready.title,
+                    done_ts,
+                );
+            }
+            emit_work_item_progress(
+                state,
+                &ready,
+                "review_ready",
+                &format!("Ready for review (wrong={}, doubtful={})", critic_report.wrong_count, critic_report.doubtful_count),
+                None,
+            );
             emit_work_item_changed(state, &ready, created_gate_id);
             Ok(ready)
         }
         Err((_, msg)) => {
             // If critic wrong_count bounced the item to Executing while retries remain,
-            // requeue it cleanly so the executor loop picks up the retry right away.
+            // requeue it cleanly only if this attempt still owns the lease.
             if let Ok(Some(current)) = state.core_db.get_work_item(&item.id) {
-                if current.state == WorkItemState::Executing && current.attempt < current.max_attempts {
-                    fail_or_requeue(state, &current, msg.clone(), done_ts);
-                } else {
-                    emit_work_item_changed(state, &current, None);
+                if current.lease_owner.as_deref() == Some(attempt_lease_owner) {
+                    if current.state == WorkItemState::Executing
+                        && current.attempt < current.max_attempts
+                    {
+                        fail_or_requeue(state, &current, msg.clone(), done_ts);
+                    } else {
+                        emit_work_item_changed(state, &current, None);
+                    }
                 }
             }
             Err(msg)
@@ -1622,8 +2836,10 @@ pub async fn drain_queued_work_items(
                     emit_work_item_changed(state, &item, None);
                 }
             }
+            let attempt_lease_owner =
+                format!("{EXECUTOR_OWNER_ID}:{}", Uuid::new_v4().simple());
             let claimed = match state.core_db.claim_next_work_item_with_limits(
-                EXECUTOR_OWNER_ID,
+                &attempt_lease_owner,
                 None,
                 EXECUTOR_LEASE_TTL_MS,
                 now_ms,
@@ -1688,7 +2904,14 @@ pub fn spawn_work_executor_loop(state: Arc<DaemonState>) {
             tokio::select! {
                 _ = shutdown_sub.notified() => break,
                 res = rx.recv() => match res {
-                    Ok(DaemonNotification::WorkItemChanged { state: WorkItemState::Queued, .. }) => {
+                    Ok(DaemonNotification::WorkItemChanged {
+                        state:
+                            WorkItemState::Queued
+                            | WorkItemState::ReviewReady
+                            | WorkItemState::Decided
+                            | WorkItemState::Distilled,
+                        ..
+                    }) => {
                         wake_rx.notify_one();
                     }
                     Ok(_) => {}
@@ -1793,6 +3016,12 @@ mod tests {
             self_writes: Arc::new(SelfWriteRegistry::new()),
             ledger_dir: crate::ledger::resolve_ledger_dir(),
             hmac_secret: b"secret".to_vec(),
+            consult_semaphores: [
+                Arc::new(tokio::sync::Semaphore::new(2)),
+                Arc::new(tokio::sync::Semaphore::new(2)),
+            ],
+            consult_counts: Mutex::new(HashMap::new()),
+            acp_pool: Arc::new(orca_acp::WarmAcpPool::default()),
             shutdown: Arc::new(Notify::new()),
         })
     }
@@ -1800,8 +3029,8 @@ mod tests {
     #[test]
     fn permission_ceiling_honors_read_only_default_and_forces_critic_read_only() {
         let base = BotDefinition {
-            id: BotId::App,
-            display_name: "App".into(),
+            id: BotId::Worker,
+            display_name: "Worker".into(),
             role: None,
             soul_md: None,
             soul_sha256: None,
@@ -1837,10 +3066,10 @@ mod tests {
         let dir = tempdir().unwrap();
         let config_root = dir.path().join("cfg");
         let runs_root = dir.path().join("runs");
-        std::fs::create_dir_all(config_root.join("bots/app")).unwrap();
+        std::fs::create_dir_all(config_root.join("bots/worker")).unwrap();
         std::fs::create_dir_all(config_root.join("roles/critic")).unwrap();
-        std::fs::write(config_root.join("bots/app/SOUL.md"), "APP_SOUL_SENTINEL").unwrap();
-        std::fs::write(config_root.join("bots/app/MEMORY.md"), "APP_MEMORY_SENTINEL").unwrap();
+        std::fs::write(config_root.join("bots/worker/SOUL.md"), "APP_SOUL_SENTINEL").unwrap();
+        std::fs::write(config_root.join("bots/worker/MEMORY.md"), "APP_MEMORY_SENTINEL").unwrap();
         std::fs::write(config_root.join("roles/critic/SOUL.md"), "CRITIC_SOUL_SENTINEL").unwrap();
 
         let state = setup_state(dir.path());
@@ -1850,7 +3079,7 @@ mod tests {
                 id: "wi-exec-1".into(),
                 app_id: "billing-api".into(),
                 app_kind: AppKind::Service,
-                owner_bot: BotId::App,
+                owner_bot: BotId::Worker,
                 dedupe_key: "k-exec-1".into(),
                 title: "Fix invoice rounding".into(),
                 priority: 10,
@@ -1915,7 +3144,7 @@ mod tests {
                 id: "wi-exec-2".into(),
                 app_id: "billing-api".into(),
                 app_kind: AppKind::Service,
-                owner_bot: BotId::App,
+                owner_bot: BotId::Worker,
                 dedupe_key: "k-exec-2".into(),
                 title: "Bad critic output".into(),
                 priority: 10,
@@ -1957,12 +3186,12 @@ mod tests {
         let dir = tempdir().unwrap();
         let config_root = dir.path().join("cfg");
         let runs_root = dir.path().join("runs");
-        std::fs::create_dir_all(config_root.join("bots/cos")).unwrap();
+        std::fs::create_dir_all(config_root.join("bots/lead")).unwrap();
         std::fs::write(
-            config_root.join("bots/cos/bot.yaml"),
+            config_root.join("bots/lead/bot.yaml"),
             r#"
-id: cos
-name: Chief of Staff
+id: lead
+name: Team Lead
 model_policy:
   provider: copilot
   family: minimax
@@ -1993,7 +3222,7 @@ review_pipeline:
                 id: "wi-exec-3".into(),
                 app_id: "fleet".into(),
                 app_kind: AppKind::Service,
-                owner_bot: BotId::Cos,
+                owner_bot: BotId::Lead,
                 dedupe_key: "k-exec-3".into(),
                 title: "Cross-family review check".into(),
                 priority: 10,
@@ -2134,7 +3363,7 @@ review_pipeline:
                 id: "wi-know-1".into(),
                 app_id: "billing-api".into(),
                 app_kind: AppKind::Service,
-                owner_bot: BotId::App,
+                owner_bot: BotId::Worker,
                 dedupe_key: "k-know-1".into(),
                 title: "Fix invoice rounding".into(),
                 priority: 10,
@@ -2331,7 +3560,7 @@ review_pipeline:
                 id: "wi-tamper-1".into(),
                 app_id: "billing-api".into(),
                 app_kind: AppKind::Service,
-                owner_bot: BotId::App,
+                owner_bot: BotId::Worker,
                 dedupe_key: "k-tamper-1".into(),
                 title: "Change invoice rounding".into(),
                 priority: 10,
@@ -2404,7 +3633,7 @@ review_pipeline:
                 id: "wi-blast-1".into(),
                 app_id: "billing-api".into(),
                 app_kind: AppKind::Service,
-                owner_bot: BotId::App,
+                owner_bot: BotId::Worker,
                 dedupe_key: "k-blast-1".into(),
                 title: "Tweak rounding".into(),
                 priority: 10,
@@ -2532,7 +3761,7 @@ review_pipeline:
                     id: id.into(),
                     app_id: "billing-api".into(),
                     app_kind: AppKind::Service,
-                    owner_bot: BotId::App,
+                    owner_bot: BotId::Worker,
                     dedupe_key: dedupe.into(),
                     title: "Adjust auth service".into(),
                     priority: 10,
@@ -2604,7 +3833,7 @@ review_pipeline:
                 id: "wi-thrash-1".into(),
                 app_id: "billing-api".into(),
                 app_kind: AppKind::Service,
-                owner_bot: BotId::App,
+                owner_bot: BotId::Worker,
                 dedupe_key: "k-thrash-1".into(),
                 title: "Change rounding tests".into(),
                 priority: 10,
@@ -2731,7 +3960,7 @@ review_pipeline:
                 id: "wi-skel-1".into(),
                 app_id: "billing-api".into(),
                 app_kind: AppKind::Service,
-                owner_bot: BotId::App,
+                owner_bot: BotId::Worker,
                 dedupe_key: "k-skel-1".into(),
                 title: "Fix invoice rounding".into(),
                 priority: 10,
@@ -2775,7 +4004,7 @@ review_pipeline:
             id: id.into(),
             app_id: "billing-api".into(),
             app_kind: AppKind::Service,
-            owner_bot: BotId::App,
+            owner_bot: BotId::Worker,
             dedupe_key: "k-cache-1".into(),
             title: "Fix invoice rounding".into(),
             priority: 10,
@@ -2799,7 +4028,14 @@ review_pipeline:
         assert_eq!(runner.seen_requests.lock().unwrap().len(), 2);
 
         let first = state.core_db.get_work_item("wi-cache-1").unwrap().unwrap();
-        let key = compute_result_cache_key(&first, first.model_id.as_deref());
+        let snap = crate::eval_toolchain::snapshot_dirty_files(dir.path());
+        let ctx = ResultCacheContext {
+            repo_head_sha: crate::eval_toolchain::git_head_sha(dir.path()),
+            dirty_snapshot_sha: snap.digest_sha256(),
+            mounted_skills: vec![],
+            upstream_dep_digests: vec![],
+        };
+        let key = compute_result_cache_key(&first, first.model_id.as_deref(), &ctx);
         let cached = state.core_db.get_result_cache(&key).unwrap().expect("cache entry");
         assert_eq!(cached.hit_count, 0);
 
@@ -2864,7 +4100,7 @@ review_pipeline:
                 id: "wi-used-1".into(),
                 app_id: "billing-api".into(),
                 app_kind: AppKind::Service,
-                owner_bot: BotId::App,
+                owner_bot: BotId::Worker,
                 dedupe_key: "k-used-1".into(),
                 title: "Fix invoice rounding".into(),
                 priority: 10,
@@ -2903,11 +4139,11 @@ review_pipeline:
         let dir = tempdir().unwrap();
         let config_root = dir.path().join("cfg");
         let runs_root = dir.path().join("runs");
-        std::fs::create_dir_all(config_root.join("bots/app")).unwrap();
-        std::fs::write(config_root.join("bots/app/bot.yaml"), "id: app\nname: App\n").unwrap();
+        std::fs::create_dir_all(config_root.join("bots/worker")).unwrap();
+        std::fs::write(config_root.join("bots/worker/bot.yaml"), "id: worker\nname: Worker\n").unwrap();
         std::fs::write(
-            config_root.join("bots/app/contract.yaml"),
-            "id: app\ndisplay_name: App Engineer\nenvelope:\n  permission_ceiling: auto\nautonomy_policy:\n  min_clean_streak: 1\n",
+            config_root.join("bots/worker/contract.yaml"),
+            "id: worker\ndisplay_name: Worker\nenvelope:\n  permission_ceiling: auto\nautonomy_policy:\n  min_clean_streak: 1\n",
         )
         .unwrap();
         let state = setup_state(dir.path());
@@ -2916,7 +4152,7 @@ review_pipeline:
             id: id.into(),
             app_id: "billing-api".into(),
             app_kind: AppKind::Service,
-            owner_bot: BotId::App,
+            owner_bot: BotId::Worker,
             dedupe_key: dedupe.into(),
             title: "Fix invoice rounding".into(),
             priority: 10,
@@ -2947,7 +4183,7 @@ review_pipeline:
         // Active grant for this app -> writer runs Auto, critic still Ask.
         state
             .core_db
-            .grant_autonomy("app", "billing-api", "auto", "{}", "test", None, 1500)
+            .grant_autonomy("worker", "billing-api", "auto", "{}", "test", None, 1500)
             .unwrap();
         state.core_db.enqueue_work_item(&enqueue("wi-auto-2", "k-auto-2")).unwrap();
         assert_eq!(
@@ -2979,7 +4215,7 @@ review_pipeline:
                 id: "wi-solver-1".into(),
                 app_id: "billing-api".into(),
                 app_kind: AppKind::Service,
-                owner_bot: BotId::App,
+                owner_bot: BotId::Worker,
                 dedupe_key: "k-solver-1".into(),
                 title: "Inventory the repository".into(),
                 priority: 10,
@@ -3031,7 +4267,14 @@ review_pipeline:
         assert!(runs_root.join("wi-solver-1/decision-gate.json").is_file());
 
         // Solver output is cheap and deterministic: it must not pollute the LLM result cache.
-        let key = compute_result_cache_key(&item, item.model_id.as_deref());
+        let snap = crate::eval_toolchain::snapshot_dirty_files(dir.path());
+        let ctx = ResultCacheContext {
+            repo_head_sha: crate::eval_toolchain::git_head_sha(dir.path()),
+            dirty_snapshot_sha: snap.digest_sha256(),
+            mounted_skills: vec![],
+            upstream_dep_digests: vec![],
+        };
+        let key = compute_result_cache_key(&item, item.model_id.as_deref(), &ctx);
         assert!(state.core_db.get_result_cache(&key).unwrap().is_none());
     }
 
@@ -3049,7 +4292,7 @@ review_pipeline:
                 id: "wi-solver-unknown".into(),
                 app_id: "billing-api".into(),
                 app_kind: AppKind::Service,
-                owner_bot: BotId::App,
+                owner_bot: BotId::Worker,
                 dedupe_key: "k-solver-unknown".into(),
                 title: "Unknown solver falls back".into(),
                 priority: 10,
@@ -3087,5 +4330,658 @@ review_pipeline:
         let eval_json =
             std::fs::read_to_string(runs_root.join("wi-solver-unknown/eval_report.json")).unwrap();
         assert!(!eval_json.contains("solver_verified"));
+    }
+
+    #[tokio::test]
+    async fn executor_ignores_preexisting_dirty_wip_and_posts_bot_chat_completion() {
+        let dir = tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        init_git_repo(&repo);
+        std::fs::create_dir_all(repo.join("tests")).unwrap();
+        std::fs::write(
+            repo.join("tests/test_wip.py"),
+            "def test_ok():\n    assert 1 == 1\n    assert 2 == 2\n",
+        )
+        .unwrap();
+        commit_all(&repo, "base");
+
+        // Pre-existing uncommitted human WIP (including a skip marker) BEFORE bot runs.
+        std::fs::write(
+            repo.join("tests/test_wip.py"),
+            "import pytest\n@pytest.mark.skip(reason='human wip')\ndef test_ok():\n    assert 1 == 1\n",
+        )
+        .unwrap();
+
+        let config_root = dir.path().join("cfg");
+        let runs_root = dir.path().join("runs");
+        std::fs::create_dir_all(&config_root).unwrap();
+        let state = setup_state(&repo);
+        state
+            .core_db
+            .enqueue_work_item(&EnqueueWorkItemInput {
+                id: "wi-wip-chat-1".into(),
+                app_id: "billing-api".into(),
+                app_kind: AppKind::Service,
+                owner_bot: BotId::Worker,
+                dedupe_key: "k-wip-chat-1".into(),
+                title: "Analyze rounding edge case".into(),
+                priority: 10,
+                payload: json!({
+                    "prompt": "Analyze rounding edge case.",
+                    "chat_id": "group:war-room"
+                }),
+                now_ms: 1000,
+                lane: WorkLane::Ops,
+                campaign_id: None,
+                wave_id: None,
+                track: None,
+            })
+            .unwrap();
+
+        let runner = Arc::new(FakeRunner {
+            seen_requests: StdMutex::new(vec![]),
+            writer_reply: "Analysis complete: use Decimal HALF_EVEN.".into(),
+            critic_reply: r#"{"summary":"solid analysis","wrong_count":0,"doubtful_count":0,"claims":[]}"#.into(),
+        });
+
+        let processed = drain_queued_work_items(
+            &state,
+            runner.clone() as Arc<dyn WorkAgentRunner>,
+            &config_root,
+            &runs_root,
+        )
+        .await;
+        assert_eq!(processed, 1);
+
+        let item = state
+            .core_db
+            .get_work_item("wi-wip-chat-1")
+            .unwrap()
+            .unwrap();
+        assert_eq!(item.state, WorkItemState::ReviewReady);
+
+        // Bot chat thread should receive the persisted completion message with gate_id.
+        let msgs = state
+            .core_db
+            .list_bot_chat_messages("group:war-room", 20)
+            .unwrap();
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs[0].work_item_id.as_deref(), Some("wi-wip-chat-1"));
+        assert_eq!(msgs[0].gate_id.as_deref(), Some("gate-wi-wip-chat-1"));
+        assert!(msgs[0].text.contains("HALF_EVEN"));
+    }
+
+    struct QuotaFallbackRunner {
+        seen_models: StdMutex<Vec<Option<String>>>,
+    }
+
+    impl WorkAgentRunner for QuotaFallbackRunner {
+        fn run_turn(
+            &self,
+            req: AgentTurnRequest,
+        ) -> Pin<Box<dyn Future<Output = Result<AgentTurnOutput, String>> + Send + '_>> {
+            let model = req.model.clone();
+            self.seen_models.lock().unwrap().push(model.clone());
+            Box::pin(async move {
+                if !req.is_critic && model.as_deref() == Some("primary-model") {
+                    return Err("HTTP 429 rate_limit_exceeded: quota exhausted".into());
+                }
+                let text = if req.is_critic {
+                    r#"{"summary":"ok","wrong_count":0,"doubtful_count":0,"claims":[]}"#.into()
+                } else {
+                    "Recovered on fallback model.".into()
+                };
+                Ok(AgentTurnOutput {
+                    text,
+                    duration_ms: 10,
+                })
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn executor_rotates_to_fallback_model_on_429_quota_error() {
+        let dir = tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        init_git_repo(&repo);
+        let config_root = dir.path().join("cfg");
+        let runs_root = dir.path().join("runs");
+        let bot_dir = config_root.join("bots").join("worker");
+        std::fs::create_dir_all(&bot_dir).unwrap();
+        std::fs::write(
+            bot_dir.join("bot.yaml"),
+            r#"
+id: worker
+name: Worker
+role: Test worker bot
+model_policy:
+  provider: copilot
+  family: test
+  pinned_model: primary-model
+  on_missing_pin: fallback_and_alert
+  fallback_models:
+    - fallback-model-1
+"#,
+        )
+        .unwrap();
+        std::fs::write(bot_dir.join("SOUL.md"), "# App Bot\n").unwrap();
+        std::fs::write(bot_dir.join("MEMORY.md"), "# Memory\n").unwrap();
+
+        let state = setup_state(&repo);
+        state
+            .core_db
+            .enqueue_work_item(&EnqueueWorkItemInput {
+                id: "wi-quota-1".into(),
+                app_id: "billing-api".into(),
+                app_kind: AppKind::Service,
+                owner_bot: BotId::Worker,
+                dedupe_key: "k-quota-1".into(),
+                title: "Handle quota".into(),
+                priority: 10,
+                payload: json!({ "prompt": "Run." }),
+                now_ms: 1000,
+                lane: WorkLane::Ops,
+                campaign_id: None,
+                wave_id: None,
+                track: None,
+            })
+            .unwrap();
+
+        let runner = Arc::new(QuotaFallbackRunner {
+            seen_models: StdMutex::new(vec![]),
+        });
+        assert_eq!(
+            drain_queued_work_items(
+                &state,
+                runner.clone() as Arc<dyn WorkAgentRunner>,
+                &config_root,
+                &runs_root
+            )
+            .await,
+            1
+        );
+        let models = runner.seen_models.lock().unwrap().clone();
+        assert_eq!(models[0].as_deref(), Some("primary-model"));
+        assert_eq!(models[1].as_deref(), Some("fallback-model-1"));
+        let item = state.core_db.get_work_item("wi-quota-1").unwrap().unwrap();
+        assert_eq!(item.state, WorkItemState::ReviewReady);
+        assert_eq!(item.model_id.as_deref(), Some("fallback-model-1"));
+    }
+
+    struct CriticQuotaRunner {
+        seen_critic_models: StdMutex<Vec<Option<String>>>,
+    }
+
+    impl WorkAgentRunner for CriticQuotaRunner {
+        fn run_turn(
+            &self,
+            req: AgentTurnRequest,
+        ) -> Pin<Box<dyn Future<Output = Result<AgentTurnOutput, String>> + Send + '_>> {
+            let model = req.model.clone();
+            if req.is_critic {
+                self.seen_critic_models.lock().unwrap().push(model.clone());
+            }
+            Box::pin(async move {
+                if req.is_critic {
+                    return Err("HTTP 429 quota exhausted on critic model".into());
+                }
+                Ok(AgentTurnOutput {
+                    text: "Writer completed cleanly.".into(),
+                    duration_ms: 10,
+                })
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn executor_critic_429_never_rotates_onto_writer_model() {
+        let dir = tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        init_git_repo(&repo);
+        let config_root = dir.path().join("cfg");
+        let runs_root = dir.path().join("runs");
+        let bot_dir = config_root.join("bots").join("worker");
+        std::fs::create_dir_all(&bot_dir).unwrap();
+        std::fs::write(
+            bot_dir.join("bot.yaml"),
+            r#"
+id: worker
+name: Worker
+role: Test worker bot
+model_policy:
+  provider: copilot
+  family: test
+  pinned_model: writer-model-a
+  on_missing_pin: fallback_and_alert
+  fallback_models:
+    - alt-critic-b
+review_pipeline:
+  enabled: true
+  steps:
+    - role: drafter
+      use_bot_model: true
+    - role: reviewer
+      provider: copilot
+      pinned_model: critic-model-c
+"#,
+        )
+        .unwrap();
+        std::fs::write(bot_dir.join("SOUL.md"), "# App\n").unwrap();
+        std::fs::write(bot_dir.join("MEMORY.md"), "# Mem\n").unwrap();
+
+        let state = setup_state(&repo);
+        state
+            .core_db
+            .enqueue_work_item(&EnqueueWorkItemInput {
+                id: "wi-critic-iso-1".into(),
+                app_id: "billing-api".into(),
+                app_kind: AppKind::Service,
+                owner_bot: BotId::Worker,
+                dedupe_key: "k-critic-iso-1".into(),
+                title: "Verify critic model isolation".into(),
+                priority: 10,
+                payload: json!({ "prompt": "Run." }),
+                now_ms: 1000,
+                lane: WorkLane::Ops,
+                campaign_id: None,
+                wave_id: None,
+                track: None,
+            })
+            .unwrap();
+
+        let runner = Arc::new(CriticQuotaRunner {
+            seen_critic_models: StdMutex::new(vec![]),
+        });
+        let claimed = state
+            .core_db
+            .claim_next_work_item(EXECUTOR_OWNER_ID, None, EXECUTOR_LEASE_TTL_MS, 1000)
+            .unwrap()
+            .unwrap();
+        let _ = execute_claimed_work_item(
+            &state,
+            runner.as_ref(),
+            &config_root,
+            &runs_root,
+            claimed,
+            1000,
+        )
+        .await;
+
+        let critic_models = runner.seen_critic_models.lock().unwrap().clone();
+        assert!(
+            critic_models.iter().all(|m| m.as_deref() != Some("writer-model-a")),
+            "Critic rotated onto the Writer model: {critic_models:?}"
+        );
+    }
+
+    #[test]
+    fn auto_worktree_isolates_mutable_git_bot_and_skips_readonly_or_folder() {
+        let dir = tempdir().unwrap();
+        let git_repo = dir.path().join("git-repo");
+        std::fs::create_dir_all(&git_repo).unwrap();
+        orca_workspace::git_ops::run_git(&git_repo, &["init", "-b", "main"]).unwrap();
+        orca_workspace::git_ops::run_git(&git_repo, &["config", "user.email", "test@orca.local"])
+            .unwrap();
+        orca_workspace::git_ops::run_git(&git_repo, &["config", "user.name", "Orca Test"]).unwrap();
+        std::fs::write(git_repo.join("README.md"), "# repo\n").unwrap();
+        orca_workspace::git_ops::run_git(&git_repo, &["add", "README.md"]).unwrap();
+        orca_workspace::git_ops::run_git(&git_repo, &["commit", "-m", "init"]).unwrap();
+
+        let folder_ws = dir.path().join("plain-folder");
+        std::fs::create_dir_all(&folder_ws).unwrap();
+
+        let state = setup_state(&git_repo);
+        state
+            .core_db
+            .upsert_project(&ProjectRecord {
+                id: "proj-folder".into(),
+                name: "plain".into(),
+                root_path: folder_ws.to_string_lossy().into_owned(),
+                config: ProjectConfig::default(),
+                updated_at: 1,
+            })
+            .unwrap();
+
+        let item = state
+            .core_db
+            .enqueue_work_item(&EnqueueWorkItemInput {
+                id: "wi-auto-wt".into(),
+                app_id: "demo".into(),
+                app_kind: AppKind::Service,
+                owner_bot: BotId::Worker,
+                dedupe_key: "k-auto-wt".into(),
+                title: "Refactor service".into(),
+                priority: 1,
+                payload: json!({ "project_id": "proj-1" }),
+                now_ms: 1_000,
+                lane: WorkLane::Campaign,
+                campaign_id: None,
+                wave_id: None,
+                track: None,
+            })
+            .unwrap();
+
+        // 1. Read-only bot (PermissionMode::Ask) must NEVER create an extra worktree.
+        assert!(maybe_provision_bot_worktree(
+            &state,
+            &item,
+            PermissionMode::Ask,
+            Some("proj-1"),
+            1_100
+        )
+        .unwrap()
+        .is_none());
+
+        // 2. Non-git Folder Workspace must cleanly skip worktree creation.
+        assert!(maybe_provision_bot_worktree(
+            &state,
+            &item,
+            PermissionMode::Auto,
+            Some("proj-folder"),
+            1_100
+        )
+        .unwrap()
+        .is_none());
+
+        // 3. Mutable bot on git repo creates isolated `bot/app/wi-auto-wt-<hash>` worktree and stamps payload.
+        let (wt_id, wt_path, branch) = maybe_provision_bot_worktree(
+            &state,
+            &item,
+            PermissionMode::Auto,
+            Some("proj-1"),
+            1_200,
+        )
+        .unwrap()
+        .expect("mutable git bot should auto-provision isolated worktree");
+        assert!(wt_path.is_dir());
+        assert!(branch.starts_with("bot/worker/wi-auto-wt-"));
+        assert!(state.core_db.get_worktree(&wt_id).unwrap().is_some());
+
+        // 4. Subsequent retry/resume on the stamped item reuses existing bot worktree (never double-creates).
+        let updated = state.core_db.get_work_item("wi-auto-wt").unwrap().unwrap();
+        assert_eq!(updated.payload["worktree_id"], wt_id);
+        assert!(maybe_provision_bot_worktree(
+            &state,
+            &updated,
+            PermissionMode::Auto,
+            Some("proj-1"),
+            1_300
+        )
+        .unwrap()
+        .is_none());
+
+        // Clean up git worktree registration cleanly before tempdir drop.
+        let _ = orca_workspace::git_ops::remove_worktree(&git_repo, &wt_path, true);
+    }
+
+    #[test]
+    fn critic_policy_matrix_forces_critic_on_risk_and_fastpaths_small_verified_tier_bc() {
+        let small_clean = vec!["src/utils.ts".to_string()];
+        let base = CriticPolicyInput {
+            app_tier: "C",
+            owner_bot: BotId::Worker,
+            attempt: 1,
+            eval_passed: true,
+            evidence_status: "verified",
+            has_real_deterministic_eval: true,
+            changed_files: &small_clean,
+            diff_lines: 42,
+            require_critic_flag: false,
+            is_planning_turn: false,
+        };
+        assert_eq!(
+            evaluate_critic_policy(&base).0,
+            CriticPolicyDecision::SkipDeterministic
+        );
+
+        // Tier A ALWAYS forces StrongCritic even on tiny verified diffs.
+        let mut tier_a = base.clone();
+        tier_a.app_tier = "A";
+        assert_eq!(evaluate_critic_policy(&tier_a).0, CriticPolicyDecision::StrongCritic);
+
+        // High-risk path ALWAYS forces StrongCritic.
+        let auth_files = vec!["src/auth/jwt.ts".to_string()];
+        let mut risky = base.clone();
+        risky.changed_files = &auth_files;
+        assert_eq!(evaluate_critic_policy(&risky).0, CriticPolicyDecision::StrongCritic);
+
+        // Team Lead planning / cos turn ALWAYS forces StrongCritic.
+        let mut lead_turn = base.clone();
+        lead_turn.owner_bot = BotId::Lead;
+        assert_eq!(evaluate_critic_policy(&lead_turn).0, CriticPolicyDecision::StrongCritic);
+
+        // Retry attempt > 1 ALWAYS forces StrongCritic.
+        let mut retry = base.clone();
+        retry.attempt = 2;
+        assert_eq!(evaluate_critic_policy(&retry).0, CriticPolicyDecision::StrongCritic);
+
+        // Large diff (> 300 lines) forces StrongCritic.
+        let mut large = base.clone();
+        large.diff_lines = 450;
+        assert_eq!(evaluate_critic_policy(&large).0, CriticPolicyDecision::StrongCritic);
+
+        // No real deterministic toolchain check -> NEVER skips Critic (LightCritic).
+        let mut no_real_eval = base.clone();
+        no_real_eval.has_real_deterministic_eval = false;
+        assert_eq!(evaluate_critic_policy(&no_real_eval).0, CriticPolicyDecision::LightCritic);
+    }
+
+    #[test]
+    fn resolve_turn_skills_mounts_explicit_and_role_skills_with_cap_and_records_assigned() {
+        let dir = tempdir().unwrap();
+        let cfg = dir.path().join("cfg");
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        for (rel, body) in [
+            ("skills/roles/worker/s-role-1/SKILL.md", "---\ndescription: Role skill 1\n---\nBody 1"),
+            ("skills/roles/worker/s-role-2/SKILL.md", "---\ndescription: Role skill 2\n---\nBody 2"),
+            ("skills/library/s-pin-a/SKILL.md", "---\ndescription: Pinned skill A\n---\nBody A"),
+            ("skills/library/s-pin-b/SKILL.md", "---\ndescription: Pinned skill B\n---\nBody B"),
+        ] {
+            let p = cfg.join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(&p, body).unwrap();
+        }
+        let state = setup_state(&repo);
+        let item = state
+            .core_db
+            .enqueue_work_item(&EnqueueWorkItemInput {
+                id: "wi-skill-1".into(),
+                app_id: "demo".into(),
+                app_kind: AppKind::Web,
+                owner_bot: BotId::Worker,
+                dedupe_key: "k-skill-1".into(),
+                title: "Build dashboard".into(),
+                priority: 1,
+                payload: json!({ "assigned_skills": ["s-pin-a", "s-pin-b"] }),
+                now_ms: 1_000,
+                lane: WorkLane::Campaign,
+                campaign_id: None,
+                wave_id: None,
+                track: None,
+            })
+            .unwrap();
+
+        let (dirs, ids, block) =
+            resolve_turn_skills(&state, &cfg, &repo, Some(&repo), &item, &[], 1_100);
+        assert_eq!(dirs.len(), 3, "must cap mounted skill dirs at MAX_MOUNTED_SKILLS_PER_TURN (3)");
+        assert_eq!(ids[0].0, "s-pin-a");
+        assert_eq!(ids[1].0, "s-pin-b");
+        assert!(block.is_some());
+        let recorded = state.core_db.list_skills_for_work_item("wi-skill-1").unwrap();
+        assert_eq!(recorded.len(), 3);
+    }
+
+    #[test]
+    fn hygiene_checks_never_trigger_fastpath_and_dockerfile_variants_are_high_risk() {
+        let mk = |name: &str, status: &str| EvalCheck {
+            name: name.into(),
+            passed: true,
+            detail: None,
+            duration_ms: 1,
+            evidence_status: status.into(),
+        };
+        let only_hygiene = vec![
+            mk("writer_turn_completed", "verified"),
+            mk("non_empty_output", "verified"),
+            mk("test_tampering", "verified"),
+            mk("unsolicited_markdown", "verified"),
+            mk("inline_suppressions", "verified"),
+            mk("url_only_comments", "verified"),
+            mk("deterministic_toolchain", "not_verified"),
+        ];
+        assert!(
+            !has_real_deterministic_eval_check(&only_hygiene),
+            "hygiene-only checks must NEVER count as real deterministic toolchain verification"
+        );
+        assert_eq!(overall_evidence_status(&only_hygiene), "not_verified");
+
+        let mut with_oxlint = only_hygiene;
+        with_oxlint.pop(); // drop deterministic_toolchain not_verified placeholder
+        with_oxlint.push(mk("oxlint", "verified"));
+        assert!(has_real_deterministic_eval_check(&with_oxlint));
+        assert_eq!(overall_evidence_status(&with_oxlint), "verified");
+
+        assert!(is_high_risk_path("services/api.dockerfile"));
+        assert!(is_high_risk_path("Dockerfile.prod"));
+        assert!(is_high_risk_path("deploy/Dockerfile"));
+        assert!(!is_high_risk_path("src/utils/format.ts"));
+    }
+
+    #[test]
+    fn resolve_turn_skills_isolates_repo_skills_to_active_project_only() {
+        let dir = tempdir().unwrap();
+        let cfg = dir.path().join("cfg");
+        let repo_a = dir.path().join("repo-a");
+        let repo_b = dir.path().join("repo-b");
+        std::fs::create_dir_all(repo_a.join(".agents/skills/skill-a")).unwrap();
+        std::fs::create_dir_all(repo_b.join(".agents/skills/skill-b")).unwrap();
+        std::fs::write(
+            repo_a.join(".agents/skills/skill-a/SKILL.md"),
+            "---\ndescription: Repo A skill\nbot_roles: [worker]\n---\nBody A",
+        )
+        .unwrap();
+        std::fs::write(
+            repo_b.join(".agents/skills/skill-b/SKILL.md"),
+            "---\ndescription: Repo B secret skill\nbot_roles: [worker]\n---\nBody B",
+        )
+        .unwrap();
+
+        let state = setup_state(&repo_a);
+        state
+            .core_db
+            .upsert_project(&ProjectRecord {
+                id: "proj-b".into(),
+                name: "repo-b".into(),
+                root_path: repo_b.to_string_lossy().into_owned(),
+                config: ProjectConfig::default(),
+                updated_at: 1,
+            })
+            .unwrap();
+        let item = state
+            .core_db
+            .enqueue_work_item(&EnqueueWorkItemInput {
+                id: "wi-iso-skill".into(),
+                app_id: "demo".into(),
+                app_kind: AppKind::Web,
+                owner_bot: BotId::Worker,
+                dedupe_key: "k-iso-skill".into(),
+                title: "Work in repo A".into(),
+                priority: 1,
+                payload: json!({
+                    "project_id": "proj-1",
+                    "assigned_skills": ["skill-a", "skill-b"]
+                }),
+                now_ms: 1_000,
+                lane: WorkLane::Campaign,
+                campaign_id: None,
+                wave_id: None,
+                track: None,
+            })
+            .unwrap();
+
+        let (_dirs, mounted, _block) =
+            resolve_turn_skills(&state, &cfg, &repo_a, Some(&repo_a), &item, &[], 1_100);
+        let ids: Vec<&str> = mounted.iter().map(|(id, _)| id.as_str()).collect();
+        assert_eq!(ids, vec!["skill-a"], "Repo B's skill must NEVER mount in Repo A");
+    }
+
+    #[tokio::test]
+    async fn executor_never_reads_or_writes_result_cache_for_mutable_auto_turns() {
+        let dir = tempdir().unwrap();
+        let config_root = dir.path().join("cfg");
+        let runs_root = dir.path().join("runs");
+        std::fs::create_dir_all(config_root.join("bots/worker")).unwrap();
+        std::fs::write(
+            config_root.join("bots/worker/bot.yaml"),
+            "id: worker\nname: Worker\nread_only_default: false\n",
+        )
+        .unwrap();
+        let state = setup_state(dir.path());
+
+        let enqueue = |id: &str| EnqueueWorkItemInput {
+            id: id.into(),
+            app_id: "billing-api".into(),
+            app_kind: AppKind::Service,
+            owner_bot: BotId::Worker,
+            dedupe_key: "k-mut-nocache".into(),
+            title: "Apply code fix".into(),
+            priority: 10,
+            payload: json!({ "prompt": "Modify src/lib.rs." }),
+            now_ms: 1_000,
+            lane: WorkLane::Ops,
+            campaign_id: None,
+            wave_id: None,
+            track: None,
+        };
+        state.core_db.enqueue_work_item(&enqueue("wi-mut-1")).unwrap();
+        let runner = Arc::new(FakeRunner {
+            seen_requests: StdMutex::new(vec![]),
+            writer_reply: "Applied code fix.".into(),
+            critic_reply: r#"{"summary":"ok","wrong_count":0,"doubtful_count":0,"claims":[]}"#.into(),
+        });
+        assert_eq!(
+            drain_queued_work_items(
+                &state,
+                runner.clone() as Arc<dyn WorkAgentRunner>,
+                &config_root,
+                &runs_root
+            )
+            .await,
+            1
+        );
+        assert_eq!(runner.seen_requests.lock().unwrap().len(), 2);
+
+        state
+            .core_db
+            .transition_work_item(&TransitionWorkItemArgs {
+                work_item_id: "wi-mut-1".into(),
+                next_state: WorkItemState::Failed,
+                lease_owner: None,
+                renew_lease_ttl_ms: None,
+                last_error: Some("retry".into()),
+                eval_digest: None,
+                critic_digest: None,
+                gate_digest: None,
+                pack_digest: None,
+                now_ms: 2_000,
+            })
+            .unwrap();
+        state.core_db.enqueue_work_item(&enqueue("wi-mut-2")).unwrap();
+        assert_eq!(
+            drain_queued_work_items(
+                &state,
+                runner.clone() as Arc<dyn WorkAgentRunner>,
+                &config_root,
+                &runs_root
+            )
+            .await,
+            1
+        );
+        assert_eq!(
+            runner.seen_requests.lock().unwrap().len(),
+            4,
+            "mutable PermissionMode::Auto turns must NEVER skip execution via result_cache"
+        );
     }
 }

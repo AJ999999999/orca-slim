@@ -7,20 +7,22 @@ use crate::work_engine::{
 };
 use chrono::{Datelike, Local, Timelike, Utc};
 use orca_context::{
-    detect_model_upgrades, is_quota_error, next_fallback_model, sanitize_inline_untrusted,
-    save_bot_markdown_file, update_bot_pinned_model, BotRegistry, MAX_BOT_MARKDOWN_LINES,
-    PERMANENT_BOTS,
+    build_bot_kernel_blocks, compile_prompt_ir, detect_model_upgrades, fence_quoted_text,
+    is_quota_error, next_fallback_model, sanitize_inline_untrusted, save_bot_markdown_file,
+    update_bot_pinned_model, BotRegistry, MAX_BOT_MARKDOWN_LINES, PERMANENT_BOTS,
 };
 use orca_protocol::{
     validate_slug, AppCard, AppKind, BotId, BotSummary, CampaignSummary, CriticReport,
     DaemonNotification, GoldenEvalSummary, InsightKind, MailboxEventNotification, MaterialFact,
-    ModelCatalogEntry, ModelUpgradeProposal, PinnedComment, ReviewVerdict, TrackKind,
-    UpgradePolicy, VerdictDecision, WaveState, WorkItemState, WorkLane,
+    ModelCatalogEntry, ModelUpgradeProposal, PendingQuestionOption, PermissionMode, PinnedComment,
+    ReviewVerdict, TrackKind, UpgradePolicy, VerdictDecision, WaveState,
+    WorkItemProgressNotification, WorkItemState, WorkLane,
 };
 use orca_storage::{
     BotScheduleRecord, EnqueueWorkItemInput, InsightRecord, NewActionOutboxInput,
-    NewKnowledgeEntryInput, ProjectStateCardRecord, StorageError, TransitionWorkItemArgs,
-    WorkdayBriefingRecord, DEFAULT_WAIVER_TTL_MS,
+    NewBotChatMessageInput, NewKnowledgeEntryInput, NewPendingQuestionInput,
+    ProjectStateCardRecord, StorageError, TransitionWorkItemArgs, WorkdayBriefingRecord,
+    DEFAULT_WAIVER_TTL_MS,
 };
 use serde_json::{json, Value};
 use tracing::warn;
@@ -38,6 +40,91 @@ fn req_str(params: &Value, key: &str) -> Result<String, (i32, String)> {
 
 fn internal(err: impl std::fmt::Display) -> (i32, String) {
     (-32000, err.to_string())
+}
+
+fn constant_time_str_eq(a: &str, b: &str) -> bool {
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    if ab.len() != bb.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in ab.iter().zip(bb.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+/// Fail-closed verification of `_turn_token` HMAC attached by `orca-cli mcp-serve`.
+/// Also binds `work_item_id`, `bot_id`/`caller_bot`, and `_hop_depth` to the signed turn.
+fn verify_turn_token_inner(
+    state: &DaemonState,
+    params: &Value,
+    required: bool,
+) -> Result<Option<(String, String, u32)>, (i32, String)> {
+    let Some(token) = params.get("_turn_token").and_then(Value::as_str) else {
+        if required {
+            return Err((-32003, "missing required _turn_token HMAC".into()));
+        }
+        return Ok(None);
+    };
+    let turn_wi = params
+        .get("_turn_work_item_id")
+        .or_else(|| params.get("parent_work_item_id"))
+        .or_else(|| params.get("work_item_id"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| (-32003, "missing turn work_item_id for _turn_token".into()))?;
+    let turn_bot = params
+        .get("_turn_bot_id")
+        .or_else(|| params.get("caller_bot"))
+        .or_else(|| params.get("bot_id"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("bot");
+    let hop_depth = params
+        .get("_hop_depth")
+        .and_then(Value::as_u64)
+        .unwrap_or(0)
+        .min(u32::MAX as u64) as u32;
+    let expected =
+        crate::dispatch_mcp::compute_turn_token(&state.hmac_secret, turn_wi, turn_bot, hop_depth);
+    if !constant_time_str_eq(token, &expected) {
+        return Err((-32003, "invalid _turn_token HMAC".into()));
+    }
+    if let Some(parent_wi) = params.get("parent_work_item_id").and_then(Value::as_str) {
+        if parent_wi != turn_wi {
+            return Err((-32003, "parent_work_item_id does not match signed turn".into()));
+        }
+    }
+    if let Some(wi) = params.get("work_item_id").and_then(Value::as_str) {
+        if wi != turn_wi {
+            return Err((-32003, "work_item_id does not match signed turn".into()));
+        }
+    }
+    if let Some(bot) = params.get("bot_id").and_then(Value::as_str) {
+        if bot != turn_bot {
+            return Err((-32003, "bot_id does not match signed turn".into()));
+        }
+    }
+    if let Some(caller) = params.get("caller_bot").and_then(Value::as_str) {
+        if caller != turn_bot {
+            return Err((-32003, "caller_bot does not match signed turn".into()));
+        }
+    }
+    Ok(Some((turn_wi.to_string(), turn_bot.to_string(), hop_depth)))
+}
+
+fn verify_optional_turn_token(state: &DaemonState, params: &Value) -> Result<(), (i32, String)> {
+    verify_turn_token_inner(state, params, false).map(|_| ())
+}
+
+fn verify_required_turn_token(
+    state: &DaemonState,
+    params: &Value,
+) -> Result<(String, String, u32), (i32, String)> {
+    verify_turn_token_inner(state, params, true)?
+        .ok_or_else(|| (-32003, "missing required _turn_token HMAC".into()))
 }
 
 pub async fn try_handle_work(
@@ -70,6 +157,12 @@ pub async fn try_handle_work_with_roots(
         "review.list" => Some(handle_review_list(state, &params)),
         "review.get_pack" => Some(handle_review_get_pack(state, &params, runs_root)),
         "verdict.submit" => Some(handle_verdict_submit(state, &params, config_root, runs_root)),
+        "verdict.batch_approve" => Some(handle_verdict_batch_approve(
+            state,
+            &params,
+            config_root,
+            runs_root,
+        )),
         "eval.run" => Some(handle_eval_run(state, evals_root)),
         "eval.report" => Some(handle_eval_report(state)),
         "bot.list" => Some(handle_bot_list(state, config_root)),
@@ -117,6 +210,25 @@ pub async fn try_handle_work_with_roots(
         "watchdog.list_runs" => Some(handle_watchdog_list_runs(state, &params)),
         "briefing.list" => Some(handle_briefing_list(state, &params)),
         "briefing.get" => Some(handle_briefing_get(state, &params)),
+        "bot_chat.list_threads" => Some(handle_bot_chat_list_threads(state)),
+        "bot_chat.list_messages" => Some(handle_bot_chat_list_messages(state, &params)),
+        "bot_chat.append_message" => Some(handle_bot_chat_append_message(state, &params)),
+        "bot_chat.truncate_messages" => Some(handle_bot_chat_truncate_messages(state, &params)),
+        "bot_chat.fork_thread" => Some(handle_bot_chat_fork_thread(state, &params)),
+        "bot_chat.import_legacy" => Some(handle_bot_chat_import_legacy(state, &params)),
+        "bot_chat.search" => Some(handle_bot_chat_search(state, &params)),
+        "question.ask" => Some(handle_question_ask(state, &params)),
+        "question.list" => Some(handle_question_list(state, &params)),
+        "question.answer" => Some(handle_question_answer(state, &params)),
+        "bot.consult" => Some(handle_bot_consult(state, &params, config_root).await),
+        "skill.sync" => Some(handle_skill_sync(state, config_root)),
+        "skill.list" => Some(handle_skill_list(state, &params, config_root)),
+        "skill.search" => Some(handle_skill_search(state, &params, config_root)),
+        "skill.load" => Some(handle_skill_load(state, &params, config_root)),
+        "skill.set_status" => Some(handle_skill_set_status(state, &params)),
+        "skill.health" => Some(handle_skill_health(state, &params)),
+        "work_item.overrule" => Some(handle_work_item_overrule(state, &params)),
+        "worktree.cleanup_bot_worktrees" => Some(handle_cleanup_bot_worktrees(state, &params).await),
         _ => None,
     }
 }
@@ -127,6 +239,7 @@ fn handle_work_item_enqueue(
     config_root: &Path,
     runs_root: &Path,
 ) -> Result<Value, (i32, String)> {
+    verify_optional_turn_token(state, params)?;
     // Enforce dispatch_only_after_review when a parent bot dispatches a child work item.
     if let Some(parent_id) = params
         .get("parent_work_item_id")
@@ -210,7 +323,13 @@ fn handle_work_item_enqueue(
     validate_slug(&id).map_err(|e| (-32602, format!("invalid id: {e}")))?;
 
     let priority = params.get("priority").and_then(Value::as_i64).unwrap_or(0) as i32;
-    let payload = params.get("payload").cloned().unwrap_or_else(|| json!({}));
+    let mut payload = params.get("payload").cloned().unwrap_or_else(|| json!({}));
+    if let Some(legacy_prof) = BotId::legacy_profile(&owner_bot_s) {
+        if let Some(obj) = payload.as_object_mut() {
+            obj.entry("role_profile".to_string())
+                .or_insert_with(|| json!(legacy_prof));
+        }
+    }
     let lane = match params.get("lane").and_then(Value::as_str) {
         Some(s) => WorkLane::from_str(s)
             .ok_or_else(|| (-32602, format!("invalid lane: {s}")))?,
@@ -232,6 +351,43 @@ fn handle_work_item_enqueue(
     };
     let now_ms = Utc::now().timestamp_millis();
 
+    let depends_on: Vec<String> = match params.get("depends_on") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(arr)) => {
+            let mut deps = Vec::with_capacity(arr.len());
+            for v in arr {
+                let dep_id = v
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| (-32602, "depends_on entries must be non-empty strings".into()))?;
+                validate_slug(dep_id)
+                    .map_err(|e| (-32602, format!("invalid depends_on id '{dep_id}': {e}")))?;
+                if dep_id == id {
+                    return Err((-32602, format!("work item '{id}' cannot depend on itself")));
+                }
+                if state
+                    .core_db
+                    .get_work_item(dep_id)
+                    .map_err(map_storage_err)?
+                    .is_none()
+                {
+                    return Err((-32004, format!("depends_on work item not found: {dep_id}")));
+                }
+                if !deps.iter().any(|d| d == dep_id) {
+                    deps.push(dep_id.to_string());
+                }
+            }
+            deps
+        }
+        Some(_) => {
+            return Err((
+                -32602,
+                "depends_on must be an array of work item IDs".into(),
+            ))
+        }
+    };
+
     let item = state
         .core_db
         .enqueue_work_item(&EnqueueWorkItemInput {
@@ -250,6 +406,13 @@ fn handle_work_item_enqueue(
             track,
         })
         .map_err(map_storage_err)?;
+
+    if !depends_on.is_empty() {
+        state
+            .core_db
+            .add_work_item_deps(&item.id, &depends_on)
+            .map_err(map_storage_err)?;
+    }
 
     emit_work_item_changed(state, &item, None);
     serde_json::to_value(item).map_err(internal)
@@ -467,12 +630,20 @@ fn handle_review_get_pack(
         .map_err(map_storage_err)?
         .ok_or_else(|| (-32004, format!("work_item not found: {}", gate.work_item_id)))?;
 
-    let expected_digest = work_item.pack_digest.as_deref().ok_or_else(|| {
-        (
+    let Some(expected_digest) = work_item.pack_digest.as_deref() else {
+        if gate.id.ends_with("-circuit") || work_item.state == WorkItemState::Failed {
+            return Ok(json!({
+                "gate": gate,
+                "work_item": work_item,
+                "html": Value::Null,
+                "sha256": Value::Null,
+            }));
+        }
+        return Err((
             -32003,
             format!("work_item {} has no recorded pack_digest", work_item.id),
-        )
-    })?;
+        ));
+    };
 
     let gate_bytes = read_run_artifact_bytes(
         runs_root,
@@ -508,6 +679,216 @@ fn handle_review_get_pack(
         "work_item": work_item,
         "html": html,
         "sha256": actual_digest,
+    }))
+}
+
+fn resolve_gate_app_tier(state: &DaemonState, work_item: &orca_protocol::WorkItem) -> String {
+    if let Some(pid) = work_item.payload.get("project_id").and_then(Value::as_str) {
+        if let Ok(Some(card)) = state.core_db.get_project_state_card(pid) {
+            return card.app_tier.to_ascii_uppercase();
+        }
+    }
+    if let Ok(Some(card)) = state.core_db.get_project_state_card(&work_item.app_id) {
+        return card.app_tier.to_ascii_uppercase();
+    }
+    work_item
+        .payload
+        .get("app_tier")
+        .and_then(Value::as_str)
+        .map(|s| s.to_ascii_uppercase())
+        .unwrap_or_else(|| "C".into())
+}
+
+fn evaluate_batch_approve_eligibility(
+    state: &DaemonState,
+    gate: &orca_protocol::DecisionGate,
+    work_item: &orca_protocol::WorkItem,
+    runs_root: &Path,
+) -> Result<String, String> {
+    if work_item.state != WorkItemState::ReviewReady {
+        return Err(format!(
+            "work_item state is {} (expected review_ready)",
+            work_item.state.as_str()
+        ));
+    }
+    if gate.verdict.is_some() {
+        return Err("gate already has a verdict".into());
+    }
+    if gate.id.ends_with("-circuit") || gate.options.iter().any(|o| o.id == "escape_hatch") {
+        return Err("circuit breaker gate requires manual decision".into());
+    }
+    let app_tier = resolve_gate_app_tier(state, work_item);
+    if !matches!(app_tier.as_str(), "B" | "C") {
+        return Err(format!(
+            "app tier '{app_tier}' requires individual manual review (only Tier B/C allowed)"
+        ));
+    }
+    if gate.summary.likely_failure_point.is_some()
+        || gate.summary.strongest_counter_argument.is_some()
+        || !gate.summary.risks.is_empty()
+    {
+        return Err("gate carries risk or friction warnings requiring manual review".into());
+    }
+
+    let eval_bytes = read_run_artifact_bytes(
+        runs_root,
+        &work_item.id,
+        "eval_report.json",
+        MAX_ARTIFACT_JSON_BYTES,
+    )
+    .map_err(|_| "eval_report.json missing or unreadable".to_string())?;
+    let eval_report: orca_protocol::EvalReport = serde_json::from_slice(&eval_bytes)
+        .map_err(|_| "eval_report.json invalid".to_string())?;
+    if !eval_report.passed || eval_report.evidence_status != "verified" {
+        return Err(format!(
+            "eval_report not clean green (passed={}, evidence_status={})",
+            eval_report.passed, eval_report.evidence_status
+        ));
+    }
+
+    let critic_bytes = read_run_artifact_bytes(
+        runs_root,
+        &work_item.id,
+        "critic_report.json",
+        MAX_ARTIFACT_JSON_BYTES,
+    )
+    .map_err(|_| "critic_report.json missing or unreadable".to_string())?;
+    let critic_report: CriticReport = serde_json::from_slice(&critic_bytes)
+        .map_err(|_| "critic_report.json invalid".to_string())?;
+    if critic_report.wrong_count > 0 || critic_report.doubtful_count > 0 {
+        return Err(format!(
+            "critic flagged issues (wrong={}, doubtful={})",
+            critic_report.wrong_count, critic_report.doubtful_count
+        ));
+    }
+    Ok(app_tier)
+}
+
+fn handle_verdict_batch_approve(
+    state: &Arc<DaemonState>,
+    params: &Value,
+    config_root: &Path,
+    runs_root: &Path,
+) -> Result<Value, (i32, String)> {
+    let dry_run = params
+        .get("dry_run")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let note = params
+        .get("note")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Batch-approved clean Tier B/C green gate")
+        .to_string();
+
+    let requested_ids: Vec<String> = match params.get("gate_ids") {
+        Some(Value::Array(arr)) => {
+            let mut ids = Vec::with_capacity(arr.len());
+            for v in arr {
+                let id = v
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| (-32602, "gate_ids must contain non-empty strings".into()))?;
+                validate_slug(id).map_err(|e| (-32602, format!("invalid gate_id '{id}': {e}")))?;
+                if !ids.iter().any(|x| x == id) {
+                    ids.push(id.to_string());
+                }
+            }
+            ids
+        }
+        None | Some(Value::Null) => state
+            .core_db
+            .list_decision_gates(None, true, 200)
+            .map_err(map_storage_err)?
+            .into_iter()
+            .map(|g| g.id)
+            .collect(),
+        Some(_) => return Err((-32602, "gate_ids must be an array of strings".into())),
+    };
+
+    let mut eligible = Vec::new();
+    let mut approved = Vec::new();
+    let mut skipped = Vec::new();
+
+    for gate_id in requested_ids {
+        let Some(gate) = state
+            .core_db
+            .get_decision_gate(&gate_id)
+            .map_err(map_storage_err)?
+        else {
+            skipped.push(json!({ "gate_id": gate_id, "reason": "decision_gate not found" }));
+            continue;
+        };
+        let Some(work_item) = state
+            .core_db
+            .get_work_item(&gate.work_item_id)
+            .map_err(map_storage_err)?
+        else {
+            skipped.push(json!({ "gate_id": gate_id, "reason": "work_item not found" }));
+            continue;
+        };
+        match evaluate_batch_approve_eligibility(state, &gate, &work_item, runs_root) {
+            Ok(app_tier) => {
+                eligible.push(json!({
+                    "gate_id": gate.id,
+                    "work_item_id": work_item.id,
+                    "app_id": work_item.app_id,
+                    "app_tier": app_tier,
+                    "title": gate.title,
+                }));
+                if !dry_run {
+                    let selected_option = gate
+                        .options
+                        .iter()
+                        .find(|o| o.recommended)
+                        .or_else(|| gate.options.first())
+                        .map(|o| o.id.clone());
+                    let submit_params = json!({
+                        "gate_id": gate.id,
+                        "decision": "approve",
+                        "selected_option_id": selected_option,
+                        "note": note,
+                        "pinned_comments": [],
+                        "save_as_golden": false,
+                    });
+                    match handle_verdict_submit(state, &submit_params, config_root, runs_root) {
+                        Ok(_) => approved.push(gate.id),
+                        Err((_, err)) => {
+                            skipped.push(json!({ "gate_id": gate.id, "reason": err }));
+                        }
+                    }
+                }
+            }
+            Err(reason) => {
+                skipped.push(json!({ "gate_id": gate.id, "reason": reason }));
+            }
+        }
+    }
+
+    if !dry_run && !approved.is_empty() {
+        if let Err(err) = state.core_db.record_governance_event(
+            "batch_approve_executed",
+            None,
+            None,
+            &json!({
+                "approved_count": approved.len(),
+                "approved_gate_ids": approved,
+                "skipped_count": skipped.len(),
+            })
+            .to_string(),
+            Utc::now().timestamp_millis(),
+        ) {
+            warn!("failed to record batch_approve_executed governance event: {err}");
+        }
+    }
+
+    Ok(json!({
+        "dry_run": dry_run,
+        "eligible": eligible,
+        "approved": approved,
+        "skipped": skipped,
     }))
 }
 
@@ -561,7 +942,9 @@ fn handle_verdict_submit(
                 format!("work_item not found: {}", existing_gate.work_item_id),
             )
         })?;
-    if work_item.state != WorkItemState::ReviewReady {
+    let is_circuit_breaker_gate =
+        work_item.state == WorkItemState::Failed && existing_gate.id.ends_with("-circuit");
+    if work_item.state != WorkItemState::ReviewReady && !is_circuit_breaker_gate {
         return Err((
             -32003,
             format!(
@@ -592,34 +975,62 @@ fn handle_verdict_submit(
     let verdict_bytes = serde_json::to_vec_pretty(&verdict).map_err(internal)?;
     write_run_artifact_atomic(runs_root, &work_item.id, "verdict.json", &verdict_bytes)?;
 
-    // 3. Transition decided -> distilled
-    let distilled_item = state
-        .core_db
-        .transition_work_item(&TransitionWorkItemArgs {
-            work_item_id: work_item.id.clone(),
-            next_state: WorkItemState::Distilled,
-            lease_owner: None,
-            renew_lease_ttl_ms: None,
-            last_error: None,
-            eval_digest: None,
-            critic_digest: None,
-            gate_digest: None,
-            pack_digest: None,
-            now_ms,
-        })
-        .map_err(map_storage_err)?;
+    // 3. Transition decided -> distilled (or resolve circuit-breaker Failed gate cleanly)
+    let distilled_item = if is_circuit_breaker_gate {
+        let _ = state
+            .core_db
+            .dismiss_open_pending_questions(&work_item.id, now_ms);
+        if verdict.selected_option_id.as_deref() == Some("escape_hatch") {
+            let reset = state
+                .core_db
+                .reset_work_item_escape_hatch(&work_item.id, verdict.note.as_deref(), now_ms)
+                .map_err(map_storage_err)?;
+            if let Err(err) = state.core_db.record_governance_event(
+                "escape_hatch_triggered",
+                Some(&reset.app_id),
+                Some(&reset.id),
+                &json!({ "zero_history": true, "via_gate": updated_gate.id }).to_string(),
+                now_ms,
+            ) {
+                warn!("failed to record escape_hatch_triggered governance event: {err}");
+            }
+            reset
+        } else {
+            state
+                .core_db
+                .get_work_item(&work_item.id)
+                .map_err(map_storage_err)?
+                .unwrap_or(work_item.clone())
+        }
+    } else {
+        state
+            .core_db
+            .transition_work_item(&TransitionWorkItemArgs {
+                work_item_id: work_item.id.clone(),
+                next_state: WorkItemState::Distilled,
+                lease_owner: None,
+                renew_lease_ttl_ms: None,
+                last_error: None,
+                eval_digest: None,
+                critic_digest: None,
+                gate_digest: None,
+                pack_digest: None,
+                now_ms,
+            })
+            .map_err(map_storage_err)?
+    };
 
-    // 3b. Outcome instrumentation: entries the writer actually used inherit the human verdict.
-    if let Ok(citations) = state
-        .core_db
-        .list_knowledge_citations_for_work_item(&work_item.id)
-    {
-        let outcome_event = match verdict.decision {
-            VerdictDecision::Approve | VerdictDecision::ApproveWithNote => Some("helped"),
-            VerdictDecision::RequestChanges | VerdictDecision::Reject => Some("harmed"),
-            VerdictDecision::Skip => None,
-        };
-        if let Some(event) = outcome_event {
+    // 3b. Outcome instrumentation: entries and skills used inherit the human verdict.
+    let outcome_event = match verdict.decision {
+        VerdictDecision::Approve | VerdictDecision::ApproveWithNote => Some("helped"),
+        VerdictDecision::RequestChanges | VerdictDecision::Reject => Some("harmed"),
+        VerdictDecision::Skip => None,
+    };
+    if let Some(event) = outcome_event {
+        if let Ok(citations) = state
+            .core_db
+            .list_knowledge_citations_for_work_item(&work_item.id)
+        {
             for (knowledge_id, cited_event) in citations {
                 if cited_event == "used" {
                     let _ = state.core_db.record_knowledge_event(
@@ -632,6 +1043,18 @@ fn handle_verdict_submit(
                         now_ms,
                     );
                 }
+            }
+        }
+        if let Ok(skill_ids) = state.core_db.list_skills_for_work_item(&work_item.id) {
+            for skill_id in skill_ids {
+                let _ = state.core_db.record_skill_event(
+                    &skill_id,
+                    Some(&work_item.id),
+                    Some(work_item.owner_bot.as_str()),
+                    Some(&work_item.app_id),
+                    event,
+                    now_ms,
+                );
             }
         }
     }
@@ -1182,7 +1605,7 @@ fn handle_bot_schedule_run(
         .mark_bot_schedule_run(&id, now_ms, Some(&date_key))
         .map_err(map_storage_err)?;
 
-    let bot_id = BotId::from_str(&entry.bot_id).unwrap_or(BotId::Cos);
+    let bot_id = BotId::from_str(&entry.bot_id).unwrap_or(BotId::Lead);
     let wi_id = format!("sched-wi-{}", Uuid::new_v4().simple());
     let wi = state
         .core_db
@@ -1462,7 +1885,7 @@ pub fn run_due_bot_schedules(state: &Arc<DaemonState>, now_ms: i64) -> usize {
             if briefing.status == "quiet" {
                 continue;
             }
-            let bot_id = BotId::from_str(&item.bot_id).unwrap_or(BotId::Cos);
+            let bot_id = BotId::from_str(&item.bot_id).unwrap_or(BotId::Lead);
             let wi_id = format!("sched-wi-{}", Uuid::new_v4().simple());
             if let Ok(wi) = state.core_db.enqueue_work_item(&EnqueueWorkItemInput {
                 id: wi_id,
@@ -1493,7 +1916,7 @@ pub fn run_due_bot_schedules(state: &Arc<DaemonState>, now_ms: i64) -> usize {
 
         let interval_mins = item.interval_mins.unwrap_or(60).max(1);
         let interval_ms = interval_mins.saturating_mul(60_000);
-        let bot_id = BotId::from_str(&item.bot_id).unwrap_or(BotId::Cos);
+        let bot_id = BotId::from_str(&item.bot_id).unwrap_or(BotId::Lead);
         let wi_id = format!("sched-wi-{}", Uuid::new_v4().simple());
         if let Ok(wi) = state.core_db.enqueue_work_item(&EnqueueWorkItemInput {
             id: wi_id,
@@ -1731,6 +2154,7 @@ fn handle_knowledge_search(
     state: &Arc<DaemonState>,
     params: &Value,
 ) -> Result<Value, (i32, String)> {
+    verify_optional_turn_token(state, params)?;
     let query = req_str(params, "query")?;
     let limit = params
         .get("limit")
@@ -2181,6 +2605,7 @@ fn opt_str(params: &Value, key: &str) -> Option<String> {
 }
 
 fn handle_outbox_create(state: &Arc<DaemonState>, params: &Value) -> Result<Value, (i32, String)> {
+    verify_optional_turn_token(state, params)?;
     let bot_id = req_str(params, "bot_id")?;
     let app_name = req_str(params, "app_name")?;
     let target_type = req_str(params, "target_type")?;
@@ -2373,13 +2798,34 @@ fn handle_work_item_escape_hatch(
         .core_db
         .reset_work_item_escape_hatch(&work_item_id, fresh_brief, now_ms)
         .map_err(map_storage_err)?;
-    let _ = state.core_db.record_governance_event(
+    let _ = state
+        .core_db
+        .dismiss_open_pending_questions(&updated.id, now_ms);
+    let circuit_gate_id = format!("gate-{}-circuit", updated.id);
+    if let Ok(Some(gate)) = state.core_db.get_decision_gate(&circuit_gate_id) {
+        if gate.verdict.is_none() {
+            let resolve_verdict = ReviewVerdict {
+                decision: VerdictDecision::Skip,
+                selected_option_id: Some("escape_hatch".into()),
+                note: fresh_brief.map(ToOwned::to_owned),
+                pinned_comments: vec![],
+                save_as_golden: false,
+                decided_at: now_ms,
+            };
+            let _ = state
+                .core_db
+                .submit_gate_verdict(&circuit_gate_id, &resolve_verdict, now_ms);
+        }
+    }
+    if let Err(err) = state.core_db.record_governance_event(
         "escape_hatch_triggered",
-        None,
+        Some(&updated.app_id),
         Some(&updated.id),
         &json!({ "zero_history": true, "has_fresh_brief": fresh_brief.is_some() }).to_string(),
         now_ms,
-    );
+    ) {
+        warn!("failed to record escape_hatch_triggered governance event: {err}");
+    }
     emit_work_item_changed(state, &updated, None);
     serde_json::to_value(updated).map_err(internal)
 }
@@ -2622,6 +3068,1289 @@ fn handle_campaign_list(
     serde_json::to_value(out).map_err(internal)
 }
 
+fn handle_bot_chat_list_threads(state: &Arc<DaemonState>) -> Result<Value, (i32, String)> {
+    let threads = state
+        .core_db
+        .list_bot_chat_threads()
+        .map_err(map_storage_err)?;
+    serde_json::to_value(threads).map_err(internal)
+}
+
+fn handle_bot_chat_list_messages(
+    state: &Arc<DaemonState>,
+    params: &Value,
+) -> Result<Value, (i32, String)> {
+    let chat_id = req_str(params, "chat_id")?;
+    let limit = params
+        .get("limit")
+        .and_then(Value::as_u64)
+        .unwrap_or(500) as usize;
+    let msgs = state
+        .core_db
+        .list_bot_chat_messages(&chat_id, limit)
+        .map_err(map_storage_err)?;
+    serde_json::to_value(msgs).map_err(internal)
+}
+
+fn handle_bot_chat_append_message(
+    state: &Arc<DaemonState>,
+    params: &Value,
+) -> Result<Value, (i32, String)> {
+    let chat_id = req_str(params, "chat_id")?;
+    let role = req_str(params, "role")?;
+    if !matches!(role.as_str(), "user" | "assistant" | "system") {
+        return Err((-32602, format!("invalid role: {role}")));
+    }
+    let text = req_str(params, "text")?;
+    let id = params
+        .get("id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| format!("bm-{}", Uuid::new_v4().simple()));
+    let author_bot = params
+        .get("author_bot")
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned);
+    let mentions: Vec<String> = params
+        .get("mentions")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(ToOwned::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    let work_item_id = params
+        .get("work_item_id")
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned);
+    let gate_id = params
+        .get("gate_id")
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned);
+    let outbox_id = params
+        .get("outbox_id")
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned);
+    let meta = params.get("meta").cloned().filter(|v| !v.is_null());
+    let created_at = params
+        .get("created_at")
+        .and_then(Value::as_i64)
+        .unwrap_or_else(|| Utc::now().timestamp_millis());
+    let saved = state
+        .core_db
+        .append_bot_chat_message(&NewBotChatMessageInput {
+            id,
+            chat_id,
+            role,
+            author_bot,
+            text,
+            mentions,
+            work_item_id,
+            gate_id,
+            outbox_id,
+            meta,
+            created_at,
+        })
+        .map_err(map_storage_err)?;
+    serde_json::to_value(saved).map_err(internal)
+}
+
+fn handle_bot_chat_truncate_messages(
+    state: &Arc<DaemonState>,
+    params: &Value,
+) -> Result<Value, (i32, String)> {
+    let chat_id = req_str(params, "chat_id")?;
+    let anchor_message_id = req_str(params, "anchor_message_id")?;
+    let keep_anchor = params
+        .get("keep_anchor")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let deleted = state
+        .core_db
+        .truncate_bot_chat_messages(&chat_id, &anchor_message_id, keep_anchor)
+        .map_err(map_storage_err)?;
+    Ok(json!({ "deleted": deleted }))
+}
+
+fn handle_bot_chat_fork_thread(
+    state: &Arc<DaemonState>,
+    params: &Value,
+) -> Result<Value, (i32, String)> {
+    let source_chat_id = req_str(params, "source_chat_id")?;
+    let through_message_id = req_str(params, "through_message_id")?;
+    let new_chat_id = params
+        .get("new_chat_id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| format!("fork:{source_chat_id}:{}", Uuid::new_v4().simple()));
+    let now_ms = Utc::now().timestamp_millis();
+    let messages = state
+        .core_db
+        .fork_bot_chat_thread(&source_chat_id, &through_message_id, &new_chat_id, now_ms)
+        .map_err(map_storage_err)?;
+    Ok(json!({ "chat_id": new_chat_id, "messages": messages }))
+}
+
+fn handle_bot_chat_import_legacy(
+    state: &Arc<DaemonState>,
+    params: &Value,
+) -> Result<Value, (i32, String)> {
+    let group_members: Vec<String> = params
+        .get("group_members")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(ToOwned::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut inputs = Vec::new();
+    if let Some(arr) = params.get("messages").and_then(Value::as_array) {
+        for raw in arr {
+            let Some(chat_id) = raw.get("chat_id").and_then(Value::as_str) else {
+                continue;
+            };
+            let Some(role) = raw.get("role").and_then(Value::as_str) else {
+                continue;
+            };
+            if !matches!(role, "user" | "assistant" | "system") {
+                continue;
+            }
+            let Some(text) = raw.get("text").and_then(Value::as_str) else {
+                continue;
+            };
+            let id = raw
+                .get("id")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .map(ToOwned::to_owned)
+                .unwrap_or_else(|| format!("bm-{}", Uuid::new_v4().simple()));
+            let mentions: Vec<String> = raw
+                .get("mentions")
+                .and_then(Value::as_array)
+                .map(|m| {
+                    m.iter()
+                        .filter_map(Value::as_str)
+                        .map(ToOwned::to_owned)
+                        .collect()
+                })
+                .unwrap_or_default();
+            inputs.push(NewBotChatMessageInput {
+                id,
+                chat_id: chat_id.to_string(),
+                role: role.to_string(),
+                author_bot: raw
+                    .get("author_bot")
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned),
+                text: text.to_string(),
+                mentions,
+                work_item_id: raw
+                    .get("work_item_id")
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned),
+                gate_id: raw
+                    .get("gate_id")
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned),
+                outbox_id: raw
+                    .get("outbox_id")
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned),
+                meta: raw.get("meta").cloned().filter(|v| !v.is_null()),
+                created_at: raw
+                    .get("created_at")
+                    .and_then(Value::as_i64)
+                    .unwrap_or_else(|| Utc::now().timestamp_millis()),
+            });
+        }
+    }
+    let inserted = state
+        .core_db
+        .import_legacy_bot_chat_messages(&inputs, &group_members, Utc::now().timestamp_millis())
+        .map_err(map_storage_err)?;
+    Ok(json!({ "imported": inserted }))
+}
+
+fn handle_bot_chat_search(
+    state: &Arc<DaemonState>,
+    params: &Value,
+) -> Result<Value, (i32, String)> {
+    let query = params
+        .get("query")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let limit = params
+        .get("limit")
+        .and_then(Value::as_u64)
+        .unwrap_or(30) as usize;
+    let hits = state
+        .core_db
+        .search_bot_chat_messages(query, limit)
+        .map_err(map_storage_err)?;
+    serde_json::to_value(hits).map_err(internal)
+}
+
+const MAX_CONSULT_HOP_DEPTH: u32 = 2;
+const MAX_CONSULTS_PER_WORK_ITEM: u32 = 3;
+
+fn handle_question_ask(
+    state: &Arc<DaemonState>,
+    params: &Value,
+) -> Result<Value, (i32, String)> {
+    let (_turn_wi, turn_bot, _hop) = verify_required_turn_token(state, params)?;
+    let work_item_id = req_str(params, "work_item_id")?;
+    validate_slug(&work_item_id)
+        .map_err(|e| (-32602, format!("invalid work_item_id: {e}")))?;
+
+    let question = req_str(params, "question")?.trim().to_string();
+    if question.is_empty() || question.len() > 4_000 {
+        return Err((-32602, "question must be 1..=4000 characters".into()));
+    }
+
+    let item = state
+        .core_db
+        .get_work_item(&work_item_id)
+        .map_err(map_storage_err)?
+        .ok_or_else(|| (-32004, format!("work item not found: {work_item_id}")))?;
+    if !matches!(
+        item.state,
+        WorkItemState::Executing | WorkItemState::WaitingForAnswer
+    ) {
+        return Err((
+            -32003,
+            format!(
+                "question.ask is only permitted while work item '{work_item_id}' is executing or waiting_for_answer (current: {})",
+                item.state.as_str()
+            ),
+        ));
+    }
+
+    if turn_bot != item.owner_bot.as_str() {
+        return Err((-32003, "signed bot_id does not match work item owner_bot".into()));
+    }
+
+    let options: Vec<PendingQuestionOption> = match params.get("options") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(v) => serde_json::from_value(v.clone())
+            .map_err(|e| (-32602, format!("invalid options array: {e}")))?,
+    };
+    let recommended_option = params
+        .get("recommended_option")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .or_else(|| options.iter().find(|o| o.recommended).map(|o| o.id.clone()));
+
+    let chat_id = item
+        .payload
+        .get("chat_id")
+        .and_then(Value::as_str)
+        .or_else(|| params.get("chat_id").and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+
+    let now_ms = Utc::now().timestamp_millis();
+    let q_id = params
+        .get("id")
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| format!("pq-{}", Uuid::new_v4().simple()));
+    validate_slug(&q_id).map_err(|e| (-32602, format!("invalid question id: {e}")))?;
+
+    let (rec, updated_item) = state
+        .core_db
+        .create_pending_question(&NewPendingQuestionInput {
+            id: q_id,
+            work_item_id: work_item_id.clone(),
+            owner_bot: item.owner_bot,
+            chat_id: chat_id.clone(),
+            question: question.clone(),
+            options: options.clone(),
+            recommended_option: recommended_option.clone(),
+            created_at: now_ms,
+        })
+        .map_err(map_storage_err)?;
+
+    if let Some(cid) = chat_id {
+        let _ = state.core_db.append_bot_chat_message(&NewBotChatMessageInput {
+            id: format!("bm-pq-{}-{now_ms}", rec.id),
+            chat_id: cid,
+            role: "assistant".into(),
+            author_bot: Some(item.owner_bot.as_str().to_string()),
+            text: format!("**Needs your input ({}):** {}", item.title, question),
+            mentions: vec![],
+            work_item_id: Some(work_item_id.clone()),
+            gate_id: None,
+            outbox_id: None,
+            meta: Some(json!({
+                "kind": "pending_question",
+                "question_id": rec.id,
+                "options": options,
+                "recommended_option": recommended_option,
+            })),
+            created_at: now_ms,
+        });
+    }
+
+    state
+        .event_bus
+        .publish(DaemonNotification::WorkItemProgress(
+            WorkItemProgressNotification {
+                work_item_id: updated_item.id.clone(),
+                chat_id: rec.chat_id.clone(),
+                owner_bot: updated_item.owner_bot,
+                phase: "waiting_for_answer".into(),
+                summary: format!(
+                    "Waiting for human answer: {}",
+                    sanitize_inline_untrusted(&question, 120)
+                ),
+                tool_name: Some("orca_ask_human".into()),
+                timestamp: now_ms,
+            },
+        ));
+    emit_work_item_changed(state, &updated_item, None);
+    serde_json::to_value(rec).map_err(internal)
+}
+
+fn handle_question_list(
+    state: &Arc<DaemonState>,
+    params: &Value,
+) -> Result<Value, (i32, String)> {
+    let pending_only = params
+        .get("pending_only")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let work_item_id = params
+        .get("work_item_id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty());
+    let owner_bot = match params.get("owner_bot").and_then(Value::as_str) {
+        Some(s) if !s.trim().is_empty() => {
+            Some(BotId::from_str(s).ok_or_else(|| (-32602, format!("invalid owner_bot: {s}")))?)
+        }
+        _ => None,
+    };
+    let limit = params
+        .get("limit")
+        .and_then(Value::as_u64)
+        .unwrap_or(50) as usize;
+    let list = state
+        .core_db
+        .list_pending_questions(pending_only, work_item_id, owner_bot, limit)
+        .map_err(map_storage_err)?;
+    serde_json::to_value(list).map_err(internal)
+}
+
+fn handle_question_answer(
+    state: &Arc<DaemonState>,
+    params: &Value,
+) -> Result<Value, (i32, String)> {
+    let question_id = req_str(params, "question_id")?;
+    validate_slug(&question_id)
+        .map_err(|e| (-32602, format!("invalid question_id: {e}")))?;
+    let answer = req_str(params, "answer")?.trim().to_string();
+    if answer.is_empty() || answer.len() > 8_000 {
+        return Err((-32602, "answer must be 1..=8000 characters".into()));
+    }
+    let answered_by = params
+        .get("answered_by")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("human");
+    let now_ms = Utc::now().timestamp_millis();
+
+    let (answered, updated_item) = state
+        .core_db
+        .answer_pending_question(&question_id, &answer, answered_by, now_ms)
+        .map_err(map_storage_err)?;
+
+    if let Some(ref cid) = answered.chat_id {
+        let _ = state.core_db.append_bot_chat_message(&NewBotChatMessageInput {
+            id: format!("bm-pqa-{}-{now_ms}", answered.id),
+            chat_id: cid.clone(),
+            role: "user".into(),
+            author_bot: None,
+            text: answer.clone(),
+            mentions: vec![answered.owner_bot.as_str().to_string()],
+            work_item_id: Some(answered.work_item_id.clone()),
+            gate_id: None,
+            outbox_id: None,
+            meta: Some(json!({
+                "kind": "question_answer",
+                "question_id": answered.id,
+            })),
+            created_at: now_ms,
+        });
+    }
+
+    state
+        .event_bus
+        .publish(DaemonNotification::WorkItemProgress(
+            WorkItemProgressNotification {
+                work_item_id: updated_item.id.clone(),
+                chat_id: answered.chat_id.clone(),
+                owner_bot: updated_item.owner_bot,
+                phase: updated_item.state.as_str().to_string(),
+                summary: "Human answered question; resuming work item".into(),
+                tool_name: None,
+                timestamp: now_ms,
+            },
+        ));
+    emit_work_item_changed(state, &updated_item, None);
+
+    Ok(json!({
+        "question": answered,
+        "work_item": updated_item,
+    }))
+}
+
+async fn handle_bot_consult(
+    state: &Arc<DaemonState>,
+    params: &Value,
+    config_root: &Path,
+) -> Result<Value, (i32, String)> {
+    let runner = crate::work_executor::AcpWorkAgentRunner {
+        state: Arc::clone(state),
+    };
+    handle_bot_consult_with_runner(state, &runner, params, config_root).await
+}
+
+async fn handle_bot_consult_with_runner(
+    state: &Arc<DaemonState>,
+    runner: &dyn crate::work_executor::WorkAgentRunner,
+    params: &Value,
+    config_root: &Path,
+) -> Result<Value, (i32, String)> {
+    let (work_item_id, caller_bot_s, hop_depth) = verify_required_turn_token(state, params)?;
+    if hop_depth >= MAX_CONSULT_HOP_DEPTH {
+        return Err((
+            -32003,
+            format!(
+                "max consult hop depth ({MAX_CONSULT_HOP_DEPTH}) exceeded (current hop={hop_depth})"
+            ),
+        ));
+    }
+
+    let caller_bot = BotId::from_str(&caller_bot_s)
+        .ok_or_else(|| (-32602, format!("invalid caller_bot: {caller_bot_s}")))?;
+    let target_bot_s = req_str(params, "target_bot")?;
+    let target_bot = BotId::from_str(&target_bot_s)
+        .ok_or_else(|| (-32602, format!("invalid target_bot: {target_bot_s}")))?;
+    if caller_bot == target_bot {
+        return Err((-32602, "a bot cannot consult itself".into()));
+    }
+
+    let question = req_str(params, "question")?.trim().to_string();
+    if question.is_empty() || question.len() > 4_000 {
+        return Err((-32602, "question must be 1..=4000 characters".into()));
+    }
+
+    let registry = BotRegistry::load(config_root).map_err(internal)?;
+    if let Some(contract) = registry.get_contract(caller_bot) {
+        if !contract.escalation_targets.is_empty()
+            && !contract
+                .escalation_targets
+                .iter()
+                .any(|t| t == target_bot.as_str())
+        {
+            return Err((
+                -32003,
+                format!(
+                    "bot '{}' is not authorized by contract escalation_targets to consult '{}'",
+                    caller_bot.as_str(),
+                    target_bot.as_str()
+                ),
+            ));
+        }
+    }
+
+    let item = state
+        .core_db
+        .get_work_item(&work_item_id)
+        .map_err(map_storage_err)?
+        .ok_or_else(|| (-32004, format!("work item not found: {work_item_id}")))?;
+    if !matches!(
+        item.state,
+        WorkItemState::Executing | WorkItemState::CriticReview
+    ) {
+        return Err((
+            -32003,
+            format!(
+                "bot.consult is only permitted while work item '{work_item_id}' is executing or in critic_review (current: {})",
+                item.state.as_str()
+            ),
+        ));
+    }
+
+    {
+        let mut counts = state.consult_counts.lock().await;
+        let entry = counts.entry(work_item_id.clone()).or_insert(0);
+        if *entry >= MAX_CONSULTS_PER_WORK_ITEM {
+            return Err((
+                -32003,
+                format!(
+                    "max consults per work item ({MAX_CONSULTS_PER_WORK_ITEM}) exceeded for '{work_item_id}'"
+                ),
+            ));
+        }
+        *entry += 1;
+    }
+    let app_id = params
+        .get("app_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&item.app_id)
+        .to_string();
+    let now_ms = Utc::now().timestamp_millis();
+
+    let (project_id, cwd) =
+        crate::work_executor::resolve_execution_target(state, &item).map_err(|e| (-32000, e))?;
+    let repo_head = crate::eval_toolchain::git_head_sha(&cwd).unwrap_or_default();
+    let context_refs: Vec<String> = params
+        .get("context_refs")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(|s| sanitize_inline_untrusted(s, 240))
+                .filter(|s| !s.is_empty())
+                .take(10)
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let target_def = registry.get_bot(target_bot);
+    let cache_material = format!(
+        "{}\n{}\n{}\n{}\n{}\n{}\n{}",
+        target_def.and_then(|b| b.soul_sha256.as_deref()).unwrap_or(""),
+        target_def.and_then(|b| b.memory_sha256.as_deref()).unwrap_or(""),
+        registry
+            .get_app(&app_id)
+            .and_then(|a| a.card_sha256.as_deref())
+            .unwrap_or(""),
+        target_def
+            .and_then(|b| b.model_policy.as_ref())
+            .map(|p| p.pinned_model.as_str())
+            .unwrap_or(""),
+        repo_head,
+        context_refs.join(","),
+        question
+    );
+    let cache_key = format!(
+        "consult:{}:{}:{}",
+        target_bot.as_str(),
+        app_id,
+        sha256_hex(cache_material.as_bytes())
+    );
+    if let Ok(Some(cached)) = state.core_db.get_result_cache(&cache_key) {
+        let _ = state.core_db.touch_result_cache(&cache_key, now_ms);
+        return Ok(json!({
+            "target_bot": target_bot.as_str(),
+            "cached": true,
+            "hop_depth": hop_depth + 1,
+            "answer_fenced": fence_quoted_text(&cached.writer_output, "untrusted-peer-consult"),
+        }));
+    }
+
+    // Strictly-ordered per-hop read-only consult semaphore (level 0 -> level 1) eliminates
+    // re-entrant deadlocks and never acquires `app_locks`.
+    let hop_idx = (hop_depth as usize).min(state.consult_semaphores.len() - 1);
+    let _permit = state.consult_semaphores[hop_idx]
+        .acquire()
+        .await
+        .map_err(|_| (-32000, "consult semaphore closed".into()))?;
+
+    state
+        .event_bus
+        .publish(DaemonNotification::WorkItemProgress(
+            WorkItemProgressNotification {
+                work_item_id: work_item_id.clone(),
+                chat_id: item
+                    .payload
+                    .get("chat_id")
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned),
+                owner_bot: caller_bot,
+                phase: "consult".into(),
+                summary: format!(
+                    "Consulting @{}: {}",
+                    target_bot.as_str(),
+                    sanitize_inline_untrusted(&question, 100)
+                ),
+                tool_name: Some("orca_bot_ask".into()),
+                timestamp: now_ms,
+            },
+        ));
+
+    let target_blocks =
+        build_bot_kernel_blocks(&registry, target_bot, Some(&app_id), true).map_err(internal)?;
+    let target_instructions = compile_prompt_ir(&target_blocks);
+    let target_contract = registry.get_contract(target_bot);
+    let target_model = target_def
+        .and_then(|b| b.model_policy.as_ref())
+        .map(|p| p.pinned_model.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let target_agent = match target_def
+        .and_then(|b| b.model_policy.as_ref())
+        .map(|p| p.provider.trim().to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("antigravity") | Some("agy") => orca_protocol::AgentKind::Antigravity,
+        Some("copilot") => orca_protocol::AgentKind::Copilot,
+        _ => crate::work_executor::resolve_agent_kind(&item),
+    };
+    let refs_block = if context_refs.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "\nContext References:\n{}\n",
+            context_refs
+                .iter()
+                .map(|r| format!("- {r}"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        )
+    };
+    let consult_prompt = format!(
+        "Peer Consult Request (READ-ONLY — do not modify files or execute mutating actions)\nFrom: @{}\nApp: {}\nWork Item: {}\n{}\nQuestion:\n{}\n\nReply concisely with evidence-backed guidance.",
+        caller_bot.as_str(),
+        app_id,
+        work_item_id,
+        refs_block,
+        fence_quoted_text(&question, "peer-question"),
+    );
+
+    let out = tokio::time::timeout(
+        std::time::Duration::from_secs(90),
+        runner.run_turn(crate::work_executor::AgentTurnRequest {
+            session_id: format!("wi-consult-{}", Uuid::new_v4().simple()),
+            work_item_id: Some(work_item_id.clone()),
+            owner_bot: Some(target_bot),
+            chat_id: item
+                .payload
+                .get("chat_id")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned),
+            agent: target_agent,
+            project_id,
+            cwd,
+            instructions_text: target_instructions,
+            prompt_text: consult_prompt,
+            model: target_model.clone(),
+            require_pinned_model: false,
+            is_critic: true, // forces `--read-only` on `orca-work` MCP bridge
+            permission_mode: PermissionMode::Ask,
+            allowed_servers: target_contract.and_then(|c| c.envelope.allowed_servers.clone()),
+            skill_dirs: vec![],
+            hop_depth: hop_depth + 1,
+        }),
+    )
+    .await
+    .map_err(|_| (-32000, "peer consult timed out after 90s".into()))?
+    .map_err(|e| (-32000, format!("peer consult failed: {e}")))?;
+
+    let _ = state.core_db.put_result_cache(
+        &cache_key,
+        &format!("consult:{}", target_bot.as_str()),
+        &app_id,
+        target_model.as_deref(),
+        &out.text,
+        "{}",
+        Utc::now().timestamp_millis(),
+    );
+
+    Ok(json!({
+        "target_bot": target_bot.as_str(),
+        "cached": false,
+        "hop_depth": hop_depth + 1,
+        "duration_ms": out.duration_ms,
+        "answer_fenced": fence_quoted_text(&out.text, "untrusted-peer-consult"),
+    }))
+}
+
+fn handle_skill_sync(
+    state: &Arc<DaemonState>,
+    config_root: &Path,
+) -> Result<Value, (i32, String)> {
+    let now_ms = Utc::now().timestamp_millis();
+    let synced = crate::work_executor::sync_skills_from_disk(state, config_root, &[], now_ms);
+    Ok(json!({ "synced_count": synced.len(), "skills": synced }))
+}
+
+fn handle_skill_list(
+    state: &Arc<DaemonState>,
+    params: &Value,
+    config_root: &Path,
+) -> Result<Value, (i32, String)> {
+    let refresh = params
+        .get("refresh")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    if refresh || state.core_db.list_skills(None, 1).map(|v| v.is_empty()).unwrap_or(true) {
+        let _ = crate::work_executor::sync_skills_from_disk(
+            state,
+            config_root,
+            &[],
+            Utc::now().timestamp_millis(),
+        );
+    }
+    let status = params
+        .get("status")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty());
+    let limit = params
+        .get("limit")
+        .and_then(Value::as_u64)
+        .unwrap_or(200) as usize;
+    let skills = state
+        .core_db
+        .list_skills(status, limit)
+        .map_err(map_storage_err)?;
+    serde_json::to_value(skills).map_err(internal)
+}
+
+fn resolve_allowed_repo_roots_for_params(
+    state: &DaemonState,
+    params: &Value,
+) -> Option<Vec<std::path::PathBuf>> {
+    let mut roots = Vec::new();
+    let wi_id = params
+        .get("_turn_work_item_id")
+        .or_else(|| params.get("work_item_id"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty());
+    if let Some(wi) = wi_id {
+        if let Ok(Some(item)) = state.core_db.get_work_item(wi) {
+            if let Ok((proj_id, cwd)) = crate::work_executor::resolve_execution_target(state, &item)
+            {
+                roots.push(cwd);
+                if let Some(pid) = proj_id {
+                    if let Ok(Some(proj)) = state.core_db.get_project(&pid) {
+                        let p = std::path::PathBuf::from(proj.root_path);
+                        if !roots.iter().any(|r| r == &p) {
+                            roots.push(p);
+                        }
+                    }
+                }
+            }
+        }
+        return Some(roots);
+    }
+    if let Some(pid) = params
+        .get("project_id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+    {
+        if let Ok(Some(proj)) = state.core_db.get_project(pid) {
+            roots.push(std::path::PathBuf::from(proj.root_path));
+        }
+        return Some(roots);
+    }
+    None
+}
+
+fn handle_skill_search(
+    state: &Arc<DaemonState>,
+    params: &Value,
+    config_root: &Path,
+) -> Result<Value, (i32, String)> {
+    let query = req_str(params, "query")?.trim().to_string();
+    if query.is_empty() {
+        return Err((-32602, "missing non-empty query".into()));
+    }
+    let allowed_repo_roots = resolve_allowed_repo_roots_for_params(state, params);
+    if state.core_db.list_skills(Some("active"), 1).map(|v| v.is_empty()).unwrap_or(true) {
+        let _ = crate::work_executor::sync_skills_from_disk(
+            state,
+            config_root,
+            &[],
+            Utc::now().timestamp_millis(),
+        );
+    }
+    let limit = params
+        .get("limit")
+        .and_then(Value::as_u64)
+        .unwrap_or(5)
+        .clamp(1, 15) as usize;
+    let filter_role = params
+        .get("bot_role")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+    let filter_traits: Vec<String> = params
+        .get("traits")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let hits = state
+        .index_db
+        .search_skills_fts(&query, true, limit * 3)
+        .map_err(map_storage_err)?;
+    let mut results = Vec::new();
+    for hit in hits {
+        let Some(rec) = state.core_db.get_skill(&hit.id).map_err(map_storage_err)? else {
+            continue;
+        };
+        if rec.status != "active" {
+            continue;
+        }
+        if let Some(ref roots) = allowed_repo_roots {
+            if !crate::work_executor::is_skill_allowed_for_repo_roots(&rec, roots) {
+                continue;
+            }
+        }
+        if let Some(ref role) = filter_role {
+            if !rec.bot_roles.is_empty() && !rec.bot_roles.iter().any(|r| r == role) {
+                continue;
+            }
+        }
+        if !filter_traits.is_empty()
+            && !rec.traits.is_empty()
+            && !rec.traits.iter().any(|t| filter_traits.contains(t))
+        {
+            continue;
+        }
+        results.push(json!({
+            "id": rec.id,
+            "name": rec.name,
+            "description": rec.description,
+            "traits": rec.traits,
+            "bot_roles": rec.bot_roles,
+            "applies_when": rec.applies_when,
+            "failure_boundary": rec.failure_boundary,
+            "helped_count": rec.helped_count,
+            "harmed_count": rec.harmed_count,
+        }));
+        if results.len() >= limit {
+            break;
+        }
+    }
+    Ok(json!({ "skills": results }))
+}
+
+fn handle_skill_load(
+    state: &Arc<DaemonState>,
+    params: &Value,
+    config_root: &Path,
+) -> Result<Value, (i32, String)> {
+    verify_optional_turn_token(state, params)?;
+    let skill_id = req_str(params, "skill_id")?;
+    validate_slug(&skill_id).map_err(|e| (-32602, format!("invalid skill_id: {e}")))?;
+    let include_retired = params
+        .get("include_retired")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let allowed_repo_roots = resolve_allowed_repo_roots_for_params(state, params);
+
+    if state.core_db.get_skill(&skill_id).map_err(map_storage_err)?.is_none() {
+        let _ = crate::work_executor::sync_skills_from_disk(
+            state,
+            config_root,
+            &[],
+            Utc::now().timestamp_millis(),
+        );
+    }
+    let rec = state
+        .core_db
+        .get_skill(&skill_id)
+        .map_err(map_storage_err)?
+        .ok_or_else(|| (-32004, format!("skill not found: {skill_id}")))?;
+    if rec.status == "retired" && !include_retired {
+        return Err((-32003, format!("skill '{skill_id}' is retired")));
+    }
+    if let Some(ref roots) = allowed_repo_roots {
+        if !crate::work_executor::is_skill_allowed_for_repo_roots(&rec, roots) {
+            return Err((
+                -32003,
+                format!("repo skill '{skill_id}' is outside the active project workspace"),
+            ));
+        }
+    }
+    if rec.dir_path.trim().is_empty() {
+        return Err((
+            -32004,
+            format!("skill '{skill_id}' is a draft candidate without a SKILL.md on disk yet"),
+        ));
+    }
+
+    let body = orca_workspace::fs_ops::open_contained_regular_file(
+        Path::new(&rec.dir_path),
+        Path::new("SKILL.md"),
+        orca_context::MAX_SKILL_FILE_BYTES,
+    )
+    .map_err(|e| (-32003, format!("failed to read skill '{skill_id}': {e}")))?;
+
+    let wi_id = params
+        .get("work_item_id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty());
+    let bot_id = params
+        .get("bot_id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty());
+    if wi_id.is_some() || bot_id.is_some() {
+        let app_id = wi_id
+            .and_then(|id| state.core_db.get_work_item(id).ok().flatten())
+            .map(|w| w.app_id);
+        let _ = state.core_db.record_skill_event(
+            &rec.id,
+            wi_id,
+            bot_id,
+            app_id.as_deref(),
+            "invoked",
+            Utc::now().timestamp_millis(),
+        );
+    }
+
+    Ok(json!({
+        "skill": rec,
+        "body_fenced": fence_quoted_text(&body, "skill-playbook"),
+        "body_raw": body,
+    }))
+}
+
+fn handle_skill_set_status(
+    state: &Arc<DaemonState>,
+    params: &Value,
+) -> Result<Value, (i32, String)> {
+    let skill_id = req_str(params, "skill_id")?;
+    validate_slug(&skill_id).map_err(|e| (-32602, format!("invalid skill_id: {e}")))?;
+    let status = req_str(params, "status")?;
+    let manual_override = params.get("manual_override").and_then(Value::as_bool);
+    let now_ms = Utc::now().timestamp_millis();
+    let updated = state
+        .core_db
+        .set_skill_status(&skill_id, &status, manual_override, now_ms)
+        .map_err(map_storage_err)?;
+    let _ = state.index_db.upsert_skill_fts(
+        &updated.id,
+        &updated.name,
+        &updated.description,
+        &updated.traits.join(" "),
+        &updated.bot_roles.join(" "),
+        updated.applies_when.as_deref().unwrap_or(""),
+        &updated.status,
+        now_ms,
+    );
+    serde_json::to_value(updated).map_err(internal)
+}
+
+fn handle_skill_health(
+    state: &Arc<DaemonState>,
+    params: &Value,
+) -> Result<Value, (i32, String)> {
+    let stale_days = params
+        .get("stale_days")
+        .and_then(Value::as_i64)
+        .unwrap_or(60)
+        .clamp(1, 365);
+    let alerts = state
+        .core_db
+        .list_unhealthy_skills(Utc::now().timestamp_millis(), stale_days)
+        .map_err(map_storage_err)?;
+    Ok(json!({ "alerts": alerts, "stale_days": stale_days }))
+}
+
+/// Team Lead (`lead` only, authenticated via signed `_turn_token`) overrule for stuck/mis-scoped
+/// worker items. Hard Rust guard: can NEVER overrule completed/reviewed items, downgrade
+/// `require_critic` to false, clobber other items' `app_locks`, or bypass Critic/eval vetoes.
+fn handle_work_item_overrule(
+    state: &Arc<DaemonState>,
+    params: &Value,
+) -> Result<Value, (i32, String)> {
+    let (_turn_wi, turn_bot, _hop) = verify_required_turn_token(state, params)?;
+    if BotId::from_str(&turn_bot) != Some(BotId::Lead) {
+        return Err((
+            -32003,
+            format!("only Team Lead (lead) may invoke work_item.overrule, got '{turn_bot}'"),
+        ));
+    }
+    let actor = "lead".to_string();
+
+    let target_id = req_str(params, "target_work_item_id")?;
+    validate_slug(&target_id)
+        .map_err(|e| (-32602, format!("invalid target_work_item_id: {e}")))?;
+    let action = req_str(params, "action")?;
+    if !matches!(action.as_str(), "cancel" | "rescope") {
+        return Err((-32602, format!("invalid overrule action: {action}")));
+    }
+    let reason = req_str(params, "reason")?.trim().to_string();
+    if reason.is_empty() || reason.len() > 2_000 {
+        return Err((-32602, "reason must be 1..=2000 characters".into()));
+    }
+
+    let item = state
+        .core_db
+        .get_work_item(&target_id)
+        .map_err(map_storage_err)?
+        .ok_or_else(|| (-32004, format!("work item not found: {target_id}")))?;
+
+    // Hard safety guard: Team Lead cannot bypass Critic/eval vetoes or already-reviewed items.
+    if matches!(
+        item.state,
+        WorkItemState::ReviewReady | WorkItemState::Decided | WorkItemState::Distilled
+    ) {
+        return Err((
+            -32003,
+            format!(
+                "cannot overrule work_item '{}' in state '{}'; escalate to CEO DecisionGate",
+                item.id,
+                item.state.as_str()
+            ),
+        ));
+    }
+    if item.critic_wrong_count.unwrap_or(0) > 0 {
+        return Err((
+            -32003,
+            "Team Lead cannot overrule a work_item with critic wrong_count > 0; escalate to CEO DecisionGate".into(),
+        ));
+    }
+
+    let now_ms = Utc::now().timestamp_millis();
+
+    let updated = if action == "cancel" {
+        let _ = state.core_db.release_app_lock_for_work_item(&item.id);
+        let _ = state
+            .core_db
+            .dismiss_open_pending_questions(&item.id, now_ms);
+        state
+            .core_db
+            .transition_work_item(&TransitionWorkItemArgs {
+                work_item_id: item.id.clone(),
+                next_state: WorkItemState::Failed,
+                lease_owner: None,
+                renew_lease_ttl_ms: None,
+                last_error: Some(format!("Overruled/cancelled by {actor}: {reason}")),
+                eval_digest: None,
+                critic_digest: None,
+                gate_digest: None,
+                pack_digest: None,
+                now_ms,
+            })
+            .map_err(map_storage_err)?
+    } else {
+        let mut patch = serde_json::Map::new();
+        patch.insert("overrule_reason".into(), json!(reason));
+        patch.insert("overruled_by".into(), json!(actor));
+        if let Some(p) = params
+            .get("new_prompt")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+        {
+            patch.insert("prompt".into(), json!(p));
+        }
+        if let Some(skills) = params.get("assigned_skills").and_then(Value::as_array) {
+            if skills.len() > 3 {
+                return Err((-32602, "assigned_skills allows at most 3 skills".into()));
+            }
+            let mut valid = Vec::with_capacity(skills.len());
+            for s in skills {
+                let sid = s
+                    .as_str()
+                    .ok_or_else(|| (-32602, "assigned_skills must be strings".into()))?;
+                validate_slug(sid)
+                    .map_err(|e| (-32602, format!("invalid assigned skill '{sid}': {e}")))?;
+                valid.push(json!(sid));
+            }
+            patch.insert("assigned_skills".into(), Value::Array(valid));
+        }
+        if let Some(prof) = params.get("role_profile").and_then(Value::as_str) {
+            if !matches!(
+                prof,
+                "readonly-diag"
+                    | "code-builder"
+                    | "data-builder"
+                    | "ci-builder"
+                    | "issue-triage"
+            ) {
+                return Err((-32602, format!("invalid role_profile: {prof}")));
+            }
+            patch.insert("role_profile".into(), json!(prof));
+        }
+        if let Some(req_c) = params.get("require_critic").and_then(Value::as_bool) {
+            if !req_c {
+                return Err((
+                    -32003,
+                    "work_item.overrule cannot set require_critic=false".into(),
+                ));
+            }
+            patch.insert("require_critic".into(), json!(true));
+        }
+        state
+            .core_db
+            .rescope_work_item_to_queued(
+                &item.id,
+                &Value::Object(patch),
+                Some(&format!("Rescoped by {actor}: {reason}")),
+                now_ms,
+            )
+            .map_err(map_storage_err)?
+    };
+
+    let event_type = if action == "cancel" {
+        "lead_overrule_cancel"
+    } else {
+        "lead_overrule_rescope"
+    };
+    if let Err(err) = state.core_db.record_governance_event(
+        event_type,
+        Some(&updated.app_id),
+        Some(&updated.id),
+        &json!({ "actor": actor, "action": action, "reason": reason }).to_string(),
+        now_ms,
+    ) {
+        warn!("failed to record {event_type} governance event: {err}");
+    }
+    emit_work_item_changed(state, &updated, None);
+    serde_json::to_value(updated).map_err(internal)
+}
+
+/// 0-LLM Executive Assistant hygiene: audits and (when `dry_run: false`) removes clean,
+/// merged, finished `bot/*` git worktrees older than `min_age_hours`. Strictly skips dirty
+/// worktrees, branches with unmerged commits, or any worktree with live sessions / active work items.
+async fn handle_cleanup_bot_worktrees(
+    state: &Arc<DaemonState>,
+    params: &Value,
+) -> Result<Value, (i32, String)> {
+    let dry_run = params
+        .get("dry_run")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let min_age_hours = params
+        .get("min_age_hours")
+        .and_then(Value::as_u64)
+        .unwrap_or(24);
+    let now_ms = Utc::now().timestamp_millis();
+    let min_age_ms = (min_age_hours as i64).saturating_mul(3_600_000);
+
+    let worktrees = state.core_db.list_worktrees(None).map_err(map_storage_err)?;
+
+    let mut candidates = Vec::new();
+    let mut cleaned = Vec::new();
+    let mut skipped = Vec::new();
+
+    for wt in worktrees {
+        if wt.archived_at.is_some() {
+            continue;
+        }
+        let Some(ref branch) = wt.branch else {
+            continue;
+        };
+        if !branch.starts_with("bot/") {
+            continue;
+        }
+        if now_ms - wt.created_at < min_age_ms {
+            skipped.push(json!({ "worktree_id": wt.id, "branch": branch, "reason": "younger than min_age_hours" }));
+            continue;
+        }
+        let has_live_session = state
+            .core_db
+            .list_agent_sessions(Some(&wt.id))
+            .unwrap_or_default()
+            .iter()
+            .any(|s| s.status == "live");
+        if has_live_session {
+            skipped.push(json!({ "worktree_id": wt.id, "branch": branch, "reason": "live agent session attached" }));
+            continue;
+        }
+        let active_owner = state
+            .core_db
+            .has_active_work_item_for_worktree(&wt.id)
+            .map_err(map_storage_err)?;
+        if active_owner {
+            skipped.push(json!({ "worktree_id": wt.id, "branch": branch, "reason": "owning work_item still active" }));
+            continue;
+        }
+
+        let proj_root = state
+            .core_db
+            .get_project(&wt.project_id)
+            .ok()
+            .flatten()
+            .map(|p| std::path::PathBuf::from(p.root_path));
+
+        let wt_path = Path::new(&wt.path);
+        if wt_path.exists() {
+            let dirty = crate::eval_toolchain::changed_files(wt_path);
+            if !dirty.is_empty() {
+                skipped.push(json!({
+                    "worktree_id": wt.id,
+                    "branch": branch,
+                    "reason": format!("dirty working tree ({} changed file(s))", dirty.len()),
+                }));
+                continue;
+            }
+            if let Some(ref repo_root) = proj_root {
+                if crate::eval_toolchain::has_unmerged_commits(repo_root, branch) {
+                    skipped.push(json!({
+                        "worktree_id": wt.id,
+                        "branch": branch,
+                        "reason": "branch has unmerged commits not in HEAD",
+                    }));
+                    continue;
+                }
+            }
+        }
+
+        candidates.push(json!({
+            "worktree_id": wt.id,
+            "project_id": wt.project_id,
+            "branch": branch,
+            "path": wt.path,
+            "created_at": wt.created_at,
+        }));
+
+        if !dry_run {
+            let mut removed_ok = true;
+            if wt_path.exists() {
+                state.watchers.unwatch_worktree(&wt.id).await;
+                if let Some(ref repo_root) = proj_root {
+                    if let Err(err) = orca_workspace::git_ops::remove_worktree(
+                        repo_root,
+                        wt_path,
+                        false, // NEVER force-delete!
+                    ) {
+                        removed_ok = false;
+                        skipped.push(json!({
+                            "worktree_id": wt.id,
+                            "branch": branch,
+                            "reason": format!("git worktree remove refused: {err}"),
+                        }));
+                    }
+                }
+            }
+            if removed_ok {
+                let _ = state.core_db.mark_worktree_archived(&wt.id, Some(now_ms));
+                cleaned.push(wt.id);
+            }
+        }
+    }
+
+    Ok(json!({
+        "dry_run": dry_run,
+        "candidates": candidates,
+        "cleaned": cleaned,
+        "skipped": skipped,
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2659,6 +4388,12 @@ mod tests {
             self_writes: Arc::new(SelfWriteRegistry::new()),
             ledger_dir: dir.join("ledger"),
             hmac_secret: b"secret".to_vec(),
+            consult_semaphores: [
+                Arc::new(tokio::sync::Semaphore::new(2)),
+                Arc::new(tokio::sync::Semaphore::new(2)),
+            ],
+            consult_counts: Mutex::new(HashMap::new()),
+            acp_pool: Arc::new(orca_acp::WarmAcpPool::default()),
             shutdown: Arc::new(Notify::new()),
         })
     }
@@ -2675,7 +4410,7 @@ mod tests {
                 id: wi_id.into(),
                 app_id: "sample-app".into(),
                 app_kind: AppKind::Service,
-                owner_bot: BotId::App,
+                owner_bot: BotId::Worker,
                 dedupe_key: format!("dedupe-{wi_id}"),
                 title: "Fix rounding".into(),
                 priority: 10,
@@ -2689,7 +4424,7 @@ mod tests {
             .unwrap();
         state
             .core_db
-            .claim_next_work_item("bot-app", Some(BotId::App), 60_000, 1100)
+            .claim_next_work_item("bot-app", Some(BotId::Worker), 60_000, 1100)
             .unwrap()
             .unwrap();
         for st in [
@@ -2762,7 +4497,7 @@ mod tests {
             id: gate_id.into(),
             work_item_id: wi_id.into(),
             app_id: "sample-app".into(),
-            owner_bot: BotId::App,
+            owner_bot: BotId::Worker,
             title: "Approve rounding fix".into(),
             summary: DecisionSummary {
                 headline: "Decimal fix".into(),
@@ -2892,10 +4627,10 @@ mod tests {
         assert_eq!(insights[0].kind, InsightKind::JudgmentAsset);
 
         // 3. Staged as an advisory candidate in CoreDb (must NEVER mutate TrustedKernel MEMORY.md directly)
-        assert!(!config_root.join("bots/app/MEMORY.md").exists());
+        assert!(!config_root.join("bots/worker/MEMORY.md").exists());
         let candidates = state
             .core_db
-            .list_knowledge_entries(Some("bot"), Some("app"), Some("candidate"), 10)
+            .list_knowledge_entries(Some("bot"), Some("worker"), Some("candidate"), 10)
             .unwrap();
         assert_eq!(candidates.len(), 1);
         assert_eq!(candidates[0].trust_tier, "advisory");
@@ -2943,7 +4678,7 @@ mod tests {
         let one = try_handle_work_with_roots(
             &state,
             "bot.metrics",
-            json!({ "bot_id": "sre" }),
+            json!({ "bot_id": "worker" }),
             &config_root,
             &runs_root,
             &evals_root,
@@ -2953,7 +4688,7 @@ mod tests {
         .unwrap();
         let arr = one.as_array().unwrap();
         assert_eq!(arr.len(), 1);
-        assert_eq!(arr[0]["bot_id"], "sre");
+        assert_eq!(arr[0]["bot_id"], "worker");
     }
 
     #[tokio::test]
@@ -2964,11 +4699,11 @@ mod tests {
         let runs_root = dir.path().join("runs");
         let evals_root = dir.path().join("evals");
 
-        let cos_dir = config_root.join("bots/cos");
-        std::fs::create_dir_all(&cos_dir).unwrap();
+        let lead_dir = config_root.join("bots/lead");
+        std::fs::create_dir_all(&lead_dir).unwrap();
         std::fs::copy(
-            concat!(env!("CARGO_MANIFEST_DIR"), "/../../bots/cos/bot.yaml"),
-            cos_dir.join("bot.yaml"),
+            concat!(env!("CARGO_MANIFEST_DIR"), "/../../bots/lead/bot.yaml"),
+            lead_dir.join("bot.yaml"),
         )
         .unwrap();
 
@@ -2990,14 +4725,14 @@ mod tests {
         .unwrap();
         let arr = proposals.as_array().unwrap();
         assert_eq!(arr.len(), 1);
-        assert_eq!(arr[0]["bot_id"], "cos");
+        assert_eq!(arr[0]["bot_id"], "lead");
         assert_eq!(arr[0]["candidate_model"], "magpie/workbuddy-ai/minimax-m5");
 
         let err = try_handle_work_with_roots(
             &state,
             "bot.apply_model_upgrade",
             json!({
-                "bot_id": "cos",
+                "bot_id": "lead",
                 "role": "drafter",
                 "target_model": "magpie/workbuddy-ai/minimax-m5",
                 "eval_passed": false
@@ -3015,7 +4750,7 @@ mod tests {
             &state,
             "bot.apply_model_upgrade",
             json!({
-                "bot_id": "cos",
+                "bot_id": "lead",
                 "role": "drafter",
                 "target_model": "magpie/workbuddy-ai/minimax-m5",
                 "eval_passed": true
@@ -3040,17 +4775,17 @@ mod tests {
         .await
         .unwrap()
         .unwrap();
-        let cos = bots
+        let lead = bots
             .as_array()
             .unwrap()
             .iter()
-            .find(|b| b["bot_id"] == "cos")
+            .find(|b| b["bot_id"] == "lead")
             .unwrap();
         assert_eq!(
-            cos["review_pair"],
+            lead["review_pair"],
             "magpie/workbuddy-ai/minimax-m5 -> magpie/workbuddy-ai/deepseek-v4.1-flash"
         );
-        assert!(cos["pending_upgrade"].is_null());
+        assert!(lead["pending_upgrade"].is_null());
     }
 
     #[tokio::test]
@@ -3061,11 +4796,11 @@ mod tests {
         let runs_root = dir.path().join("runs");
         let evals_root = dir.path().join("evals");
 
-        let cos_dir = config_root.join("bots/cos");
-        std::fs::create_dir_all(&cos_dir).unwrap();
+        let lead_dir = config_root.join("bots/lead");
+        std::fs::create_dir_all(&lead_dir).unwrap();
         std::fs::copy(
-            concat!(env!("CARGO_MANIFEST_DIR"), "/../../bots/cos/bot.yaml"),
-            cos_dir.join("bot.yaml"),
+            concat!(env!("CARGO_MANIFEST_DIR"), "/../../bots/lead/bot.yaml"),
+            lead_dir.join("bot.yaml"),
         )
         .unwrap();
 
@@ -3076,7 +4811,7 @@ mod tests {
                 "id": "parent-cos-1",
                 "app_id": "billing-api",
                 "app_kind": "service",
-                "owner_bot": "cos",
+                "owner_bot": "lead",
                 "dedupe_key": "cos-parent-1",
                 "title": "Plan billing rollout"
             }),
@@ -3097,7 +4832,7 @@ mod tests {
                 "parent_work_item_id": "parent-cos-1",
                 "app_id": "billing-api",
                 "app_kind": "service",
-                "owner_bot": "app",
+                "owner_bot": "worker",
                 "dedupe_key": "app-child-1",
                 "title": "Implement patch"
             }),
@@ -3938,7 +5673,7 @@ mod tests {
                 id: "wi-esc-1".into(),
                 app_id: "billing-api".into(),
                 app_kind: AppKind::Service,
-                owner_bot: BotId::App,
+                owner_bot: BotId::Worker,
                 dedupe_key: "esc-1".into(),
                 title: "Thrashing item".into(),
                 priority: 1,
@@ -4008,7 +5743,7 @@ mod tests {
                 id: wi_id.clone(),
                 app_id: "billing-api".into(),
                 app_kind: AppKind::Service,
-                owner_bot: BotId::App,
+                owner_bot: BotId::Worker,
                 dedupe_key: format!("k-dream-{suffix}"),
                 title: format!("Tune retries {suffix}"),
                 priority: 10,
@@ -4027,7 +5762,7 @@ mod tests {
                 id: gate_id.clone(),
                 work_item_id: wi_id.clone(),
                 app_id: "billing-api".into(),
-                owner_bot: BotId::App,
+                owner_bot: BotId::Worker,
                 title: format!("Retry budget {suffix}"),
                 summary: DecisionSummary {
                     headline: "Cap retries".into(),
@@ -4499,5 +6234,1282 @@ mod tests {
         assert!(citations
             .iter()
             .any(|(id, ev)| id == "kn-pull-global" && ev == "used"));
+    }
+
+    #[tokio::test]
+    async fn question_ask_and_answer_rpc_verifies_hmac_and_resumes_work_item() {
+        let dir = tempdir().unwrap();
+        let state = test_state(dir.path());
+        let config_root = dir.path().join("config");
+        let runs_root = dir.path().join("runs");
+        let evals_root = dir.path().join("evals");
+
+        state
+            .core_db
+            .enqueue_work_item(&EnqueueWorkItemInput {
+                id: "wi-ask-1".into(),
+                app_id: "app-a".into(),
+                app_kind: AppKind::Service,
+                owner_bot: BotId::Worker,
+                dedupe_key: "ask:1".into(),
+                title: "Investigate pod crash".into(),
+                priority: 1,
+                payload: json!({ "chat_id": "bot:worker" }),
+                now_ms: 1_000,
+                lane: WorkLane::Ops,
+                campaign_id: None,
+                wave_id: None,
+                track: None,
+            })
+            .unwrap();
+        state
+            .core_db
+            .claim_next_work_item("exec", Some(BotId::Worker), 60_000, 1_100)
+            .unwrap()
+            .unwrap();
+        state
+            .core_db
+            .transition_work_item(&TransitionWorkItemArgs {
+                work_item_id: "wi-ask-1".into(),
+                next_state: WorkItemState::Executing,
+                lease_owner: Some("exec".into()),
+                renew_lease_ttl_ms: Some(60_000),
+                last_error: None,
+                eval_digest: None,
+                critic_digest: None,
+                gate_digest: None,
+                pack_digest: None,
+                now_ms: 1_200,
+            })
+            .unwrap();
+
+        // Forged _turn_token must be rejected fail-closed.
+        let bad = try_handle_work_with_roots(
+            &state,
+            "question.ask",
+            json!({
+                "work_item_id": "wi-ask-1",
+                "bot_id": "worker",
+                "question": "Restart pod?",
+                "_turn_token": "forged-bad-hmac",
+                "_turn_work_item_id": "wi-ask-1",
+                "_turn_bot_id": "worker"
+            }),
+            &config_root,
+            &runs_root,
+            &evals_root,
+        )
+        .await
+        .unwrap();
+        assert_eq!(bad.unwrap_err().0, -32003);
+
+        // Valid signed token creates pending question, posts chat message, suspends item.
+        let good_token =
+            crate::dispatch_mcp::compute_turn_token(&state.hmac_secret, "wi-ask-1", "worker", 0);
+        let asked = try_handle_work_with_roots(
+            &state,
+            "question.ask",
+            json!({
+                "id": "pq-rpc-1",
+                "work_item_id": "wi-ask-1",
+                "bot_id": "worker",
+                "question": "Restart pod?",
+                "options": [{ "id": "yes", "label": "Yes", "recommended": true }],
+                "_turn_token": good_token,
+                "_turn_work_item_id": "wi-ask-1",
+                "_turn_bot_id": "worker"
+            }),
+            &config_root,
+            &runs_root,
+            &evals_root,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(asked["id"], "pq-rpc-1");
+        assert_eq!(
+            state.core_db.get_work_item("wi-ask-1").unwrap().unwrap().state,
+            WorkItemState::WaitingForAnswer
+        );
+
+        let listed = try_handle_work_with_roots(
+            &state,
+            "question.list",
+            json!({ "pending_only": true }),
+            &config_root,
+            &runs_root,
+            &evals_root,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(listed.as_array().unwrap().len(), 1);
+
+        let answered = try_handle_work_with_roots(
+            &state,
+            "question.answer",
+            json!({ "question_id": "pq-rpc-1", "answer": "Yes (yes)" }),
+            &config_root,
+            &runs_root,
+            &evals_root,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(answered["work_item"]["state"], "queued");
+        assert_eq!(state.core_db.count_open_pending_questions().unwrap(), 0);
+    }
+
+    struct ConsultFakeRunner {
+        calls: std::sync::Mutex<Vec<crate::work_executor::AgentTurnRequest>>,
+        reply: String,
+    }
+
+    impl crate::work_executor::WorkAgentRunner for ConsultFakeRunner {
+        fn run_turn(
+            &self,
+            req: crate::work_executor::AgentTurnRequest,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<
+                        Output = Result<crate::work_executor::AgentTurnOutput, String>,
+                    > + Send
+                    + '_,
+            >,
+        > {
+            self.calls.lock().unwrap().push(req);
+            let reply = self.reply.clone();
+            Box::pin(async move {
+                Ok(crate::work_executor::AgentTurnOutput {
+                    text: reply,
+                    duration_ms: 15,
+                })
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn bot_consult_enforces_hmac_hop_depth_contracts_cache_and_cap() {
+        let dir = tempdir().unwrap();
+        let state = test_state(dir.path());
+        let config_root = dir.path().join("config");
+        std::fs::create_dir_all(config_root.join("bots").join("ea")).unwrap();
+        std::fs::create_dir_all(config_root.join("bots").join("lead")).unwrap();
+        std::fs::create_dir_all(config_root.join("bots").join("worker")).unwrap();
+        std::fs::write(
+            config_root.join("bots").join("ea").join("contract.yaml"),
+            "id: ea\ndisplay_name: Executive Assistant\nenvelope:\n  permission_ceiling: ask\nescalation_targets:\n  - lead\n",
+        )
+        .unwrap();
+        state
+            .core_db
+            .upsert_project(&orca_protocol::ProjectRecord {
+                id: "p1".into(),
+                name: "demo".into(),
+                root_path: dir.path().to_string_lossy().into_owned(),
+                config: orca_protocol::ProjectConfig::default(),
+                updated_at: 1,
+            })
+            .unwrap();
+        state
+            .core_db
+            .enqueue_work_item(&EnqueueWorkItemInput {
+                id: "wi-c1".into(),
+                app_id: "app-a".into(),
+                app_kind: AppKind::Service,
+                owner_bot: BotId::Ea,
+                dedupe_key: "c:1".into(),
+                title: "Consult test".into(),
+                priority: 1,
+                payload: json!({ "project_id": "p1" }),
+                now_ms: 1_000,
+                lane: WorkLane::Ops,
+                campaign_id: None,
+                wave_id: None,
+                track: None,
+            })
+            .unwrap();
+
+        let runner = ConsultFakeRunner {
+            calls: std::sync::Mutex::new(Vec::new()),
+            reply: "Use connection pool size 16 ```nested```".into(),
+        };
+
+        // 1. Missing _turn_token -> rejected fail-closed.
+        let err_missing = handle_bot_consult_with_runner(
+            &state,
+            &runner,
+            &json!({ "work_item_id": "wi-c1", "caller_bot": "ea", "target_bot": "lead", "question": "pool?" }),
+            &config_root,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err_missing.0, -32003);
+
+        // 2. Forged hop_depth downgrade: hop-2 token presented with _hop_depth=0 -> rejected!
+        let hop2_tok =
+            crate::dispatch_mcp::compute_turn_token(&state.hmac_secret, "wi-c1", "ea", 2);
+        let err_downgrade = handle_bot_consult_with_runner(
+            &state,
+            &runner,
+            &json!({
+                "work_item_id": "wi-c1",
+                "caller_bot": "ea",
+                "target_bot": "lead",
+                "question": "pool?",
+                "_turn_token": hop2_tok,
+                "_turn_work_item_id": "wi-c1",
+                "_turn_bot_id": "ea",
+                "_hop_depth": 0
+            }),
+            &config_root,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err_downgrade.0, -32003);
+
+        // 3. Legitimate hop_depth == 2 -> exceeds MAX_CONSULT_HOP_DEPTH (2) -> rejected!
+        let err_hop = handle_bot_consult_with_runner(
+            &state,
+            &runner,
+            &json!({
+                "work_item_id": "wi-c1",
+                "caller_bot": "ea",
+                "target_bot": "lead",
+                "question": "pool?",
+                "_turn_token": hop2_tok,
+                "_turn_work_item_id": "wi-c1",
+                "_turn_bot_id": "ea",
+                "_hop_depth": 2
+            }),
+            &config_root,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err_hop.0, -32003);
+
+        // 4b. Non-executing (Queued) work item -> rejected fail-closed so stale tokens cannot replay!
+        let tok0 = crate::dispatch_mcp::compute_turn_token(&state.hmac_secret, "wi-c1", "ea", 0);
+        let err_not_exec = handle_bot_consult_with_runner(
+            &state,
+            &runner,
+            &json!({
+                "work_item_id": "wi-c1",
+                "caller_bot": "ea",
+                "target_bot": "lead",
+                "question": "pool size?",
+                "_turn_token": tok0,
+                "_turn_work_item_id": "wi-c1",
+                "_turn_bot_id": "ea",
+                "_hop_depth": 0
+            }),
+            &config_root,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err_not_exec.0, -32003);
+        // Reset consult count for wi-c1 and move it to Executing for active-turn checks.
+        state.consult_counts.lock().await.remove("wi-c1");
+        state
+            .core_db
+            .claim_next_work_item("exec", Some(BotId::Ea), 60_000, 1_100)
+            .unwrap()
+            .unwrap();
+        state
+            .core_db
+            .transition_work_item(&TransitionWorkItemArgs {
+                work_item_id: "wi-c1".into(),
+                next_state: WorkItemState::Executing,
+                lease_owner: Some("exec".into()),
+                renew_lease_ttl_ms: Some(60_000),
+                last_error: None,
+                eval_digest: None,
+                critic_digest: None,
+                gate_digest: None,
+                pack_digest: None,
+                now_ms: 1_200,
+            })
+            .unwrap();
+
+        // 4. Escalation target outside ea contract (`worker` not in `[lead]`) -> rejected!
+        let err_target = handle_bot_consult_with_runner(
+            &state,
+            &runner,
+            &json!({
+                "work_item_id": "wi-c1",
+                "caller_bot": "ea",
+                "target_bot": "worker",
+                "question": "schema?",
+                "_turn_token": tok0,
+                "_turn_work_item_id": "wi-c1",
+                "_turn_bot_id": "ea",
+                "_hop_depth": 0
+            }),
+            &config_root,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err_target.0, -32003);
+
+        // 5. Valid consult #1 -> runs read-only with hop_depth=1 and fences output!
+        let ok1 = handle_bot_consult_with_runner(
+            &state,
+            &runner,
+            &json!({
+                "work_item_id": "wi-c1",
+                "caller_bot": "ea",
+                "target_bot": "lead",
+                "question": "pool size?",
+                "_turn_token": tok0,
+                "_turn_work_item_id": "wi-c1",
+                "_turn_bot_id": "ea",
+                "_hop_depth": 0
+            }),
+            &config_root,
+        )
+        .await
+        .unwrap();
+        assert_eq!(ok1["cached"], false);
+        assert_eq!(ok1["hop_depth"], 1);
+        let fenced = ok1["answer_fenced"].as_str().unwrap();
+        assert!(fenced.starts_with("````untrusted-peer-consult\n"));
+        {
+            let calls = runner.calls.lock().unwrap();
+            assert_eq!(calls.len(), 1);
+            assert!(calls[0].is_critic, "consult must run read-only");
+            assert_eq!(calls[0].permission_mode, PermissionMode::Ask);
+            assert_eq!(calls[0].hop_depth, 1);
+        }
+
+        // 6. Identical consult #2 -> served from result_cache without spawning runner again!
+        let ok2 = handle_bot_consult_with_runner(
+            &state,
+            &runner,
+            &json!({
+                "work_item_id": "wi-c1",
+                "caller_bot": "ea",
+                "target_bot": "lead",
+                "question": "pool size?",
+                "_turn_token": tok0,
+                "_turn_work_item_id": "wi-c1",
+                "_turn_bot_id": "ea",
+                "_hop_depth": 0
+            }),
+            &config_root,
+        )
+        .await
+        .unwrap();
+        assert_eq!(ok2["cached"], true);
+        assert_eq!(runner.calls.lock().unwrap().len(), 1);
+
+        // 7. Consult #3 succeeds, consult #4 hits MAX_CONSULTS_PER_WORK_ITEM (3)!
+        let _ok3 = handle_bot_consult_with_runner(
+            &state,
+            &runner,
+            &json!({
+                "work_item_id": "wi-c1",
+                "caller_bot": "ea",
+                "target_bot": "lead",
+                "question": "timeout?",
+                "_turn_token": tok0,
+                "_turn_work_item_id": "wi-c1",
+                "_turn_bot_id": "ea",
+                "_hop_depth": 0
+            }),
+            &config_root,
+        )
+        .await
+        .unwrap();
+        let err_cap = handle_bot_consult_with_runner(
+            &state,
+            &runner,
+            &json!({
+                "work_item_id": "wi-c1",
+                "caller_bot": "ea",
+                "target_bot": "lead",
+                "question": "fourth question?",
+                "_turn_token": tok0,
+                "_turn_work_item_id": "wi-c1",
+                "_turn_bot_id": "ea",
+                "_hop_depth": 0
+            }),
+            &config_root,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err_cap.0, -32003);
+    }
+
+    #[tokio::test]
+    async fn verdict_batch_approve_only_approves_clean_tier_bc_green_gates() {
+        let dir = tempdir().unwrap();
+        let state = test_state(dir.path());
+        let config_root = dir.path().join("config");
+        let runs_root = dir.path().join("runs");
+        let evals_root = dir.path().join("evals");
+
+        // Configure app-a as Tier A, app-b as Tier B (app-c defaults to Tier C).
+        for (app, tier) in [("app-a", "A"), ("app-b", "B")] {
+            state
+                .core_db
+                .upsert_project(&orca_protocol::ProjectRecord {
+                    id: app.into(),
+                    name: app.into(),
+                    root_path: dir.path().to_string_lossy().into_owned(),
+                    config: orca_protocol::ProjectConfig::default(),
+                    updated_at: 1_000,
+                })
+                .unwrap();
+            state
+                .core_db
+                .upsert_project_state_card(
+                    &ProjectStateCardRecord {
+                        project_id: app.into(),
+                        status: "active".into(),
+                        zone: "ergodic_sandbox".into(),
+                        blocker_waiting_on: None,
+                        next_action: None,
+                        evidence_status: "verified".into(),
+                        follow_up_date: None,
+                        owner_note: None,
+                        owner_note_locked: false,
+                        updated_at: 1_000,
+                        app_tier: tier.into(),
+                        active_epoch_sha: None,
+                    },
+                    true,
+                )
+                .unwrap();
+        }
+
+        let seed_case = |wi_id: &str,
+                         gate_id: &str,
+                         app_id: &str,
+                         evidence_status: &str,
+                         doubtful: u32,
+                         risk: Option<&str>| {
+            state
+                .core_db
+                .enqueue_work_item(&EnqueueWorkItemInput {
+                    id: wi_id.into(),
+                    app_id: app_id.into(),
+                    app_kind: AppKind::Service,
+                    owner_bot: BotId::Worker,
+                    dedupe_key: format!("batch:{wi_id}"),
+                    title: format!("Task {wi_id}"),
+                    priority: 1,
+                    payload: json!({}),
+                    now_ms: 1_000,
+                    lane: WorkLane::Ops,
+                    campaign_id: None,
+                    wave_id: None,
+                    track: None,
+                })
+                .unwrap();
+            let eval = EvalReport {
+                work_item_id: wi_id.into(),
+                passed: true,
+                checks: vec![EvalCheck {
+                    name: "build".into(),
+                    passed: true,
+                    detail: None,
+                    duration_ms: 10,
+                    evidence_status: evidence_status.into(),
+                }],
+                summary: "ok".into(),
+                created_at: 1_000,
+                evidence_status: evidence_status.into(),
+            };
+            let critic = CriticReport {
+                work_item_id: wi_id.into(),
+                writer_session_id: "w-1".into(),
+                critic_session_id: "c-1".into(),
+                claims: vec![ClaimCheck {
+                    claim: "clean".into(),
+                    verdict: if doubtful > 0 {
+                        ClaimVerdict::Doubtful
+                    } else {
+                        ClaimVerdict::Pass
+                    },
+                    evidence: None,
+                }],
+                wrong_count: 0,
+                doubtful_count: doubtful,
+                summary: "ok".into(),
+                created_at: 1_000,
+            };
+            let gate = DecisionGate {
+                id: gate_id.into(),
+                work_item_id: wi_id.into(),
+                app_id: app_id.into(),
+                owner_bot: BotId::Worker,
+                title: format!("Gate {gate_id}"),
+                summary: DecisionSummary {
+                    headline: "h".into(),
+                    recommendation: "Approve".into(),
+                    rationale: "clean".into(),
+                    risks: risk.map(|r| vec![r.into()]).unwrap_or_default(),
+                    likely_failure_point: risk.map(ToOwned::to_owned),
+                    strongest_counter_argument: None,
+                },
+                options: vec![DecisionOption {
+                    id: "approve".into(),
+                    label: "Approve".into(),
+                    description: "".into(),
+                    recommended: true,
+                }],
+                evidence: vec![],
+                verdict: None,
+                created_at: 1_000,
+                updated_at: 1_000,
+            };
+            let eval_d = write_run_artifact_atomic(
+                &runs_root,
+                wi_id,
+                "eval_report.json",
+                &serde_json::to_vec(&eval).unwrap(),
+            )
+            .unwrap();
+            let critic_d = write_run_artifact_atomic(
+                &runs_root,
+                wi_id,
+                "critic_report.json",
+                &serde_json::to_vec(&critic).unwrap(),
+            )
+            .unwrap();
+            let pack_d =
+                write_run_artifact_atomic(&runs_root, wi_id, "review.html", b"<html>ok</html>")
+                    .unwrap();
+            let gate_d = write_run_artifact_atomic(
+                &runs_root,
+                wi_id,
+                "decision-gate.json",
+                &serde_json::to_vec(&gate).unwrap(),
+            )
+            .unwrap();
+            state.core_db.upsert_decision_gate(&gate).unwrap();
+            state
+                .core_db
+                .claim_next_work_item("exec", None, 60_000, 1_100)
+                .unwrap();
+            for st in [
+                WorkItemState::Executing,
+                WorkItemState::EvalRunning,
+                WorkItemState::CriticReview,
+                WorkItemState::ReviewReady,
+            ] {
+                state
+                    .core_db
+                    .transition_work_item(&TransitionWorkItemArgs {
+                        work_item_id: wi_id.into(),
+                        next_state: st,
+                        lease_owner: Some("exec".into()),
+                        renew_lease_ttl_ms: Some(60_000),
+                        last_error: None,
+                        eval_digest: Some(eval_d.clone()),
+                        critic_digest: Some(critic_d.clone()),
+                        gate_digest: Some(gate_d.clone()),
+                        pack_digest: Some(pack_d.clone()),
+                        now_ms: 1_200,
+                    })
+                    .unwrap();
+            }
+        };
+
+        seed_case("wi-b1", "gate-tier-c-clean", "app-c", "verified", 0, None);
+        seed_case("wi-b2", "gate-tier-b-clean", "app-b", "verified", 0, None);
+        seed_case("wi-b3", "gate-tier-a", "app-a", "verified", 0, None);
+        seed_case("wi-b4", "gate-tier-c-doubtful", "app-c", "verified", 1, None);
+        seed_case("wi-b5", "gate-tier-c-unverified", "app-c", "not_verified", 0, None);
+        seed_case("wi-b6", "gate-wi-b6-circuit", "app-c", "verified", 0, None);
+
+        // 1. Dry-run preview must identify ONLY the 2 clean Tier B/C gates without mutating.
+        let preview = try_handle_work_with_roots(
+            &state,
+            "verdict.batch_approve",
+            json!({ "dry_run": true }),
+            &config_root,
+            &runs_root,
+            &evals_root,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let elig_ids: Vec<&str> = preview["eligible"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v["gate_id"].as_str())
+            .collect();
+        assert_eq!(elig_ids.len(), 2);
+        assert!(elig_ids.contains(&"gate-tier-c-clean"));
+        assert!(elig_ids.contains(&"gate-tier-b-clean"));
+        assert_eq!(preview["skipped"].as_array().unwrap().len(), 4);
+        assert!(preview["approved"].as_array().unwrap().is_empty());
+
+        // 2. Live execution approves ONLY those 2 and leaves Tier A / doubtful / unverified / circuit untouched!
+        let exec_res = try_handle_work_with_roots(
+            &state,
+            "verdict.batch_approve",
+            json!({ "dry_run": false }),
+            &config_root,
+            &runs_root,
+            &evals_root,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let approved: Vec<&str> = exec_res["approved"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert_eq!(approved.len(), 2);
+        assert!(approved.contains(&"gate-tier-c-clean"));
+        assert!(approved.contains(&"gate-tier-b-clean"));
+        assert_eq!(
+            state.core_db.get_work_item("wi-b1").unwrap().unwrap().state,
+            WorkItemState::Distilled
+        );
+        assert_eq!(
+            state.core_db.get_work_item("wi-b2").unwrap().unwrap().state,
+            WorkItemState::Distilled
+        );
+        for skipped_wi in ["wi-b3", "wi-b4", "wi-b5", "wi-b6"] {
+            assert_eq!(
+                state.core_db.get_work_item(skipped_wi).unwrap().unwrap().state,
+                WorkItemState::ReviewReady,
+                "{skipped_wi} must NOT be batch-approved"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn skill_search_load_and_verdict_attribution_roundtrip() {
+        let dir = tempdir().unwrap();
+        let state = test_state(dir.path());
+        let config_root = dir.path().join("config");
+        let runs_root = dir.path().join("runs");
+        let evals_root = dir.path().join("evals");
+
+        let skill_dir = config_root.join("skills").join("stacks").join("vue").join("vue-pinia");
+        std::fs::create_dir_all(&skill_dir).unwrap();
+        std::fs::write(
+            skill_dir.join("SKILL.md"),
+            "---\nname: Vue Pinia Guide\ndescription: Safe reactive Pinia stores\ntraits: [vue]\nbot_roles: [app]\n---\n# Playbook\nUse storeToRefs.\n",
+        )
+        .unwrap();
+
+        // 1. Search syncs & finds active skill via skills_fts.
+        let found = try_handle_work_with_roots(
+            &state,
+            "skill.search",
+            json!({ "query": "Pinia reactive", "bot_role": "app" }),
+            &config_root,
+            &runs_root,
+            &evals_root,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(found["skills"].as_array().unwrap().len(), 1);
+        assert_eq!(found["skills"][0]["id"], "vue-pinia");
+
+        // 2. Seed a review-ready gate and invoke skill.load -> increments invoked_count.
+        seed_review_ready_item(&state, &runs_root, "wi-sk-1", "gate-sk-1");
+        let loaded = try_handle_work_with_roots(
+            &state,
+            "skill.load",
+            json!({ "skill_id": "vue-pinia", "work_item_id": "wi-sk-1", "bot_id": "app" }),
+            &config_root,
+            &runs_root,
+            &evals_root,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(loaded["body_fenced"].as_str().unwrap().contains("Use storeToRefs."));
+        assert_eq!(state.core_db.get_skill("vue-pinia").unwrap().unwrap().invoked_count, 1);
+
+        // 3. Approving gate attributes `helped` to the invoked skill!
+        try_handle_work_with_roots(
+            &state,
+            "verdict.submit",
+            json!({ "gate_id": "gate-sk-1", "decision": "approve", "pinned_comments": [] }),
+            &config_root,
+            &runs_root,
+            &evals_root,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(state.core_db.get_skill("vue-pinia").unwrap().unwrap().helped_count, 1);
+
+        // 4. Retiring skill blocks default worker skill.load!
+        try_handle_work_with_roots(
+            &state,
+            "skill.set_status",
+            json!({ "skill_id": "vue-pinia", "status": "retired", "manual_override": true }),
+            &config_root,
+            &runs_root,
+            &evals_root,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let retired_err = try_handle_work_with_roots(
+            &state,
+            "skill.load",
+            json!({ "skill_id": "vue-pinia" }),
+            &config_root,
+            &runs_root,
+            &evals_root,
+        )
+        .await
+        .unwrap()
+        .unwrap_err();
+        assert_eq!(retired_err.0, -32003);
+    }
+
+    #[tokio::test]
+    async fn work_item_overrule_enforces_cos_authority_and_blocks_critic_bypass() {
+        let dir = tempdir().unwrap();
+        let state = test_state(dir.path());
+        let config_root = dir.path().join("config");
+        let runs_root = dir.path().join("runs");
+        let evals_root = dir.path().join("evals");
+
+        state
+            .core_db
+            .enqueue_work_item(&EnqueueWorkItemInput {
+                id: "wi-ov-1".into(),
+                app_id: "app-a".into(),
+                app_kind: AppKind::Service,
+                owner_bot: BotId::Worker,
+                dedupe_key: "ov:1".into(),
+                title: "Stuck worker task".into(),
+                priority: 1,
+                payload: json!({ "prompt": "old" }),
+                now_ms: 1_000,
+                lane: WorkLane::Ops,
+                campaign_id: None,
+                wave_id: None,
+                track: None,
+            })
+            .unwrap();
+        state
+            .core_db
+            .claim_next_work_item("exec", Some(BotId::Worker), 60_000, 1_100)
+            .unwrap();
+        state
+            .core_db
+            .transition_work_item(&TransitionWorkItemArgs {
+                work_item_id: "wi-ov-1".into(),
+                next_state: WorkItemState::Executing,
+                lease_owner: Some("exec".into()),
+                renew_lease_ttl_ms: Some(60_000),
+                last_error: None,
+                eval_digest: None,
+                critic_digest: None,
+                gate_digest: None,
+                pack_digest: None,
+                now_ms: 1_200,
+            })
+            .unwrap();
+
+        // 1. Non-cos bot (`app`) is rejected fail-closed.
+        let app_tok = crate::dispatch_mcp::compute_turn_token(&state.hmac_secret, "wi-ov-1", "app", 0);
+        let err_non_cos = try_handle_work_with_roots(
+            &state,
+            "work_item.overrule",
+            json!({
+                "target_work_item_id": "wi-ov-1",
+                "action": "rescope",
+                "reason": "self-override attempt",
+                "_turn_token": app_tok,
+                "_turn_work_item_id": "wi-ov-1",
+                "_turn_bot_id": "app"
+            }),
+            &config_root,
+            &runs_root,
+            &evals_root,
+        )
+        .await
+        .unwrap()
+        .unwrap_err();
+        assert_eq!(err_non_cos.0, -32003);
+
+        // 2. Team Lead (`cos`) CAN rescope with new skills, profile, and require_critic.
+        let cos_tok = crate::dispatch_mcp::compute_turn_token(&state.hmac_secret, "wi-cos-lead", "cos", 0);
+        let rescoped = try_handle_work_with_roots(
+            &state,
+            "work_item.overrule",
+            json!({
+                "target_work_item_id": "wi-ov-1",
+                "action": "rescope",
+                "reason": "narrow scope to read-only first",
+                "new_prompt": "Inspect schema only",
+                "assigned_skills": ["etl-review-pack"],
+                "role_profile": "readonly-diag",
+                "require_critic": true,
+                "_turn_token": cos_tok,
+                "_turn_work_item_id": "wi-cos-lead",
+                "_turn_bot_id": "cos"
+            }),
+            &config_root,
+            &runs_root,
+            &evals_root,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(rescoped["state"], "queued");
+        assert_eq!(rescoped["payload"]["role_profile"], "readonly-diag");
+        assert_eq!(rescoped["payload"]["require_critic"], true);
+
+        // 3. Even `cos` CANNOT overrule a work_item that has critic_wrong_count > 0!
+        state
+            .core_db
+            .record_work_item_critic_outcome("wi-ov-1", 2, 0, 1_300)
+            .unwrap();
+        let err_critic = try_handle_work_with_roots(
+            &state,
+            "work_item.overrule",
+            json!({
+                "target_work_item_id": "wi-ov-1",
+                "action": "cancel",
+                "reason": "try to hide critic wrong_count",
+                "_turn_token": cos_tok,
+                "_turn_work_item_id": "wi-cos-lead",
+                "_turn_bot_id": "cos"
+            }),
+            &config_root,
+            &runs_root,
+            &evals_root,
+        )
+        .await
+        .unwrap()
+        .unwrap_err();
+        assert_eq!(err_critic.0, -32003);
+    }
+
+    #[tokio::test]
+    async fn ea_cleanup_bot_worktrees_removes_clean_and_skips_dirty() {
+        let dir = tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        orca_workspace::git_ops::run_git(&repo, &["init", "-b", "main"]).unwrap();
+        orca_workspace::git_ops::run_git(&repo, &["config", "user.email", "test@orca.local"]).unwrap();
+        orca_workspace::git_ops::run_git(&repo, &["config", "user.name", "Orca Test"]).unwrap();
+        std::fs::write(repo.join("README.md"), "# demo\n").unwrap();
+        orca_workspace::git_ops::run_git(&repo, &["add", "README.md"]).unwrap();
+        orca_workspace::git_ops::run_git(&repo, &["commit", "-m", "init"]).unwrap();
+
+        let clean_wt = dir.path().join("wt-clean");
+        let dirty_wt = dir.path().join("wt-dirty");
+        orca_workspace::git_ops::add_worktree(&repo, &clean_wt, "bot/app/clean-1", None).unwrap();
+        orca_workspace::git_ops::add_worktree(&repo, &dirty_wt, "bot/app/dirty-1", None).unwrap();
+        std::fs::write(dirty_wt.join("uncommitted.txt"), "keep me\n").unwrap();
+
+        let state = test_state(dir.path());
+        state
+            .core_db
+            .upsert_project(&orca_protocol::ProjectRecord {
+                id: "p-ea".into(),
+                name: "demo".into(),
+                root_path: repo.to_string_lossy().into_owned(),
+                config: orca_protocol::ProjectConfig::default(),
+                updated_at: 1,
+            })
+            .unwrap();
+        for (id, path, branch) in [
+            ("wt-bot-clean", &clean_wt, "bot/app/clean-1"),
+            ("wt-bot-dirty", &dirty_wt, "bot/app/dirty-1"),
+        ] {
+            state
+                .core_db
+                .upsert_worktree(&orca_protocol::WorktreeRecord {
+                    id: id.into(),
+                    project_id: "p-ea".into(),
+                    kind: orca_protocol::WorktreeKind::GitWorktree,
+                    path: path.to_string_lossy().into_owned(),
+                    branch: Some(branch.into()),
+                    members: vec![],
+                    archived_at: None,
+                    created_at: 1, // old
+                })
+                .unwrap();
+        }
+
+        let config_root = dir.path().join("config");
+        let runs_root = dir.path().join("runs");
+        let evals_root = dir.path().join("evals");
+
+        // Dry run identifies clean_wt and skips dirty_wt without deleting either.
+        let dry = try_handle_work_with_roots(
+            &state,
+            "worktree.cleanup_bot_worktrees",
+            json!({ "dry_run": true, "min_age_hours": 1 }),
+            &config_root,
+            &runs_root,
+            &evals_root,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(dry["candidates"].as_array().unwrap().len(), 1);
+        assert_eq!(dry["candidates"][0]["worktree_id"], "wt-bot-clean");
+        assert_eq!(dry["skipped"].as_array().unwrap().len(), 1);
+        assert!(clean_wt.exists());
+        assert!(dirty_wt.exists());
+
+        // Live cleanup removes clean_wt & archives record, while strictly preserving dirty_wt!
+        let live = try_handle_work_with_roots(
+            &state,
+            "worktree.cleanup_bot_worktrees",
+            json!({ "dry_run": false, "min_age_hours": 1 }),
+            &config_root,
+            &runs_root,
+            &evals_root,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(live["cleaned"].as_array().unwrap().len(), 1);
+        assert_eq!(live["cleaned"][0], "wt-bot-clean");
+        assert!(!clean_wt.exists());
+        assert!(dirty_wt.exists(), "dirty bot worktree must NEVER be deleted!");
+        assert!(state
+            .core_db
+            .get_worktree("wt-bot-clean")
+            .unwrap()
+            .unwrap()
+            .archived_at
+            .is_some());
+
+        let _ = orca_workspace::git_ops::remove_worktree(&repo, &dirty_wt, true);
+    }
+
+    #[tokio::test]
+    async fn overrule_rejects_unauthenticated_override_and_preserves_other_locks() {
+        let dir = tempdir().unwrap();
+        let state = test_state(dir.path());
+        let config_root = dir.path().join("config");
+        let runs_root = dir.path().join("runs");
+        let evals_root = dir.path().join("evals");
+
+        for (id, dedupe) in [("wi-ov-a", "k-ov-a"), ("wi-ov-b", "k-ov-b")] {
+            state
+                .core_db
+                .enqueue_work_item(&EnqueueWorkItemInput {
+                    id: id.into(),
+                    app_id: "billing-api".into(),
+                    app_kind: AppKind::Service,
+                    owner_bot: BotId::Worker,
+                    dedupe_key: dedupe.into(),
+                    title: format!("Task {id}"),
+                    priority: 1,
+                    payload: json!({ "prompt": "Do work." }),
+                    now_ms: 1_000,
+                    lane: WorkLane::Campaign,
+                    campaign_id: None,
+                    wave_id: None,
+                    track: None,
+                })
+                .unwrap();
+        }
+        // Claim item A, move to Executing, and pause via pending_question (releasing its app lock).
+        let claimed = state
+            .core_db
+            .claim_next_work_item("exec-a", None, 60_000, 1_150)
+            .unwrap()
+            .expect("claim wi-ov-a");
+        assert_eq!(claimed.id, "wi-ov-a");
+        state
+            .core_db
+            .transition_work_item(&TransitionWorkItemArgs {
+                work_item_id: "wi-ov-a".into(),
+                next_state: WorkItemState::Executing,
+                lease_owner: Some("exec-a".into()),
+                renew_lease_ttl_ms: Some(60_000),
+                last_error: None,
+                eval_digest: None,
+                critic_digest: None,
+                gate_digest: None,
+                pack_digest: None,
+                now_ms: 1_200,
+            })
+            .unwrap();
+        state
+            .core_db
+            .create_pending_question(&NewPendingQuestionInput {
+                id: "pq-ov-a".into(),
+                work_item_id: "wi-ov-a".into(),
+                owner_bot: BotId::Worker,
+                chat_id: None,
+                question: "Which schema?".into(),
+                options: vec![],
+                recommended_option: None,
+                created_at: 1_250,
+            })
+            .unwrap();
+        // Now item B holds the app lock on the same app while item A is paused.
+        assert!(state
+            .core_db
+            .acquire_app_lock("billing-api", "exec-b", "wi-ov-b", 60_000, 1_260)
+            .unwrap()
+            .is_some());
+
+        // 1. Unauthenticated human_override=true MUST fail closed (-32003).
+        let unauth = try_handle_work_with_roots(
+            &state,
+            "work_item.overrule",
+            json!({
+                "target_work_item_id": "wi-ov-a",
+                "action": "cancel",
+                "reason": "spoofed human override",
+                "human_override": true
+            }),
+            &config_root,
+            &runs_root,
+            &evals_root,
+        )
+        .await
+        .unwrap()
+        .unwrap_err();
+        assert_eq!(unauth.0, -32003);
+
+        // 2. Signed cos token CANNOT set require_critic=false.
+        let cos_tok = crate::dispatch_mcp::compute_turn_token(&state.hmac_secret, "wi-lead", "cos", 0);
+        let downgrade = try_handle_work_with_roots(
+            &state,
+            "work_item.overrule",
+            json!({
+                "target_work_item_id": "wi-ov-a",
+                "action": "rescope",
+                "reason": "skip critic",
+                "require_critic": false,
+                "_turn_token": cos_tok,
+                "_turn_work_item_id": "wi-lead",
+                "_turn_bot_id": "cos"
+            }),
+            &config_root,
+            &runs_root,
+            &evals_root,
+        )
+        .await
+        .unwrap()
+        .unwrap_err();
+        assert_eq!(downgrade.0, -32003);
+
+        // 3. Cancelling wi-ov-a dismisses its pending_question, preserves wi-ov-b's app_lock,
+        //    and persists `lead_overrule_cancel` in governance_events!
+        let cancelled = try_handle_work_with_roots(
+            &state,
+            "work_item.overrule",
+            json!({
+                "target_work_item_id": "wi-ov-a",
+                "action": "cancel",
+                "reason": "superseded",
+                "_turn_token": cos_tok,
+                "_turn_work_item_id": "wi-lead",
+                "_turn_bot_id": "cos"
+            }),
+            &config_root,
+            &runs_root,
+            &evals_root,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(cancelled["state"], "failed");
+        assert_eq!(state.core_db.count_open_pending_questions().unwrap(), 0);
+        // Item B's lock must still be intact (acquiring as another owner must return None).
+        assert!(
+            state
+                .core_db
+                .acquire_app_lock("billing-api", "other-owner", "wi-other", 60_000, 1_300)
+                .unwrap()
+                .is_none(),
+            "cancelling wi-ov-a must NOT clobber wi-ov-b's app lock"
+        );
+        let events = state
+            .core_db
+            .list_governance_events(Some("lead_overrule_cancel"), 10)
+            .unwrap();
+        assert_eq!(events.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn circuit_breaker_gate_hydrates_pack_and_resolves_via_verdict_or_escape_hatch() {
+        let dir = tempdir().unwrap();
+        let state = test_state(dir.path());
+        let config_root = dir.path().join("config");
+        let runs_root = dir.path().join("runs");
+        let evals_root = dir.path().join("evals");
+
+        state
+            .core_db
+            .enqueue_work_item(&EnqueueWorkItemInput {
+                id: "wi-cb-1".into(),
+                app_id: "billing-api".into(),
+                app_kind: AppKind::Service,
+                owner_bot: BotId::Worker,
+                dedupe_key: "k-cb-1".into(),
+                title: "Tripped work item".into(),
+                priority: 1,
+                payload: json!({ "prompt": "Refactor." }),
+                now_ms: 1_000,
+                lane: WorkLane::Campaign,
+                campaign_id: None,
+                wave_id: None,
+                track: None,
+            })
+            .unwrap();
+        state
+            .core_db
+            .transition_work_item(&TransitionWorkItemArgs {
+                work_item_id: "wi-cb-1".into(),
+                next_state: WorkItemState::Failed,
+                lease_owner: None,
+                renew_lease_ttl_ms: None,
+                last_error: Some("circuit breaker thrashing".into()),
+                eval_digest: None,
+                critic_digest: None,
+                gate_digest: None,
+                pack_digest: None,
+                now_ms: 1_100,
+            })
+            .unwrap();
+        state
+            .core_db
+            .upsert_decision_gate(&orca_protocol::DecisionGate {
+                id: "gate-wi-cb-1-circuit".into(),
+                work_item_id: "wi-cb-1".into(),
+                app_id: "billing-api".into(),
+                owner_bot: BotId::Worker,
+                title: "Circuit breaker tripped: thrashing".into(),
+                summary: orca_protocol::DecisionSummary {
+                    headline: "Halted".into(),
+                    recommendation: "Escalate".into(),
+                    rationale: "Thrashing".into(),
+                    risks: vec!["thrash".into()],
+                    likely_failure_point: Some("thrash".into()),
+                    strongest_counter_argument: Some("use escape hatch".into()),
+                },
+                options: vec![orca_protocol::DecisionOption {
+                    id: "escape_hatch".into(),
+                    label: "Escape Hatch".into(),
+                    description: "Reset".into(),
+                    recommended: true,
+                }],
+                evidence: vec![],
+                verdict: None,
+                created_at: 1_100,
+                updated_at: 1_100,
+            })
+            .unwrap();
+
+        // review.get_pack must hydrate cleanly with html=null instead of failing -32003.
+        let pack = try_handle_work_with_roots(
+            &state,
+            "review.get_pack",
+            json!({ "gate_id": "gate-wi-cb-1-circuit" }),
+            &config_root,
+            &runs_root,
+            &evals_root,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(pack["gate"]["id"], "gate-wi-cb-1-circuit");
+        assert!(pack["html"].is_null());
+
+        // verdict.submit with selected_option_id=escape_hatch resolves gate AND resets item to queued!
+        let submitted = try_handle_work_with_roots(
+            &state,
+            "verdict.submit",
+            json!({
+                "gate_id": "gate-wi-cb-1-circuit",
+                "decision": "skip",
+                "selected_option_id": "escape_hatch",
+                "note": "Start fresh"
+            }),
+            &config_root,
+            &runs_root,
+            &evals_root,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(submitted["work_item"]["state"], "queued");
+        assert_eq!(
+            state.core_db.list_decision_gates(None, true, 10).unwrap().len(),
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn ea_cleanup_skips_bot_worktree_with_unmerged_commits() {
+        let dir = tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        orca_workspace::git_ops::run_git(&repo, &["init", "-b", "main"]).unwrap();
+        orca_workspace::git_ops::run_git(&repo, &["config", "user.email", "test@orca.local"]).unwrap();
+        orca_workspace::git_ops::run_git(&repo, &["config", "user.name", "Orca Test"]).unwrap();
+        std::fs::write(repo.join("README.md"), "# demo\n").unwrap();
+        orca_workspace::git_ops::run_git(&repo, &["add", "README.md"]).unwrap();
+        orca_workspace::git_ops::run_git(&repo, &["commit", "-m", "init"]).unwrap();
+
+        let unmerged_wt = dir.path().join("wt-unmerged");
+        orca_workspace::git_ops::add_worktree(&repo, &unmerged_wt, "bot/app/unmerged-1", None)
+            .unwrap();
+        std::fs::write(unmerged_wt.join("feature.txt"), "important bot commit\n").unwrap();
+        orca_workspace::git_ops::run_git(&unmerged_wt, &["add", "feature.txt"]).unwrap();
+        orca_workspace::git_ops::run_git(&unmerged_wt, &["commit", "-m", "bot work"]).unwrap();
+
+        let state = test_state(dir.path());
+        state
+            .core_db
+            .upsert_project(&orca_protocol::ProjectRecord {
+                id: "p-unmerged".into(),
+                name: "demo".into(),
+                root_path: repo.to_string_lossy().into_owned(),
+                config: orca_protocol::ProjectConfig::default(),
+                updated_at: 1,
+            })
+            .unwrap();
+        state
+            .core_db
+            .upsert_worktree(&orca_protocol::WorktreeRecord {
+                id: "wt-bot-unmerged".into(),
+                project_id: "p-unmerged".into(),
+                kind: orca_protocol::WorktreeKind::GitWorktree,
+                path: unmerged_wt.to_string_lossy().into_owned(),
+                branch: Some("bot/app/unmerged-1".into()),
+                members: vec![],
+                archived_at: None,
+                created_at: 1,
+            })
+            .unwrap();
+
+        let live = try_handle_work_with_roots(
+            &state,
+            "worktree.cleanup_bot_worktrees",
+            json!({ "dry_run": false, "min_age_hours": 1 }),
+            &dir.path().join("config"),
+            &dir.path().join("runs"),
+            &dir.path().join("evals"),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(live["cleaned"].as_array().unwrap().len(), 0);
+        assert!(unmerged_wt.exists(), "worktree with unmerged commits must NEVER be deleted!");
+        let reason = live["skipped"][0]["reason"].as_str().unwrap_or("");
+        assert!(reason.contains("unmerged commits"), "got reason: {reason}");
+
+        let _ = orca_workspace::git_ops::remove_worktree(&repo, &unmerged_wt, true);
     }
 }

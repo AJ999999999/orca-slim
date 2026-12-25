@@ -283,7 +283,7 @@ function SingleFileMergeView({
           {isRealFile && dirty && (
             <button
               className="primary"
-              style={{ height: 22, padding: '0 8px', fontSize: 11 }}
+              style={{ height: 22, padding: '0 var(--space-2)', fontSize: 'var(--text-2xs)' }}
               disabled={saving}
               onClick={() => void handleSave()}
               title="Save working tree file"

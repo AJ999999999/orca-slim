@@ -1,12 +1,11 @@
-id: triage
-name: Jira Triage
-role: Jira queue classification, duplicate/severity routing, and app-owner assignment
-watched_domains: [jira, intake, support-queue]
-app_kinds: [web, service, etl]
-max_concurrent_dispatches: 4
+id: ea
+name: Executive Assistant
+role: Workspace hygiene, stale worktree cleanup, decision briefing prep, and queue triage
+watched_domains: [hygiene, briefings, inbox, worktrees, triage]
+app_kinds: [web, service, etl, openshift]
+max_concurrent_dispatches: 2
 read_only_default: true
 auto_promote_min_clean_streak: 20
-# Tier-0 daily free first -> monthly auto -> paid SG backup
 model_policy:
   provider: copilot
   family: hy4flash

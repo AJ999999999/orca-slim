@@ -1,12 +1,11 @@
-id: cos
-name: Chief of Staff
-role: Cross-domain coordinator, daily brief synthesizer, and human DecisionGate router
-watched_domains: [orchestration, triage, releases, incidents]
-app_kinds: [web, service, etl]
+id: lead
+name: Team Lead
+role: Architect, DAG planner, worker dispatcher, overrule authority, and skill consolidator
+watched_domains: [architecture, orchestration, planning, skills, incidents]
+app_kinds: [web, service, etl, openshift]
 max_concurrent_dispatches: 2
 read_only_default: true
 auto_promote_min_clean_streak: 20
-# Low volume, highest leverage -> paid minimax-m4 drafter + daily-free deepseek critic
 model_policy:
   provider: copilot
   family: minimax

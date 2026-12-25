@@ -1,0 +1,365 @@
+#!/usr/bin/env node
+/**
+ * Orca Slim Automated Design-Token & Rendered Visual Audit
+ *
+ * 1. Verifies CSS stylesheets obey DESIGN.md tokens (no raw px font-size/border-radius/spacing).
+ * 2. Serves built `desktop/dist` on a local ephemeral port.
+ * 3. Drives headless Chrome/Edge via CDP (strictly hidden, never steals desktop focus).
+ * 4. Captures screenshots at Desktop (1440x900 dark/light), Compact Desktop (1024x768),
+ *    and Mobile (390x844 dark/light), plus optional workspace views (fleet, triage, memory).
+ * 5. Runs DOM geometry & layout invariants (zero horizontal overflow, zero console/page errors,
+ *    token presence, mobile bottom-rail adaptation).
+ */
+import http from 'node:http'
+import fs from 'node:fs'
+import path from 'node:path'
+import os from 'node:os'
+import { spawn } from 'node:child_process'
+import { fileURLToPath } from 'node:url'
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url))
+const REPO_ROOT = path.resolve(__dirname, '..')
+const DIST_DIR = path.join(REPO_ROOT, 'desktop', 'dist')
+const STYLES_DIR = path.join(REPO_ROOT, 'desktop', 'src')
+
+const args = process.argv.slice(2)
+const outIdx = args.indexOf('--out')
+const OUT_DIR =
+  outIdx >= 0 && args[outIdx + 1]
+    ? path.resolve(args[outIdx + 1])
+    : path.join(REPO_ROOT, 'artifacts', 'visual-check')
+
+const MIME = {
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'application/javascript; charset=utf-8',
+  '.mjs': 'application/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.png': 'image/png',
+  '.woff2': 'font/woff2',
+  '.woff': 'font/woff',
+  '.json': 'application/json; charset=utf-8',
+}
+
+function checkCssTokenCompliance() {
+  const cssFiles = [
+    path.join(STYLES_DIR, 'styles.css'),
+    path.join(STYLES_DIR, 'styles', 'harmony.css'),
+    path.join(STYLES_DIR, 'styles', 'acp.css'),
+    path.join(STYLES_DIR, 'styles', 'review.css'),
+  ]
+  const violations = []
+  for (const file of cssFiles) {
+    if (!fs.existsSync(file)) continue
+    const lines = fs.readFileSync(file, 'utf8').split(/\r?\n/)
+    lines.forEach((line, idx) => {
+      const trimmed = line.trim()
+      if (trimmed.startsWith('/*') || trimmed.startsWith('*') || trimmed.startsWith('--')) return
+      if (/font-size:\s*[0-9.]+(px|rem)\b/.test(trimmed)) {
+        violations.push(`${path.basename(file)}:${idx + 1} raw font-size -> ${trimmed}`)
+      }
+      if (/border-radius:\s*[0-9.]+(px|rem|%)\b/.test(trimmed)) {
+        violations.push(`${path.basename(file)}:${idx + 1} raw border-radius -> ${trimmed}`)
+      }
+      if (/(?:^|\s)(?:padding|margin|gap):\s*[0-9.]+px\b/.test(trimmed)) {
+        violations.push(`${path.basename(file)}:${idx + 1} raw spacing -> ${trimmed}`)
+      }
+    })
+  }
+  return violations
+}
+
+function findBrowserExecutable() {
+  const candidates = [
+    process.env.CHROME_PATH,
+    'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe',
+    'C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe',
+    'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe',
+    'C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe',
+    '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+    '/usr/bin/google-chrome',
+    '/usr/bin/chromium',
+    '/usr/bin/chromium-browser',
+  ].filter(Boolean)
+  for (const c of candidates) {
+    if (fs.existsSync(c)) return c
+  }
+  return null
+}
+
+function startStaticServer(rootDir) {
+  return new Promise((resolve, reject) => {
+    const server = http.createServer((req, res) => {
+      const urlPath = (req.url || '/').split('?')[0]
+      let rel = urlPath === '/' ? 'index.html' : urlPath.replace(/^\/+/, '')
+      let filePath = path.resolve(rootDir, rel)
+      if (!filePath.startsWith(rootDir)) {
+        res.writeHead(403)
+        res.end('Forbidden')
+        return
+      }
+      if (!fs.existsSync(filePath) || fs.statSync(filePath).isDirectory()) {
+        filePath = path.join(rootDir, 'index.html')
+      }
+      const ext = path.extname(filePath).toLowerCase()
+      res.writeHead(200, { 'Content-Type': MIME[ext] || 'application/octet-stream' })
+      fs.createReadStream(filePath).pipe(res)
+    })
+    server.on('error', reject)
+    server.listen(0, '127.0.0.1', () => {
+      const addr = server.address()
+      resolve({ server, url: `http://127.0.0.1:${addr.port}/` })
+    })
+  })
+}
+
+async function waitForCdpEndpoint(port, timeoutMs = 15000) {
+  const start = Date.now()
+  while (Date.now() - start < timeoutMs) {
+    try {
+      const res = await fetch(`http://127.0.0.1:${port}/json/list`)
+      if (res.ok) {
+        const list = await res.json()
+        const page = list.find((t) => t.type === 'page' && t.webSocketDebuggerUrl)
+        if (page) return page.webSocketDebuggerUrl
+      }
+    } catch {
+      // retry until ready
+    }
+    await new Promise((r) => setTimeout(r, 150))
+  }
+  throw new Error('Timed out waiting for headless browser CDP endpoint')
+}
+
+class CdpClient {
+  constructor(wsUrl) {
+    this.ws = new WebSocket(wsUrl)
+    this.nextId = 1
+    this.pending = new Map()
+    this.events = []
+    this.ready = new Promise((resolve, reject) => {
+      this.ws.addEventListener('open', resolve, { once: true })
+      this.ws.addEventListener('error', reject, { once: true })
+    })
+    this.ws.addEventListener('message', (ev) => {
+      const msg = JSON.parse(String(ev.data))
+      if (msg.id && this.pending.has(msg.id)) {
+        const { resolve, reject } = this.pending.get(msg.id)
+        this.pending.delete(msg.id)
+        if (msg.error) reject(new Error(msg.error.message || JSON.stringify(msg.error)))
+        else resolve(msg.result)
+      } else if (msg.method) {
+        this.events.push(msg)
+      }
+    })
+  }
+  async send(method, params = {}) {
+    await this.ready
+    const id = this.nextId++
+    return new Promise((resolve, reject) => {
+      this.pending.set(id, { resolve, reject })
+      this.ws.send(JSON.stringify({ id, method, params }))
+    })
+  }
+  close() {
+    try {
+      this.ws.close()
+    } catch {
+      // ignore
+    }
+  }
+}
+
+async function captureScenario(cdp, url, scenario) {
+  await cdp.send('Emulation.setDeviceMetricsOverride', {
+    width: scenario.width,
+    height: scenario.height,
+    deviceScaleFactor: scenario.scale ?? 1,
+    mobile: Boolean(scenario.mobile),
+  })
+  const layoutState = {
+    activeWorkspace: scenario.workspace || 'build',
+    triageTab: 'gates',
+    memoryTab: scenario.memoryTab || 'skills',
+    fleetOverviewTab: 'bots',
+    sidebarOpen: scenario.sidebarOpen ?? !scenario.mobile,
+    buildInspectorOpen: Boolean(scenario.inspectorOpen),
+    buildInspectorTab: 'diff',
+    terminalDockOpen: false,
+    terminalDockMaximized: false,
+    theme: scenario.theme || 'dark',
+  }
+  await cdp.send('Page.navigate', { url })
+  await new Promise((r) => setTimeout(r, 700))
+
+  // Seed persisted layout & theme, then reload so React mounts cleanly in the target state.
+  await cdp.send('Runtime.evaluate', {
+    expression: `
+      localStorage.setItem('orca.workbench.layout.v2', ${JSON.stringify(JSON.stringify(layoutState))});
+      document.documentElement.classList.toggle('dark', ${scenario.theme === 'dark'});
+      document.documentElement.classList.toggle('light', ${scenario.theme === 'light'});
+    `,
+  })
+  cdp.events = []
+  await cdp.send('Page.reload', { ignoreCache: true })
+  await new Promise((r) => setTimeout(r, 1200))
+
+  const evalRes = await cdp.send('Runtime.evaluate', {
+    returnByValue: true,
+    expression: `(() => {
+      const rootStyle = getComputedStyle(document.documentElement);
+      const tokensOk = ['--space-1','--space-4','--space-8','--radius-sm','--radius-lg','--text-sm','--control-h-md']
+        .every((k) => rootStyle.getPropertyValue(k).trim().length > 0);
+      const docOverflow = document.documentElement.scrollWidth - window.innerWidth;
+      const bodyOverflow = document.body.scrollWidth - window.innerWidth;
+      const topbar = document.querySelector('[data-testid="workbench-topbar"]')?.getBoundingClientRect();
+      const rail = document.querySelector('[data-testid="workbench-rail"]')?.getBoundingClientRect();
+      const shell = document.querySelector('[data-testid="workbench-shell"]')?.getBoundingClientRect();
+      const railBtns = Array.from(document.querySelectorAll('.wb-rail-btn')).map(el => {
+        const r = el.getBoundingClientRect();
+        return { w: Math.round(r.width), h: Math.round(r.height) };
+      });
+      const clipped = [];
+      for (const el of document.querySelectorAll('button, .pane-tab, .topbar-context-pill')) {
+        const r = el.getBoundingClientRect();
+        if (r.width > 0 && r.height > 0 && r.right > window.innerWidth + 2) {
+          clipped.push((el.textContent || el.getAttribute('aria-label') || el.className).trim().slice(0, 40));
+        }
+      }
+      return {
+        innerWidth: window.innerWidth,
+        innerHeight: window.innerHeight,
+        tokensOk,
+        docOverflow,
+        bodyOverflow,
+        shell: shell ? { w: Math.round(shell.width), h: Math.round(shell.height) } : null,
+        topbar: topbar ? { w: Math.round(topbar.width), h: Math.round(topbar.height) } : null,
+        rail: rail ? { x: Math.round(rail.x), y: Math.round(rail.y), w: Math.round(rail.width), h: Math.round(rail.height) } : null,
+        railBtnSize: railBtns[0] || null,
+        clippedRight: clipped.slice(0, 8),
+      };
+    })()`,
+  })
+  const metrics = evalRes.result.value
+  const pageErrors = cdp.events
+    .filter((e) => e.method === 'Runtime.exceptionThrown')
+    .map((e) => e.params?.exceptionDetails?.text || 'exception')
+
+  const shot = await cdp.send('Page.captureScreenshot', { format: 'png' })
+  const outPath = path.join(OUT_DIR, `${scenario.name}.png`)
+  fs.writeFileSync(outPath, Buffer.from(shot.data, 'base64'))
+
+  const issues = []
+  if (!metrics.tokensOk) issues.push('missing required CSS design tokens on :root')
+  if (metrics.docOverflow > 1 || metrics.bodyOverflow > 1) {
+    issues.push(`horizontal overflow detected (doc=${metrics.docOverflow}px, body=${metrics.bodyOverflow}px)`)
+  }
+  if (!metrics.topbar || metrics.topbar.h < 28) issues.push('topbar missing or collapsed')
+  if (!metrics.rail || metrics.rail.w === 0 || metrics.rail.h === 0) issues.push('activity rail missing')
+  if (scenario.mobile && metrics.rail && metrics.rail.y < scenario.height - 80) {
+    issues.push(`mobile rail should dock at bottom, got y=${metrics.rail.y}`)
+  }
+  if (metrics.clippedRight.length > 0) {
+    issues.push(`elements clipped past right viewport edge: ${metrics.clippedRight.join(', ')}`)
+  }
+  if (pageErrors.length > 0) {
+    issues.push(`uncaught page errors: ${pageErrors.join('; ')}`)
+  }
+
+  return { name: scenario.name, outPath, metrics, issues }
+}
+
+async function main() {
+  const tokenViolations = checkCssTokenCompliance()
+  if (tokenViolations.length > 0) {
+    console.error('CSS Token Compliance Violations:')
+    for (const v of tokenViolations) console.error('  -', v)
+    process.exitCode = 1
+    return
+  }
+  console.log('✓ CSS token compliance passed (0 raw font-size/border-radius/spacing violations)')
+
+  if (args.includes('--tokens-only')) return
+
+  if (!fs.existsSync(path.join(DIST_DIR, 'index.html'))) {
+    console.error(`Built app not found at ${DIST_DIR}. Run: npm --prefix desktop run build`)
+    process.exitCode = 1
+    return
+  }
+
+  const browserPath = findBrowserExecutable()
+  if (!browserPath) {
+    console.error('No Chromium/Chrome/Edge executable found. Set CHROME_PATH.')
+    process.exitCode = 1
+    return
+  }
+
+  fs.mkdirSync(OUT_DIR, { recursive: true })
+  const { server, url } = await startStaticServer(DIST_DIR)
+  const debugPort = 19222 + Math.floor(Math.random() * 1000)
+  const userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'orca-visual-check-'))
+
+  const browser = spawn(
+    browserPath,
+    [
+      '--headless=new',
+      '--disable-gpu',
+      '--no-first-run',
+      '--no-default-browser-check',
+      '--disable-extensions',
+      `--remote-debugging-port=${debugPort}`,
+      `--user-data-dir=${userDataDir}`,
+      'about:blank',
+    ],
+    { stdio: 'ignore', windowsHide: true },
+  )
+
+  let cdp = null
+  let failed = false
+  try {
+    const wsUrl = await waitForCdpEndpoint(debugPort)
+    cdp = new CdpClient(wsUrl)
+    await cdp.send('Page.enable')
+    await cdp.send('Runtime.enable')
+
+    const scenarios = [
+      { name: 'desktop-1440-dark-build', width: 1440, height: 900, theme: 'dark', workspace: 'build' },
+      { name: 'desktop-1440-light-build', width: 1440, height: 900, theme: 'light', workspace: 'build' },
+      { name: 'desktop-1440-dark-fleet', width: 1440, height: 900, theme: 'dark', workspace: 'fleet' },
+      { name: 'compact-1024-dark-build', width: 1024, height: 768, theme: 'dark', workspace: 'build' },
+      { name: 'mobile-390-dark-build', width: 390, height: 844, theme: 'dark', workspace: 'build', mobile: true },
+      { name: 'mobile-390-light-fleet', width: 390, height: 844, theme: 'light', workspace: 'fleet', mobile: true },
+    ]
+
+    for (const sc of scenarios) {
+      const res = await captureScenario(cdp, url, sc)
+      const status = res.issues.length === 0 ? 'PASS' : 'FAIL'
+      console.log(`[${status}] ${res.name} -> ${res.outPath}`)
+      console.log(`       metrics: ${JSON.stringify(res.metrics)}`)
+      if (res.issues.length > 0) {
+        failed = true
+        for (const iss of res.issues) console.error(`       ISSUE: ${iss}`)
+      }
+    }
+  } finally {
+    if (cdp) cdp.close()
+    try {
+      browser.kill('SIGKILL')
+    } catch {
+      // ignore
+    }
+    server.close()
+    try {
+      fs.rmSync(userDataDir, { recursive: true, force: true })
+    } catch {
+      // ignore
+    }
+  }
+
+  if (failed) process.exitCode = 1
+}
+
+main().catch((err) => {
+  console.error(err)
+  process.exitCode = 1
+})

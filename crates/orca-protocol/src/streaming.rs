@@ -10,6 +10,7 @@ pub const TOPIC_GIT_CHANGED: &str = "git.changed";
 pub const TOPIC_FS_CHANGED: &str = "fs.changed";
 pub const TOPIC_MAILBOX_EVENT: &str = "mailbox.event";
 pub const TOPIC_WORK_ITEM_CHANGED: &str = "work_item.changed";
+pub const TOPIC_WORK_ITEM_PROGRESS: &str = "work_item.progress";
 pub const TOPIC_SCHEDULER_STATE: &str = "scheduler.state";
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -107,6 +108,19 @@ pub struct MailboxEventNotification {
     pub created_at: i64,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkItemProgressNotification {
+    pub work_item_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chat_id: Option<String>,
+    pub owner_bot: BotId,
+    pub phase: String,
+    pub summary: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_name: Option<String>,
+    pub timestamp: i64,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SchedulerStateNotification {
     pub active_agents: usize,
@@ -144,6 +158,8 @@ pub enum DaemonNotification {
         owner_bot: BotId,
         state: WorkItemState,
     },
+    #[serde(rename = "work_item.progress")]
+    WorkItemProgress(WorkItemProgressNotification),
     #[serde(rename = "scheduler.state")]
     SchedulerState(SchedulerStateNotification),
 }
@@ -158,12 +174,16 @@ impl DaemonNotification {
             Self::FsChanged(_) => TOPIC_FS_CHANGED,
             Self::MailboxEvent(_) => TOPIC_MAILBOX_EVENT,
             Self::WorkItemChanged { .. } => TOPIC_WORK_ITEM_CHANGED,
+            Self::WorkItemProgress(_) => TOPIC_WORK_ITEM_PROGRESS,
             Self::SchedulerState(_) => TOPIC_SCHEDULER_STATE,
         }
     }
 
     pub fn is_droppable(&self) -> bool {
-        matches!(self, Self::PtyOutput(_) | Self::SchedulerState(_))
+        matches!(
+            self,
+            Self::PtyOutput(_) | Self::SchedulerState(_) | Self::WorkItemProgress(_)
+        )
     }
 
     pub fn to_rpc_notification(&self) -> RpcNotification {
@@ -187,6 +207,7 @@ impl DaemonNotification {
                 "owner_bot": owner_bot,
                 "state": state,
             }),
+            Self::WorkItemProgress(p) => serde_json::to_value(p).unwrap_or(Value::Null),
             Self::SchedulerState(p) => serde_json::to_value(p).unwrap_or(Value::Null),
         };
         RpcNotification::new(self.topic(), params)
@@ -211,7 +232,7 @@ impl SubscriptionFilter {
                     self.filters.worktree_ids = filters.worktree_ids.clone();
                 }
                 "mailbox.event" => self.filters.run_ids = filters.run_ids.clone(),
-                "work_item.changed" => {
+                "work_item.changed" | "work_item.progress" => {
                     self.filters.work_item_ids = filters.work_item_ids.clone();
                 }
                 _ => {}
@@ -241,7 +262,9 @@ impl SubscriptionFilter {
         if !self.topics.contains("mailbox.event") {
             self.filters.run_ids = None;
         }
-        if !self.topics.contains("work_item.changed") {
+        if !self.topics.contains("work_item.changed")
+            && !self.topics.contains("work_item.progress")
+        {
             self.filters.work_item_ids.clear();
         }
     }
@@ -272,6 +295,10 @@ impl SubscriptionFilter {
             DaemonNotification::WorkItemChanged { work_item_id, .. } => {
                 self.filters.work_item_ids.is_empty()
                     || self.filters.work_item_ids.iter().any(|x| x == work_item_id)
+            }
+            DaemonNotification::WorkItemProgress(p) => {
+                self.filters.work_item_ids.is_empty()
+                    || self.filters.work_item_ids.iter().any(|x| x == &p.work_item_id)
             }
             DaemonNotification::SchedulerState(_) => true,
         }

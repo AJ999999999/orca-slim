@@ -100,6 +100,12 @@ async fn main() -> Result<()> {
         self_writes: Arc::new(SelfWriteRegistry::new()),
         ledger_dir: ledger_dir.clone(),
         hmac_secret,
+        consult_semaphores: [
+            Arc::new(tokio::sync::Semaphore::new(2)),
+            Arc::new(tokio::sync::Semaphore::new(2)),
+        ],
+        consult_counts: Mutex::new(HashMap::new()),
+        acp_pool: Arc::new(orca_acp::WarmAcpPool::default()),
         shutdown: Arc::new(Notify::new()),
     });
 
@@ -157,5 +163,7 @@ async fn main() -> Result<()> {
         Arc::clone(&state.self_writes),
     );
 
-    server::run_rpc_server(state).await
+    let res = server::run_rpc_server(Arc::clone(&state)).await;
+    state.acp_pool.shutdown().await;
+    res
 }

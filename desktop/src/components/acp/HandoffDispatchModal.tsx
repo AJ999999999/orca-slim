@@ -438,7 +438,7 @@ export function HandoffDispatchModal({ projectId, worktreeId, onClose }: Props) 
 
           {tab === 'handoff' ? (
             <>
-              <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'center' }}>
+              <div style={{ display: 'flex', flexWrap: 'wrap', gap: 'var(--space-2)', alignItems: 'center' }}>
                 <span className="acp-pill">
                   Source: {activeSession ? `${activeSession.agent_kind} (${activeSession.id.slice(0, 8)})` : 'none'}
                 </span>
@@ -475,7 +475,7 @@ export function HandoffDispatchModal({ projectId, worktreeId, onClose }: Props) 
                 />
               </div>
 
-              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
+              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 'var(--space-2-5)' }}>
                 <div className="acp-field">
                   <label className="acp-field-label">Key Decisions (one per line)</label>
                   <textarea
@@ -519,7 +519,7 @@ export function HandoffDispatchModal({ projectId, worktreeId, onClose }: Props) 
                 />
               </div>
 
-              <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 'var(--space-2)' }}>
                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
                   <span className="acp-field-label">Workers ({workers.length})</span>
                   <button type="button" className="acp-btn acp-btn-xs" onClick={handleAddWorker}>

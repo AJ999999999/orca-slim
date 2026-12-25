@@ -47,13 +47,13 @@ impl AcpProviderProfile {
         let mut env = BTreeMap::new();
         match self.agent {
             AgentKind::Copilot => {
-                if !skill_dirs.is_empty() {
-                    let joined = skill_dirs
-                        .iter()
-                        .map(|p| p.to_string_lossy().into_owned())
-                        .collect::<Vec<_>>()
-                        .join(",");
-                    env.insert("COPILOT_SKILLS_DIRS".into(), joined);
+                let safe_dirs: Vec<String> = skill_dirs
+                    .iter()
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .filter(|s| !s.is_empty() && !s.contains(','))
+                    .collect();
+                if !safe_dirs.is_empty() {
+                    env.insert("COPILOT_SKILLS_DIRS".into(), safe_dirs.join(","));
                 }
             }
             AgentKind::Antigravity => {
@@ -104,7 +104,11 @@ pub fn profile_for(agent: AgentKind) -> AcpProviderProfile {
             base_args: &["--acp"],
             steering: SteeringMode::Queue,
             instructions_delivery: InstructionsDelivery::EachStart,
-            extra_scrub_keys: &["COPILOT_ALLOW_ALL", "COPILOT_ASSISTED_APPROVAL"],
+            extra_scrub_keys: &[
+                "COPILOT_ALLOW_ALL",
+                "COPILOT_ASSISTED_APPROVAL",
+                "COPILOT_SKILLS_DIRS",
+            ],
             compaction_custom_instructions: true,
             compaction_usage_is_stale: false,
         },

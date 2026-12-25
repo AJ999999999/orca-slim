@@ -80,7 +80,7 @@ export function SettingsModal() {
         </div>
 
         {error && (
-          <div className="error-banner compact" style={{ margin: '10px 16px 0' }}>
+          <div className="error-banner compact" style={{ margin: 'var(--space-2-5) var(--space-4) 0' }}>
             <span>{error}</span>
             <button className="icon-btn" onClick={clearError}>
               <X size={12} />

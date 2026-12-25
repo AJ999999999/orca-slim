@@ -95,74 +95,165 @@ pub fn build_formatter_argv(
         .collect())
 }
 
-/// Simple glob matcher supporting `*`, `?`, `**`, and `{a,b,c}` brace groups on `/` paths.
+const MAX_BRACE_EXPANSIONS: usize = 16;
+const MAX_GLOB_PATTERN_CHARS: usize = 512;
+
+/// Linear-time glob matcher supporting `*`, `?`, `**`, and bounded `{a,b,c}` brace groups on `/` paths.
+/// Caps brace expansion at 16 variants and uses DP to prevent exponential backtracking or OOM DoS.
 pub fn matches_glob_pattern(pattern: &str, rel_path: &str) -> bool {
+    let norm_pat = pattern.replace('\\', "/");
+    if norm_pat.chars().count() > MAX_GLOB_PATTERN_CHARS {
+        return false;
+    }
     let norm_path = rel_path.replace('\\', "/");
-    for expanded in expand_braces(&pattern.replace('\\', "/")) {
-        if glob_match_chars(
-            &expanded.chars().collect::<Vec<_>>(),
-            &norm_path.chars().collect::<Vec<_>>(),
-        ) {
+    let text_chars: Vec<char> = norm_path.chars().collect();
+    for expanded in expand_braces_bounded(&norm_pat, MAX_BRACE_EXPANSIONS) {
+        let pat_chars: Vec<char> = expanded.chars().collect();
+        if glob_match_dp(&pat_chars, &text_chars) {
             return true;
         }
     }
     false
 }
 
-fn expand_braces(pattern: &str) -> Vec<String> {
-    let Some(open) = pattern.find('{') else {
-        return vec![pattern.to_string()];
-    };
-    let Some(rel_close) = pattern[open + 1..].find('}') else {
-        return vec![pattern.to_string()];
-    };
-    let close = open + 1 + rel_close;
-    let prefix = &pattern[..open];
-    let suffix = &pattern[close + 1..];
-    let mut out = Vec::new();
-    for part in pattern[open + 1..close].split(',') {
-        for tail in expand_braces(suffix) {
-            out.push(format!("{prefix}{part}{tail}"));
+fn expand_braces_bounded(pattern: &str, max_results: usize) -> Vec<String> {
+    let mut current = vec![pattern.to_string()];
+    loop {
+        let mut next = Vec::new();
+        let mut expanded_any = false;
+        for item in &current {
+            if let Some(open) = item.find('{') {
+                if let Some(rel_close) = item[open + 1..].find('}') {
+                    let close = open + 1 + rel_close;
+                    let prefix = &item[..open];
+                    let suffix = &item[close + 1..];
+                    expanded_any = true;
+                    for part in item[open + 1..close].split(',') {
+                        if next.len() >= max_results {
+                            // Fail-closed on pathological brace bombs exceeding expansion cap.
+                            return Vec::new();
+                        }
+                        next.push(format!("{prefix}{part}{suffix}"));
+                    }
+                    continue;
+                }
+            }
+            if next.len() >= max_results {
+                return Vec::new();
+            }
+            next.push(item.clone());
         }
+        if !expanded_any {
+            return current;
+        }
+        current = next;
     }
-    out
 }
 
-fn glob_match_chars(pat: &[char], text: &[char]) -> bool {
-    if pat.is_empty() {
-        return text.is_empty();
-    }
-    if pat[0] == '*' {
-        if pat.len() >= 2 && pat[1] == '*' {
-            let rest = if pat.len() >= 3 && pat[2] == '/' {
-                &pat[3..]
+#[derive(Clone, Copy)]
+enum GlobTok {
+    Literal(char),
+    AnySingleNonSlash,
+    StarNonSlash,
+    DoubleStar,
+    DoubleStarSlash,
+}
+
+fn tokenize_glob(pat: &[char]) -> Vec<GlobTok> {
+    let mut toks = Vec::with_capacity(pat.len());
+    let mut i = 0;
+    while i < pat.len() {
+        if pat[i] == '*' {
+            if i + 1 < pat.len() && pat[i + 1] == '*' {
+                if i + 2 < pat.len() && pat[i + 2] == '/' {
+                    toks.push(GlobTok::DoubleStarSlash);
+                    i += 3;
+                } else {
+                    toks.push(GlobTok::DoubleStar);
+                    i += 2;
+                }
             } else {
-                &pat[2..]
-            };
-            // `**/` matches zero directories OR consumes one or more path characters.
-            return (0..=text.len()).any(|skip| {
-                (skip == 0 || text[skip - 1] == '/' || rest.as_ptr() == pat[2..].as_ptr())
-                    && glob_match_chars(rest, &text[skip..])
-            });
-        }
-        // Single `*` matches zero or more non-`/` characters.
-        for skip in 0..=text.len() {
-            if glob_match_chars(&pat[1..], &text[skip..]) {
-                return true;
+                toks.push(GlobTok::StarNonSlash);
+                i += 1;
             }
-            if skip < text.len() && text[skip] == '/' {
-                break;
+        } else if pat[i] == '?' {
+            toks.push(GlobTok::AnySingleNonSlash);
+            i += 1;
+        } else {
+            toks.push(GlobTok::Literal(pat[i]));
+            i += 1;
+        }
+    }
+    toks
+}
+
+/// $O(|pat| \cdot |text|)$ DP matcher — immune to catastrophic backtracking on `**/**/...`.
+fn glob_match_dp(pat: &[char], text: &[char]) -> bool {
+    let toks = tokenize_glob(pat);
+    let m = toks.len();
+    let n = text.len();
+    let mut dp = vec![false; n + 1];
+    dp[0] = true;
+
+    for tok in toks.iter().take(m) {
+        let mut next = vec![false; n + 1];
+        match *tok {
+            GlobTok::Literal(c) => {
+                for j in 0..n {
+                    if dp[j] && text[j] == c {
+                        next[j + 1] = true;
+                    }
+                }
+            }
+            GlobTok::AnySingleNonSlash => {
+                for j in 0..n {
+                    if dp[j] && text[j] != '/' {
+                        next[j + 1] = true;
+                    }
+                }
+            }
+            GlobTok::StarNonSlash => {
+                let mut active = false;
+                for j in 0..=n {
+                    if dp[j] {
+                        active = true;
+                    }
+                    if active {
+                        next[j] = true;
+                    }
+                    if j < n && text[j] == '/' {
+                        active = false;
+                    }
+                }
+            }
+            GlobTok::DoubleStar => {
+                let mut active = false;
+                for j in 0..=n {
+                    if dp[j] {
+                        active = true;
+                    }
+                    if active {
+                        next[j] = true;
+                    }
+                }
+            }
+            GlobTok::DoubleStarSlash => {
+                // Matches zero directories (`dp[j] -> next[j]`) OR any prefix ending in `/`.
+                let mut seen_any = false;
+                for j in 0..=n {
+                    if dp[j] {
+                        next[j] = true;
+                        seen_any = true;
+                    }
+                    if seen_any && j > 0 && text[j - 1] == '/' {
+                        next[j] = true;
+                    }
+                }
             }
         }
-        return false;
+        dp = next;
     }
-    if text.is_empty() {
-        return false;
-    }
-    if (pat[0] == '?' && text[0] != '/') || pat[0] == text[0] {
-        return glob_match_chars(&pat[1..], &text[1..]);
-    }
-    false
+    dp[n]
 }
 
 /// Formats `content` using the project's configured stdin/stdout formatter when `rel_path`
@@ -318,5 +409,19 @@ mod tests {
         assert!(matches_glob_pattern("**/*.{ts,tsx,rs}", "app.tsx"));
         assert!(!matches_glob_pattern("**/*.{ts,tsx,rs}", "README.md"));
         assert!(!matches_glob_pattern("*.ts", "src/app.ts"));
+    }
+
+    #[test]
+    fn glob_matcher_bounds_pathological_braces_and_stars() {
+        let start = std::time::Instant::now();
+        let brace_bomb = "{a,b}".repeat(28);
+        assert!(!matches_glob_pattern(&brace_bomb, "aaaaaaaaaaaaaaaaaaaaaaaaaaaa"));
+        let star_bomb = format!("{}z", "*a".repeat(30));
+        let text = "a".repeat(80);
+        assert!(!matches_glob_pattern(&star_bomb, &text));
+        assert!(
+            start.elapsed() < std::time::Duration::from_millis(200),
+            "bounded glob matcher must finish in <200ms"
+        );
     }
 }
