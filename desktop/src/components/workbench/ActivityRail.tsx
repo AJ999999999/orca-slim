@@ -1,4 +1,4 @@
-import { BookOpen, Bot, Inbox, Layers, Moon, Settings, Sun } from 'lucide-react'
+import { BookOpen, Bot, Flame, Inbox, Layers, Moon, Settings, Sun } from 'lucide-react'
 import { useAmbientStore } from '../../stores/ambientStore'
 import { useLayoutStore } from '../../stores/layoutStore'
 import { useReviewInboxStore } from '../../stores/reviewInboxStore'
@@ -119,10 +119,28 @@ export function ActivityRail() {
           type="button"
           className="wb-rail-btn"
           onClick={toggleTheme}
-          title={theme === 'dark' ? 'Switch to light theme' : 'Switch to dark theme'}
-          aria-label={theme === 'dark' ? 'Switch to light theme' : 'Switch to dark theme'}
+          title={
+            theme === 'dark'
+              ? 'Theme: Dark — switch to Sanguo'
+              : theme === 'sanguo'
+                ? 'Theme: Sanguo — switch to Light'
+                : 'Theme: Light — switch to Dark'
+          }
+          aria-label={
+            theme === 'dark'
+              ? 'Switch to Sanguo theme'
+              : theme === 'sanguo'
+                ? 'Switch to light theme'
+                : 'Switch to dark theme'
+          }
         >
-          {theme === 'dark' ? <Sun size={16} /> : <Moon size={16} />}
+          {theme === 'dark' ? (
+            <Flame size={16} />
+          ) : theme === 'sanguo' ? (
+            <Sun size={16} />
+          ) : (
+            <Moon size={16} />
+          )}
         </button>
         <button
           type="button"

@@ -198,6 +198,7 @@ async function captureScenario(cdp, url, scenario) {
       localStorage.setItem('orca.workbench.layout.v2', ${JSON.stringify(JSON.stringify(layoutState))});
       document.documentElement.classList.toggle('dark', ${scenario.theme === 'dark'});
       document.documentElement.classList.toggle('light', ${scenario.theme === 'light'});
+      document.documentElement.classList.toggle('sanguo', ${scenario.theme === 'sanguo'});
     `,
   })
   cdp.events = []
@@ -346,9 +347,13 @@ async function main() {
     const scenarios = [
       { name: 'desktop-1440-dark-build', width: 1440, height: 900, theme: 'dark', workspace: 'build' },
       { name: 'desktop-1440-light-build', width: 1440, height: 900, theme: 'light', workspace: 'build' },
+      { name: 'desktop-1440-sanguo-build', width: 1440, height: 900, theme: 'sanguo', workspace: 'build' },
       { name: 'desktop-1440-dark-fleet', width: 1440, height: 900, theme: 'dark', workspace: 'fleet' },
+      { name: 'desktop-1440-sanguo-fleet', width: 1440, height: 900, theme: 'sanguo', workspace: 'fleet' },
       { name: 'compact-1024-dark-build', width: 1024, height: 768, theme: 'dark', workspace: 'build' },
+      { name: 'compact-1024-sanguo-build', width: 1024, height: 768, theme: 'sanguo', workspace: 'build' },
       { name: 'mobile-390-dark-build', width: 390, height: 844, theme: 'dark', workspace: 'build', mobile: true },
+      { name: 'mobile-390-sanguo-build', width: 390, height: 844, theme: 'sanguo', workspace: 'build', mobile: true },
       { name: 'mobile-390-light-fleet', width: 390, height: 844, theme: 'light', workspace: 'fleet', mobile: true },
       { name: 'mobile-390-dark-triage', width: 390, height: 844, theme: 'dark', workspace: 'triage', mobile: true },
       { name: 'mobile-390-dark-memory', width: 390, height: 844, theme: 'dark', workspace: 'memory', memoryTab: 'skills', mobile: true },

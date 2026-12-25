@@ -152,6 +152,20 @@ function buildAppMenu() {
   Menu.setApplicationMenu(Menu.buildFromTemplate(template))
 }
 
+function resolveAppIcon() {
+  const candidates = isWin
+    ? [
+        path.join(__dirname, '../build/icon.ico'),
+        path.join(__dirname, '../build/icon.png'),
+        path.join(__dirname, '../dist/icon.png'),
+      ]
+    : [
+        path.join(__dirname, '../build/icon.png'),
+        path.join(__dirname, '../dist/icon.png'),
+      ]
+  return candidates.find((p) => fs.existsSync(p))
+}
+
 function createWindow() {
   const win = new BrowserWindow({
     width: 1320,
@@ -159,6 +173,7 @@ function createWindow() {
     show: !backgroundLaunch,
     backgroundColor: '#2a2a2a',
     title: 'Orca Slim',
+    icon: resolveAppIcon(),
     webPreferences: {
       preload: path.join(__dirname, 'preload.mjs'),
       contextIsolation: true,

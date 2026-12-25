@@ -622,8 +622,8 @@ button.secondary:disabled {
   width: 8px;
   height: 8px;
   border-radius: var(--radius-xs);
-  background: var(--foreground);
-  opacity: 0.88;
+  background: var(--primary);
+  opacity: 0.92;
 }
 
 .topbar-crumb {

@@ -789,6 +789,10 @@
   border-color: var(--chat-focus-ring);
 }
 
+.sanguo .acp-composer:focus-within {
+  box-shadow: 0 0 0 var(--stroke-thin) var(--chat-focus-ring), var(--shadow-sm);
+}
+
 .acp-composer-row {
   display: flex;
   align-items: flex-end;

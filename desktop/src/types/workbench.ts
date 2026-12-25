@@ -333,7 +333,7 @@ export interface DecisionGateSummary {
   updated_at: number
 }
 
-export type ReviewTheme = 'dark' | 'light'
+export type ReviewTheme = 'dark' | 'light' | 'sanguo'
 export type ReviewHostAction = 'next' | 'prev' | 'palette' | 'toggle_sidebar'
 
 export type UpgradePolicy = 'exact' | 'propose_after_eval' | 'auto_after_eval'

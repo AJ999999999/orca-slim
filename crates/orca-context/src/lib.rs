@@ -16,9 +16,10 @@ pub use adapters::{
 };
 pub use bot_registry::{
     append_judgment_to_memory, build_bot_kernel_blocks, detect_model_upgrades, parse_model_version,
-    save_bot_markdown_file, update_bot_pinned_model, AppDefinition, BotDefinition, BotRegistry,
-    CampaignDefinition, DEFAULT_BOT_FILE_MAX_BYTES, MAX_BOT_MARKDOWN_LINES, MAX_MEMORY_FILE_BYTES,
-    PERMANENT_BOTS,
+    reconcile_bot_models_with_catalog, save_bot_markdown_file, update_bot_fallback_models,
+    update_bot_pinned_model, AppDefinition, BotDefinition, BotRegistry, CampaignDefinition,
+    ModelReconcileChange, ModelReconcileReport, DEFAULT_BOT_FILE_MAX_BYTES, MAX_BOT_MARKDOWN_LINES,
+    MAX_MEMORY_FILE_BYTES, PERMANENT_BOTS,
 };
 
 pub use config_resolver::resolve_project_config;

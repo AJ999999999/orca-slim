@@ -231,6 +231,13 @@ html.dark{color-scheme:dark;--background:#0a0a0a;--foreground:#f0f0f0;--card:#17
 --diff-add-bg:color-mix(in srgb,var(--diff-added) 16%,transparent);--diff-del-bg:color-mix(in srgb,var(--diff-removed) 18%,transparent);
 --diff-hunk-bg:color-mix(in srgb,var(--foreground) 5%,transparent);--surface-3:#303030;--shadow-md:0 8px 24px rgb(0 0 0/.46);
 --border-strong:rgb(255 255 255/.16)}
+html.sanguo{color-scheme:dark;--background:#0b121c;--foreground:#f2ede2;--card:#101926;--secondary:#192638;--muted-foreground:#9ea8b8;
+--accent:#223249;--border:rgb(214 177 114/.14);--input:rgb(214 177 114/.24);--ring:#d6b172;--primary:#d6b172;--primary-foreground:#0b121c;
+--destructive:#d9483b;--destructive-foreground:#fff5f3;--status-success:#6bc49c;--status-warning:#e5b553;--status-warning-text:#e5b553;
+--callout-note:#6ea8e5;--callout-important:#c996e8;--diff-added:#6bc49c;--diff-removed:#d9483b;
+--diff-add-bg:color-mix(in srgb,var(--diff-added) 15%,transparent);--diff-del-bg:color-mix(in srgb,var(--diff-removed) 18%,transparent);
+--diff-hunk-bg:color-mix(in srgb,var(--primary) 7%,transparent);--surface-3:#223249;--shadow-md:0 8px 24px rgb(4 8 15/.54);
+--border-strong:rgb(214 177 114/.28)}
 `;
 
 export const BASE_CSS = `
@@ -304,7 +311,7 @@ export function reviewCore(win) {
   'use strict';
   var DECISIONS = ['approve', 'approve_with_note', 'request_changes', 'skip', 'reject'];
   var ACTIONS = ['next', 'prev', 'palette', 'toggle_sidebar'];
-  var THEMES = ['dark', 'light'];
+  var THEMES = ['dark', 'light', 'sanguo'];
 
   function isObj(v) {
     return v !== null && typeof v === 'object' && !Array.isArray(v);
@@ -509,9 +516,11 @@ export function reviewShell(win, doc, core) {
     if (statusEl) statusEl.textContent = text;
   }
   function applyTheme(theme) {
-    html.classList.remove('dark', 'light');
+    html.classList.remove('dark', 'light', 'sanguo');
     html.classList.add(theme);
-    if (themeBtn) themeBtn.textContent = theme === 'dark' ? 'Light theme' : 'Dark theme';
+    if (themeBtn) {
+      themeBtn.textContent = theme === 'dark' ? 'Sanguo theme' : theme === 'sanguo' ? 'Light theme' : 'Dark theme';
+    }
   }
   function setReady(ready) {
     buttons.forEach(function (b) {
@@ -627,7 +636,12 @@ export function reviewShell(win, doc, core) {
   });
   if (themeBtn) {
     themeBtn.addEventListener('click', function () {
-      applyTheme(html.classList.contains('dark') ? 'light' : 'dark');
+      var next = html.classList.contains('dark')
+        ? 'sanguo'
+        : html.classList.contains('sanguo')
+          ? 'light'
+          : 'dark';
+      applyTheme(next);
     });
   }
   if (noteEl) {

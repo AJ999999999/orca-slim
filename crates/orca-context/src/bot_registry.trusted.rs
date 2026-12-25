@@ -794,39 +794,115 @@ pub fn save_bot_markdown_file(
     Ok((target, sha256_hex(bytes), line_count))
 }
 
+fn model_slug(model_id: &str) -> &str {
+    model_id.rsplit('/').next().unwrap_or(model_id)
+}
+
+fn provider_namespace(model_id: &str) -> Option<&str> {
+    model_id.rsplit_once('/').map(|(ns, _)| ns)
+}
+
+/// Extracts alpha-only identity tokens (excluding generic tier/region suffixes like `free`/`paid`/`sg`)
+/// so family names like `hy4flash` match renamed live IDs like `hy4.1-flash`.
+fn family_alpha_parts(raw: &str) -> Vec<String> {
+    let mut parts: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    for ch in raw.chars() {
+        if ch.is_ascii_alphabetic() {
+            cur.push(ch.to_ascii_lowercase());
+        } else if !cur.is_empty() {
+            parts.push(std::mem::take(&mut cur));
+        }
+    }
+    if !cur.is_empty() {
+        parts.push(cur);
+    }
+    parts.retain(|p| {
+        !matches!(
+            p.as_str(),
+            "v" | "m" | "k" | "free" | "paid" | "sg" | "preview" | "latest" | "high" | "low" | "medium"
+        )
+    });
+    parts
+}
+
 fn model_matches_family(model_id: &str, family: &str) -> bool {
     let fam = family.trim().to_ascii_lowercase();
     if fam.is_empty() {
         return false;
     }
-    model_id
+    let slug = model_slug(model_id);
+    if slug
         .to_ascii_lowercase()
         .split(|c: char| !c.is_ascii_alphanumeric())
         .any(|tok| tok == fam)
+    {
+        return true;
+    }
+    let fam_parts = family_alpha_parts(&fam);
+    if fam_parts.is_empty() {
+        return false;
+    }
+    let slug_parts = family_alpha_parts(slug);
+    // Require the primary family stem (first alpha part, e.g. `hy` in `hy4flash`, `deepseek`, `kimi`)
+    // AND every non-generic alpha part of `family` to appear in the model slug.
+    fam_parts.iter().all(|fp| slug_parts.iter().any(|sp| sp == fp))
+}
+
+fn infer_family_from_model(model_id: &str) -> String {
+    let parts = family_alpha_parts(model_slug(model_id));
+    parts.join("-")
 }
 
 /// Parses `(major, minor)` from model IDs such as `opus-5.5`, `claude-opus-5-6-high`,
-/// `deepseek-v4.1-flash`, or `minimax-m4` (`(4, 0)`).
+/// `deepseek-v4.1-flash`, `minimax-m4` (`(4, 0)`), `hy4.1-flash` (`(4, 1)`),
+/// `hy4flash-free` (`(4, 0)`), or `kimi-k3.2-flash` (`(3, 2)`).
 pub fn parse_model_version(model_id: &str) -> Option<(u32, u32)> {
-    let tokens: Vec<&str> = model_id
+    let slug = model_slug(model_id);
+    let tokens: Vec<&str> = slug
         .split(|c: char| !c.is_ascii_alphanumeric())
         .filter(|t| !t.is_empty())
         .collect();
+    let parse_trailing_num = |tok: &str| -> Option<u32> {
+        let digits_start = tok.find(|c: char| c.is_ascii_digit())?;
+        let prefix = &tok[..digits_start];
+        let rest = &tok[digits_start..];
+        if !prefix.chars().all(|c| c.is_ascii_alphabetic()) || !rest.chars().all(|c| c.is_ascii_digit())
+        {
+            return None;
+        }
+        let n = rest.parse::<u32>().ok()?;
+        (n < 100).then_some(n)
+    };
     for win in tokens.windows(2) {
-        let first = win[0]
-            .strip_prefix(['v', 'V', 'm', 'M'])
-            .unwrap_or(win[0]);
-        if let (Ok(maj), Ok(min)) = (first.parse::<u32>(), win[1].parse::<u32>()) {
-            if maj < 100 && min < 100 {
+        if let (Some(maj), Ok(min)) = (parse_trailing_num(win[0]), win[1].parse::<u32>()) {
+            if min < 100 {
                 return Some((maj, min));
             }
         }
     }
     for tok in tokens {
-        if let Some(rest) = tok.strip_prefix(['v', 'V', 'm', 'M']) {
-            if let Ok(maj) = rest.parse::<u32>() {
-                if maj > 0 && maj < 100 {
-                    return Some((maj, 0));
+        if let Some(maj) = parse_trailing_num(tok) {
+            if maj > 0 {
+                return Some((maj, 0));
+            }
+        }
+        // Handle fused tokens like `hy4flash` -> `(4, 0)`.
+        if let Some(d_start) = tok.find(|c: char| c.is_ascii_digit()) {
+            let prefix = &tok[..d_start];
+            let tail = &tok[d_start..];
+            let d_len = tail
+                .find(|c: char| !c.is_ascii_digit())
+                .unwrap_or(tail.len());
+            if !prefix.is_empty()
+                && prefix.chars().all(|c| c.is_ascii_alphabetic())
+                && d_len > 0
+                && d_len <= 2
+            {
+                if let Ok(maj) = tail[..d_len].parse::<u32>() {
+                    if maj > 0 {
+                        return Some((maj, 0));
+                    }
                 }
             }
         }
@@ -834,32 +910,89 @@ pub fn parse_model_version(model_id: &str) -> Option<(u32, u32)> {
     None
 }
 
+fn is_paid_variant(model_id: &str) -> bool {
+    model_slug(model_id)
+        .to_ascii_lowercase()
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|t| t == "paid")
+}
+
+fn is_regional_variant(model_id: &str) -> bool {
+    model_slug(model_id)
+        .to_ascii_lowercase()
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|t| matches!(t, "sg" | "eu" | "us" | "cn"))
+}
+
+fn select_family_replacement(
+    family: &str,
+    current_model: &str,
+    catalog: &[ModelCatalogEntry],
+    allow_retired_fallback: bool,
+    excluded_models: &[String],
+) -> Option<(String, bool)> {
+    let is_retired = !catalog.iter().any(|c| c.id == current_model);
+    let current_ns = provider_namespace(current_model);
+    let current_ver = parse_model_version(current_model);
+    let mut best: Option<(((u32, u32), bool, bool, usize), &str)> = None;
+
+    for entry in catalog {
+        if entry.id == current_model || excluded_models.iter().any(|ex| ex == &entry.id) {
+            continue;
+        }
+        if provider_namespace(&entry.id) != current_ns {
+            continue;
+        }
+        if !model_matches_family(&entry.id, family) {
+            continue;
+        }
+        let ver = parse_model_version(&entry.id);
+        let eligible = if is_retired && allow_retired_fallback {
+            true
+        } else {
+            match (ver, current_ver) {
+                (Some(v), Some(cur)) => v > cur,
+                _ => false,
+            }
+        };
+        if !eligible {
+            continue;
+        }
+        // Prefer highest version, then non-paid over paid, then global over regional, then shorter ID.
+        let score = (
+            ver.unwrap_or((0, 0)),
+            !is_paid_variant(&entry.id),
+            !is_regional_variant(&entry.id),
+            usize::MAX - entry.id.len(),
+        );
+        if best.map_or(true, |(bscore, _)| score > bscore) {
+            best = Some((score, entry.id.as_str()));
+        }
+    }
+    best.map(|(_, id)| (id.to_string(), is_retired))
+}
+
 fn find_newer_family_model(
     family: &str,
     current_model: &str,
     catalog: &[ModelCatalogEntry],
 ) -> Option<String> {
-    let current_ver = parse_model_version(current_model);
-    let mut best: Option<((u32, u32), &str)> = None;
-    for entry in catalog {
-        if !model_matches_family(&entry.id, family) {
-            continue;
-        }
-        let Some(ver) = parse_model_version(&entry.id) else {
-            continue;
-        };
-        let is_newer = match current_ver {
-            Some(cur) => ver > cur,
-            None => false,
-        };
-        if !is_newer {
-            continue;
-        }
-        if best.map_or(true, |(bver, _)| ver > bver) {
-            best = Some((ver, entry.id.as_str()));
-        }
-    }
-    best.map(|(_, id)| id.to_string())
+    select_family_replacement(family, current_model, catalog, true, &[]).map(|(id, _)| id)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ModelReconcileChange {
+    pub bot_id: BotId,
+    pub role: String,
+    pub previous_model: String,
+    pub updated_model: String,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ModelReconcileReport {
+    pub applied: Vec<ModelReconcileChange>,
+    pub proposals: Vec<ModelUpgradeProposal>,
 }
 
 /// Scans all standing bots' `model_policy` and non-drafter `review_pipeline` steps against a live
@@ -1004,6 +1137,221 @@ pub fn update_bot_pinned_model(
     }
     fs::rename(&tmp_path, &yaml_path).map_err(|e| format!("rename bot.yaml failed: {e}"))?;
     Ok(yaml_path)
+}
+
+/// Atomically updates `model_policy.fallback_models` in `bots/<bot_id>/bot.yaml` (symlink-safe).
+pub fn update_bot_fallback_models(
+    config_root: &Path,
+    bot_id: BotId,
+    fallbacks: &[String],
+) -> Result<PathBuf, String> {
+    let slug = bot_id.as_str();
+    validate_slug(slug)?;
+    let rel = format!("bots/{slug}/bot.yaml");
+    let rel_pb = validate_rel_path(&rel)?;
+    if !ensure_no_symlink_chain(config_root, &rel_pb)? {
+        return Err(format!("bot.yaml not found for {slug}"));
+    }
+    let yaml_path = config_root.join(&rel_pb);
+    let raw = fs::read_to_string(&yaml_path).map_err(|e| format!("read bot.yaml failed: {e}"))?;
+    let mut doc: serde_yaml::Value =
+        serde_yaml::from_str(&raw).map_err(|e| format!("parse bot.yaml failed: {e}"))?;
+
+    let pol = doc
+        .as_mapping_mut()
+        .ok_or_else(|| "bot.yaml root must be a mapping".to_string())?
+        .get_mut(serde_yaml::Value::String("model_policy".into()))
+        .and_then(serde_yaml::Value::as_mapping_mut)
+        .ok_or_else(|| format!("bot {slug} has no model_policy block"))?;
+    let seq = fallbacks
+        .iter()
+        .map(|s| serde_yaml::Value::String(s.clone()))
+        .collect();
+    pol.insert(
+        serde_yaml::Value::String("fallback_models".into()),
+        serde_yaml::Value::Sequence(seq),
+    );
+
+    let serialized =
+        serde_yaml::to_string(&doc).map_err(|e| format!("serialize bot.yaml failed: {e}"))?;
+    let bot_dir = config_root.join("bots").join(slug);
+    let tmp_path = bot_dir.join(format!("bot.yaml.tmp.{}", std::process::id()));
+    {
+        let mut f = fs::File::create(&tmp_path)
+            .map_err(|e| format!("create tmp bot.yaml failed: {e}"))?;
+        f.write_all(serialized.as_bytes())
+            .map_err(|e| format!("write tmp bot.yaml failed: {e}"))?;
+        f.sync_all()
+            .map_err(|e| format!("sync tmp bot.yaml failed: {e}"))?;
+    }
+    fs::rename(&tmp_path, &yaml_path).map_err(|e| format!("rename bot.yaml failed: {e}"))?;
+    Ok(yaml_path)
+}
+
+/// Automatically reconciles `bots/*/bot.yaml` against a live provider catalog:
+/// - Immediately auto-heals any retired/missing `pinned_model`, `reviewer.pinned_model`, or
+///   `fallback_models` entry within the same provider namespace and model family (preferring
+///   non-`-paid` variants and preserving Writer != Critic independence).
+/// - Auto-upgrades `upgrade_policy: auto_after_eval` roles when a strictly newer same-family
+///   version appears in the same provider namespace.
+/// - Surfaces `propose_after_eval` / `exact` newer versions as proposals without mutating them.
+pub fn reconcile_bot_models_with_catalog(
+    config_root: &Path,
+    catalog: &[ModelCatalogEntry],
+) -> Result<ModelReconcileReport, String> {
+    if catalog.len() < 2 {
+        return Ok(ModelReconcileReport::default());
+    }
+    let registry = BotRegistry::load(config_root)?;
+    let mut report = ModelReconcileReport::default();
+
+    for bot in &registry.bots {
+        let mut effective_drafter = bot
+            .model_policy
+            .as_ref()
+            .map(|p| p.pinned_model.clone())
+            .unwrap_or_default();
+
+        if let Some(ref pol) = bot.model_policy {
+            if let Some((candidate, is_retired)) =
+                select_family_replacement(&pol.family, &pol.pinned_model, catalog, true, &[])
+            {
+                let should_apply =
+                    is_retired || pol.upgrade_policy == UpgradePolicy::AutoAfterEval;
+                if should_apply {
+                    update_bot_pinned_model(config_root, bot.id, "drafter", &candidate)?;
+                    let reason = if is_retired {
+                        "retired_model_id"
+                    } else {
+                        "auto_upgrade_latest_family"
+                    };
+                    report.applied.push(ModelReconcileChange {
+                        bot_id: bot.id,
+                        role: "drafter".into(),
+                        previous_model: pol.pinned_model.clone(),
+                        updated_model: candidate.clone(),
+                        reason: reason.into(),
+                    });
+                    effective_drafter = candidate;
+                } else {
+                    let status = match pol.upgrade_policy {
+                        UpgradePolicy::Exact => "logged_only",
+                        UpgradePolicy::ProposeAfterEval | UpgradePolicy::AutoAfterEval => {
+                            "awaiting_eval"
+                        }
+                    };
+                    report.proposals.push(ModelUpgradeProposal {
+                        bot_id: bot.id,
+                        role: "drafter".into(),
+                        family: pol.family.clone(),
+                        current_model: pol.pinned_model.clone(),
+                        candidate_model: candidate,
+                        policy: pol.upgrade_policy,
+                        status: status.into(),
+                    });
+                }
+            }
+
+            // Auto-heal retired entries inside `fallback_models` while preserving valid fallbacks.
+            if !pol.fallback_models.is_empty() {
+                let mut next_fallbacks = Vec::with_capacity(pol.fallback_models.len());
+                let mut fallbacks_changed = false;
+                for fb in &pol.fallback_models {
+                    if catalog.iter().any(|c| c.id == *fb) {
+                        if !next_fallbacks.contains(fb) {
+                            next_fallbacks.push(fb.clone());
+                        }
+                        continue;
+                    }
+                    let inferred = infer_family_from_model(fb);
+                    let mut excluded = next_fallbacks.clone();
+                    if !effective_drafter.is_empty() {
+                        excluded.push(effective_drafter.clone());
+                    }
+                    if let Some((replacement, true)) =
+                        select_family_replacement(&inferred, fb, catalog, true, &excluded)
+                    {
+                        fallbacks_changed = true;
+                        report.applied.push(ModelReconcileChange {
+                            bot_id: bot.id,
+                            role: "fallback".into(),
+                            previous_model: fb.clone(),
+                            updated_model: replacement.clone(),
+                            reason: "retired_model_id".into(),
+                        });
+                        if !next_fallbacks.contains(&replacement) {
+                            next_fallbacks.push(replacement);
+                        }
+                    } else if !next_fallbacks.contains(fb) {
+                        next_fallbacks.push(fb.clone());
+                    }
+                }
+                if fallbacks_changed {
+                    update_bot_fallback_models(config_root, bot.id, &next_fallbacks)?;
+                }
+            }
+        }
+
+        if let Some(ref pipe) = bot.review_pipeline {
+            if !pipe.enabled {
+                continue;
+            }
+            for step in &pipe.steps {
+                if step.use_bot_model {
+                    continue;
+                }
+                let (Some(ref fam), Some(ref cur)) =
+                    (step.family.as_ref(), step.pinned_model.as_ref())
+                else {
+                    continue;
+                };
+                let excluded = if effective_drafter.is_empty() {
+                    vec![]
+                } else {
+                    vec![effective_drafter.clone()]
+                };
+                if let Some((candidate, is_retired)) =
+                    select_family_replacement(fam, cur, catalog, true, &excluded)
+                {
+                    let should_apply =
+                        is_retired || step.upgrade_policy == UpgradePolicy::AutoAfterEval;
+                    if should_apply {
+                        update_bot_pinned_model(config_root, bot.id, &step.role, &candidate)?;
+                        let reason = if is_retired {
+                            "retired_model_id"
+                        } else {
+                            "auto_upgrade_latest_family"
+                        };
+                        report.applied.push(ModelReconcileChange {
+                            bot_id: bot.id,
+                            role: step.role.clone(),
+                            previous_model: (*cur).clone(),
+                            updated_model: candidate,
+                            reason: reason.into(),
+                        });
+                    } else {
+                        let status = match step.upgrade_policy {
+                            UpgradePolicy::Exact => "logged_only",
+                            UpgradePolicy::ProposeAfterEval | UpgradePolicy::AutoAfterEval => {
+                                "awaiting_eval"
+                            }
+                        };
+                        report.proposals.push(ModelUpgradeProposal {
+                            bot_id: bot.id,
+                            role: step.role.clone(),
+                            family: (*fam).clone(),
+                            current_model: (*cur).clone(),
+                            candidate_model: candidate,
+                            policy: step.upgrade_policy,
+                            status: status.into(),
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(report)
 }
 
 #[cfg(test)]
@@ -1209,5 +1557,119 @@ review_pipeline:
         let remaining = detect_model_upgrades(&reloaded, &catalog);
         assert_eq!(remaining.len(), 1);
         assert_eq!(remaining[0].role, "reviewer");
+    }
+
+    #[test]
+    fn reconcile_auto_heals_retired_hy4flash_free_prefers_non_paid_and_preserves_propose_policy() {
+        let dir = tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("bots/ea")).unwrap();
+        std::fs::create_dir_all(dir.path().join("bots/lead")).unwrap();
+        std::fs::create_dir_all(dir.path().join("bots/worker")).unwrap();
+        std::fs::write(
+            dir.path().join("bots/ea/bot.yaml"),
+            r#"id: ea
+name: Executive Assistant
+model_policy:
+  provider: copilot
+  family: hy4flash
+  pinned_model: magpie/workbuddy-ai/hy4flash-free
+  effort: low
+  upgrade_policy: auto_after_eval
+  fallback_models: [magpie/copilot/auto]
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("bots/worker/bot.yaml"),
+            r#"id: worker
+name: Worker
+model_policy:
+  provider: copilot
+  family: deepseek
+  pinned_model: magpie/workbuddy-ai/deepseek-v4.1-flash
+  effort: high
+  upgrade_policy: auto_after_eval
+  fallback_models: [magpie/copilot/auto]
+review_pipeline:
+  enabled: true
+  max_rounds: 3
+  exit_when: { wrong_count: 0, blocking_doubtful_count: 0 }
+  on_exhausted: escalate_decision_gate
+  dispatch_only_after_review: true
+  steps:
+    - role: drafter
+      use_bot_model: true
+    - role: reviewer
+      provider: copilot
+      family: hy4flash
+      pinned_model: magpie/workbuddy-ai/hy4flash-free
+      effort: high
+      upgrade_policy: propose_after_eval
+      shared_chat_history: false
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("bots/lead/bot.yaml"),
+            r#"id: lead
+name: Team Lead
+model_policy:
+  provider: copilot
+  family: minimax
+  pinned_model: magpie/workbuddy-ai/minimax-m4
+  effort: high
+  upgrade_policy: propose_after_eval
+  fallback_models: [magpie/workbuddy-ai/hy4flash-free, magpie/copilot/auto]
+"#,
+        )
+        .unwrap();
+
+        let catalog = vec![
+            ModelCatalogEntry { id: "magpie/copilot/auto".into(), name: None },
+            ModelCatalogEntry { id: "magpie/workbuddy-ai/hy4.1-flash".into(), name: None },
+            ModelCatalogEntry { id: "magpie/workbuddy-ai/hy4.1-flash-paid".into(), name: None },
+            ModelCatalogEntry { id: "magpie/workbuddy-ai/deepseek-v4.1-flash".into(), name: None },
+            ModelCatalogEntry { id: "magpie/workbuddy-ai/deepseek-v4.2-flash".into(), name: None },
+            ModelCatalogEntry { id: "magpie/workbuddy-ai/minimax-m4".into(), name: None },
+            ModelCatalogEntry { id: "magpie/workbuddy-ai/minimax-m5".into(), name: None },
+            ModelCatalogEntry { id: "paid-vendor/hy9.9-flash".into(), name: None },
+        ];
+
+        let report = reconcile_bot_models_with_catalog(dir.path(), &catalog).unwrap();
+        // 4 auto-applied: ea drafter (retired), worker drafter (auto_after_eval -> 4.2),
+        // worker reviewer (retired -> hy4.1-flash), lead fallback (retired -> hy4.1-flash).
+        // 1 proposal: lead drafter minimax-m4 -> minimax-m5 (still alive + propose_after_eval).
+        assert_eq!(report.applied.len(), 4, "applied={:?}", report.applied);
+        assert_eq!(report.proposals.len(), 1, "proposals={:?}", report.proposals);
+        assert_eq!(report.proposals[0].bot_id, BotId::Lead);
+        assert_eq!(report.proposals[0].candidate_model, "magpie/workbuddy-ai/minimax-m5");
+
+        let reloaded = BotRegistry::load(dir.path()).unwrap();
+        assert_eq!(
+            reloaded.get_bot(BotId::Ea).unwrap().model_policy.as_ref().unwrap().pinned_model,
+            "magpie/workbuddy-ai/hy4.1-flash"
+        );
+        assert_eq!(
+            reloaded.get_bot(BotId::Worker).unwrap().model_policy.as_ref().unwrap().pinned_model,
+            "magpie/workbuddy-ai/deepseek-v4.2-flash"
+        );
+        assert_eq!(
+            reloaded.get_bot(BotId::Worker).unwrap().review_pipeline.as_ref().unwrap().steps[1]
+                .pinned_model
+                .as_deref(),
+            Some("magpie/workbuddy-ai/hy4.1-flash")
+        );
+        assert_eq!(
+            reloaded.get_bot(BotId::Lead).unwrap().model_policy.as_ref().unwrap().pinned_model,
+            "magpie/workbuddy-ai/minimax-m4",
+            "alive propose_after_eval model must NOT be auto-rewritten"
+        );
+        assert_eq!(
+            reloaded.get_bot(BotId::Lead).unwrap().model_policy.as_ref().unwrap().fallback_models,
+            vec![
+                "magpie/workbuddy-ai/hy4.1-flash".to_string(),
+                "magpie/copilot/auto".to_string()
+            ]
+        );
     }
 }

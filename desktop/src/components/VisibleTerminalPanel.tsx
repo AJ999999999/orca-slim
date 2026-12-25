@@ -13,20 +13,29 @@ import { useTerminalStore } from '../stores/terminalStore'
 const TERMINAL_FILE_LINE_RE =
   /(?:^|[\s([{'"])((?:[A-Za-z]:[\\/])?(?:[A-Za-z0-9_.-]+[\\/])+[A-Za-z0-9_.-]+\.[A-Za-z0-9]+):(\d+)(?::(\d+))?/g
 
-function terminalThemeFor(mode: 'dark' | 'light') {
-  return mode === 'light'
-    ? {
-        background: '#fafafa',
-        foreground: '#18181b',
-        cursor: '#18181b',
-        selectionBackground: 'rgba(24, 24, 27, 0.16)',
-      }
-    : {
-        background: '#0a0a0a',
-        foreground: '#f0f0f0',
-        cursor: '#e5e5e5',
-        selectionBackground: 'rgba(255, 255, 255, 0.18)',
-      }
+function terminalThemeFor(mode: 'dark' | 'light' | 'sanguo') {
+  if (mode === 'light') {
+    return {
+      background: '#fafafa',
+      foreground: '#18181b',
+      cursor: '#18181b',
+      selectionBackground: 'rgba(24, 24, 27, 0.16)',
+    }
+  }
+  if (mode === 'sanguo') {
+    return {
+      background: '#0b121c',
+      foreground: '#f2ede2',
+      cursor: '#d6b172',
+      selectionBackground: 'rgba(214, 177, 114, 0.22)',
+    }
+  }
+  return {
+    background: '#0a0a0a',
+    foreground: '#f0f0f0',
+    cursor: '#e5e5e5',
+    selectionBackground: 'rgba(255, 255, 255, 0.18)',
+  }
 }
 
 interface Props {

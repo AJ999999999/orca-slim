@@ -5,12 +5,13 @@ use crate::watchers::WorktreeWatcherRegistry;
 use chrono::Utc;
 use orca_acp::{
     discover_agent_capabilities, parse_session_capabilities, AcpEvent, AcpImageAttachment,
-    AcpLaunchOptions, AcpTransportSession, AgyBrainObserver, CompactionAction,
+    AcpLaunchOptions, AcpModelOption, AcpTransportSession, AgyBrainObserver, CompactionAction,
     IdleCompactionController, RewindCheckpointService, WarmAcpPool,
 };
 use orca_context::{
     build_immutable_kernel, compile_prompt_ir, load_skill_index,
-    resolve_project_config, CacheTier, PromptBlock, StructuredHandoffPacket, TrustLevel,
+    reconcile_bot_models_with_catalog, resolve_project_config, CacheTier, PromptBlock,
+    StructuredHandoffPacket, TrustLevel,
 };
 use orca_mcp::SharedMcpHost;
 use orca_protocol::{
@@ -974,6 +975,9 @@ async fn dispatch_inner(
             }
 
             let initial_caps = acp.capabilities();
+            if agent == AgentKind::Copilot {
+                auto_reconcile_copilot_models(state, &initial_caps.models);
+            }
             let resolved_model = initial_caps
                 .current_model
                 .clone()
@@ -1407,6 +1411,9 @@ async fn dispatch_inner(
             let caps = discover_agent_capabilities(agent, None)
                 .await
                 .map_err(internal)?;
+            if agent == AgentKind::Copilot {
+                auto_reconcile_copilot_models(state, &caps.models);
+            }
             let val = serde_json::to_value(&caps).map_err(internal)?;
             // Cache for 5 minutes (bypassable via force: true).
             let _ = state.index_db.set_cache(&cache_key, &val, now + 5 * 60 * 1000);
@@ -1486,6 +1493,50 @@ async fn dispatch_inner(
                 return git_res;
             }
             Err((-32601, format!("method not found: {other}")))
+        }
+    }
+}
+
+/// Automatically reconciles `bots/*/bot.yaml` against Copilot's live advertised model catalog:
+/// auto-heals retired/renamed model IDs immediately and auto-upgrades `auto_after_eval` roles
+/// within the same provider namespace and model family.
+fn auto_reconcile_copilot_models(state: &Arc<DaemonState>, models: &[AcpModelOption]) {
+    if cfg!(test) || models.len() < 2 {
+        return;
+    }
+    let catalog: Vec<orca_protocol::ModelCatalogEntry> = models
+        .iter()
+        .map(|m| orca_protocol::ModelCatalogEntry {
+            id: m.id.clone(),
+            name: Some(m.name.clone()),
+        })
+        .collect();
+    let config_root = crate::work_engine::resolve_config_root();
+    match reconcile_bot_models_with_catalog(&config_root, &catalog) {
+        Ok(report) => {
+            for change in &report.applied {
+                tracing::info!(
+                    "auto-reconciled bot '{}' ({}) model: {} -> {} ({})",
+                    change.bot_id.as_str(),
+                    change.role,
+                    change.previous_model,
+                    change.updated_model,
+                    change.reason
+                );
+            }
+            if !report.proposals.is_empty() || !report.applied.is_empty() {
+                if let Ok(val) = serde_json::to_value(&report.proposals) {
+                    let now_ms = Utc::now().timestamp_millis();
+                    let _ = state.index_db.set_cache(
+                        "model_upgrades:latest",
+                        &val,
+                        now_ms + 7 * 24 * 60 * 60 * 1000,
+                    );
+                }
+            }
+        }
+        Err(err) => {
+            tracing::warn!("auto-reconcile copilot models skipped: {err}");
         }
     }
 }

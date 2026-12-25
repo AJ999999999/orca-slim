@@ -14,7 +14,7 @@ import type {
 export const STORAGE_KEY_V2 = 'orca.workbench.layout.v2'
 export const STORAGE_KEY_V1 = 'orca.workbench.layout.v1'
 
-export type ThemeMode = 'dark' | 'light'
+export type ThemeMode = 'dark' | 'light' | 'sanguo'
 export type WorktreeDialogMode = 'none' | 'worktree' | 'task_folder'
 
 export interface ConfirmDialogRequest {
@@ -73,7 +73,7 @@ function isBuildInspectorTab(v: unknown): v is BuildInspectorTab {
 }
 
 function isThemeMode(v: unknown): v is ThemeMode {
-  return v === 'dark' || v === 'light'
+  return v === 'dark' || v === 'light' || v === 'sanguo'
 }
 
 export function migrateLayoutV1ToV2(v1: Record<string, unknown>): PersistedLayoutV2 {
@@ -145,7 +145,7 @@ export function parsePersistedLayoutV2(raw: unknown): PersistedLayoutV2 {
 export function applyThemeClass(theme: ThemeMode): void {
   if (typeof document === 'undefined') return
   const root = document.documentElement
-  root.classList.remove('dark', 'light')
+  root.classList.remove('dark', 'light', 'sanguo')
   root.classList.add(theme)
 }
 
@@ -546,7 +546,8 @@ export const useLayoutStore = create<LayoutState>((set, get) => ({
     persistFromState(get())
   },
   toggleTheme: () => {
-    const next: ThemeMode = get().theme === 'dark' ? 'light' : 'dark'
+    const cur = get().theme
+    const next: ThemeMode = cur === 'dark' ? 'sanguo' : cur === 'sanguo' ? 'light' : 'dark'
     applyThemeClass(next)
     set({ theme: next })
     persistFromState(get())

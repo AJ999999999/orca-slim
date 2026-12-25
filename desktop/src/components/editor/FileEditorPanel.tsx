@@ -306,7 +306,7 @@ export function FileEditorPanel({ worktreeId }: Props) {
   )
 
   const theme = useLayoutStore((s) => s.theme)
-  const isDark = theme === 'dark'
+  const isDark = theme !== 'light'
 
   const activeTab = tabs.find((t) => t.path === activePath) ?? null
   const isMarkdown = Boolean(activeTab && /\.(md|mdx)$/i.test(activeTab.path))

@@ -75,6 +75,11 @@
   color: var(--foreground);
 }
 
+.sanguo .wb-rail-btn.active {
+  color: var(--primary);
+  border-color: var(--border);
+}
+
 .wb-rail-btn.active::before {
   content: '';
   position: absolute;
@@ -83,7 +88,7 @@
   bottom: 7px;
   width: 2.5px;
   border-radius: var(--radius-pill);
-  background: var(--foreground);
+  background: var(--primary);
 }
 
 .wb-rail-badge {
