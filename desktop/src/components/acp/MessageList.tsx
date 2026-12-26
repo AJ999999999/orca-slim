@@ -301,7 +301,7 @@ const TurnRow = memo(function TurnRow({
               {isCopied ? <Check size={11} /> : <Copy size={11} />}
             </button>
           )}
-          {isUser && hasEditResend && !isEditing && (
+          {isUser && isLastUserTurn && hasEditResend && !isEditing && (
             <button
               type="button"
               className="icon-btn"
@@ -313,7 +313,7 @@ const TurnRow = memo(function TurnRow({
               <Pencil size={11} />
             </button>
           )}
-          {isUser && hasResend && !isEditing && (
+          {isUser && isLastUserTurn && hasResend && !isEditing && (
             <button
               type="button"
               className="icon-btn"
@@ -601,6 +601,9 @@ interface Props {
   onOpenGate?: (gateId: string) => void
 }
 
+const INITIAL_VISIBLE_TURNS = 60
+const LOAD_MORE_TURNS_STEP = 60
+
 export function MessageList({
   turns,
   hasActiveSession,
@@ -618,6 +621,7 @@ export function MessageList({
   const scrollRef = useRef<HTMLDivElement | null>(null)
   const turnRefs = useRef<Record<string, HTMLDivElement | null>>({})
   const stickToBottomRef = useRef(true)
+  const [visibleLimit, setVisibleLimit] = useState(INITIAL_VISIBLE_TURNS)
   const [editingId, setEditingId] = useState<string | null>(null)
   const [editDraft, setEditDraft] = useState('')
   const [copiedId, setCopiedId] = useState<string | null>(null)
@@ -626,6 +630,12 @@ export function MessageList({
   const [findQuery, setFindQuery] = useState('')
   const [findMatchIdx, setFindMatchIdx] = useState(0)
   const [selectedQuote, setSelectedQuote] = useState<string | null>(null)
+
+  const hiddenCount = Math.max(0, turns.length - visibleLimit)
+  const visibleTurns = useMemo(
+    () => (hiddenCount > 0 ? turns.slice(hiddenCount) : turns),
+    [turns, hiddenCount],
+  )
 
   const handleScroll = () => {
     const el = scrollRef.current
@@ -672,7 +682,16 @@ export function MessageList({
     if (matchTurnIds.length === 0) return
     const wrapped = (idx + matchTurnIds.length) % matchTurnIds.length
     setFindMatchIdx(wrapped)
-    turnRefs.current[matchTurnIds[wrapped]]?.scrollIntoView({ block: 'center', behavior: 'smooth' })
+    const targetId = matchTurnIds[wrapped]
+    const fullIdx = turns.findIndex((t) => t.id === targetId)
+    if (fullIdx >= 0 && fullIdx < hiddenCount) {
+      setVisibleLimit(turns.length - fullIdx + 10)
+      window.requestAnimationFrame(() => {
+        turnRefs.current[targetId]?.scrollIntoView({ block: 'center', behavior: 'smooth' })
+      })
+      return
+    }
+    turnRefs.current[targetId]?.scrollIntoView({ block: 'center', behavior: 'smooth' })
   }
 
   const callbacksRef = useRef({ onEditResend, onResend, onRewindTo, onForkFrom, editDraft })
@@ -837,11 +856,34 @@ export function MessageList({
         tabIndex={-1}
       >
         <div className="acp-messages-inner">
-          {turns.map((turn, idx) => (
+          {hiddenCount > 0 && (
+            <div className="acp-earlier-bar" data-testid="load-earlier-turns">
+              <span className="muted-xs">
+                Showing latest {visibleTurns.length} of {turns.length} turns ({hiddenCount} earlier hidden for speed)
+              </span>
+              <div className="row-tight">
+                <button
+                  type="button"
+                  className="acp-btn acp-btn-xs"
+                  onClick={() => setVisibleLimit((v) => v + LOAD_MORE_TURNS_STEP)}
+                >
+                  Load {Math.min(LOAD_MORE_TURNS_STEP, hiddenCount)} earlier
+                </button>
+                <button
+                  type="button"
+                  className="acp-btn acp-btn-ghost acp-btn-xs"
+                  onClick={() => setVisibleLimit(turns.length)}
+                >
+                  Show all
+                </button>
+              </div>
+            </div>
+          )}
+          {visibleTurns.map((turn, idx) => (
             <TurnRow
               key={turn.id}
               turn={turn}
-              isLatestTurn={idx === turns.length - 1}
+              isLatestTurn={idx === visibleTurns.length - 1}
               isLastUserTurn={turn.id === lastUserTurnId}
               promptInFlight={promptInFlight}
               agentKind={agentKind}

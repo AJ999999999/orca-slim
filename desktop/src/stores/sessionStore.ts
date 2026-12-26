@@ -149,6 +149,11 @@ function ensureAssistantTurn(
 ): ChatTurnItem[] {
   const last = turns[turns.length - 1]
   if (last && last.role === 'assistant' && (!turnId || !last.turnId || last.turnId === turnId)) {
+    if (turnId && !last.turnId) {
+      const copy = turns.slice()
+      copy[copy.length - 1] = { ...last, turnId }
+      return copy
+    }
     return turns
   }
   const next: ChatTurnItem = {
@@ -209,6 +214,22 @@ export function applyAcpEventToView(
         lastSeq: nextSeq,
         nativeSessionId: ev.native_session_id,
       }
+
+    case 'native_user_prompt': {
+      const finalized = view.turns.map((t) => settleTurn(t, 'completed'))
+      finalized.push({
+        id: `user-${seq}`,
+        role: 'user',
+        turnId,
+        epoch,
+        createdAt: typeof ev.created_at === 'number' ? ev.created_at : timestamp,
+        text: ev.text,
+        thinking: '',
+        tools: [],
+        childAgents: [],
+      })
+      return { ...view, turns: finalized, lastSeq: nextSeq }
+    }
 
     case 'text_delta': {
       const turns = updateLastAssistant(view.turns, epoch, turnId, timestamp, seq, (turn) => ({
@@ -376,31 +397,92 @@ export function applyAcpEventToView(
   }
 }
 
+/**
+ * O(N) single-pass mutable reducer for batch journal hydration (replaces O(N^2) per-event cloning).
+ */
 export function reduceJournalToView(
   events: JournalEventRecord[],
   session?: AgentSessionRecord | null,
+  initialView?: ReducedSessionView | null,
 ): ReducedSessionView {
-  let view: ReducedSessionView = {
-    turns: [],
-    plan: [],
-    usage: session?.last_usage ?? null,
-    compaction: {
-      phase: session?.compaction_deadline_at ? 'scheduled' : 'idle',
-      deadlineAtMs: session?.compaction_deadline_at ?? null,
-      contextEpoch: session?.context_epoch ?? 1,
-      autoCompactDisabled: false,
-    },
-    lastSeq: 0,
-    nativeSessionId: session?.native_session_id ?? null,
-    exitedReason: null,
+  const turns: ChatTurnItem[] = initialView ? initialView.turns.map((t) => ({ ...t, tools: t.tools.slice(), segments: t.segments ? t.segments.slice() : [], childAgents: t.childAgents.slice() })) : []
+  let plan: PlanEntry[] = initialView ? initialView.plan.slice() : []
+  let usage: ContextUsage | null = initialView ? initialView.usage : (session?.last_usage ?? null)
+  let compaction: CompactionViewState = initialView
+    ? { ...initialView.compaction }
+    : {
+        phase: session?.compaction_deadline_at ? 'scheduled' : 'idle',
+        deadlineAtMs: session?.compaction_deadline_at ?? null,
+        contextEpoch: session?.context_epoch ?? 1,
+        autoCompactDisabled: false,
+      }
+  let lastSeq = initialView ? initialView.lastSeq : 0
+  let nativeSessionId = initialView ? initialView.nativeSessionId : (session?.native_session_id ?? null)
+  let exitedReason: string | null = initialView ? initialView.exitedReason : null
+
+  // Per-turn O(1) tool/segment/child lookup maps for the active assistant turn.
+  let activeAssistantRef: ChatTurnItem | null = null
+  let activeToolIdx = new Map<string, number>()
+  let activeSegToolIds = new Set<string>()
+  let activeChildIdx = new Map<string, number>()
+
+  const syncActiveMaps = (turn: ChatTurnItem) => {
+    if (activeAssistantRef === turn) return
+    activeAssistantRef = turn
+    activeToolIdx = new Map()
+    turn.tools.forEach((t, i) => activeToolIdx.set(t.callId, i))
+    activeSegToolIds = new Set()
+    for (const seg of turn.segments ?? []) {
+      if (seg.kind === 'tool') activeSegToolIds.add(seg.callId)
+    }
+    activeChildIdx = new Map()
+    turn.childAgents.forEach((c, i) => activeChildIdx.set(c.childId, i))
+  }
+
+  const getOrCreateAssistant = (
+    epoch: number,
+    turnId: string | null,
+    timestamp: number,
+    seq: number,
+  ): ChatTurnItem => {
+    const last = turns[turns.length - 1]
+    if (last && last.role === 'assistant' && (!turnId || !last.turnId || last.turnId === turnId)) {
+      if (turnId && !last.turnId) last.turnId = turnId
+      syncActiveMaps(last)
+      return last
+    }
+    const created: ChatTurnItem = {
+      id: `assistant-${seq}-${timestamp}`,
+      role: 'assistant',
+      turnId,
+      epoch,
+      createdAt: timestamp,
+      text: '',
+      thinking: '',
+      tools: [],
+      segments: [],
+      childAgents: [],
+      streaming: true,
+    }
+    turns.push(created)
+    syncActiveMaps(created)
+    return created
+  }
+
+  const settlePreviousIfNeeded = (fallbackStatus: 'completed' | 'denied') => {
+    const last = turns[turns.length - 1]
+    if (last && (last.streaming || last.tools.some((t) => t.status === 'running'))) {
+      turns[turns.length - 1] = settleTurn(last, fallbackStatus)
+      activeAssistantRef = null
+    }
   }
 
   for (const record of events) {
-    view.lastSeq = Math.max(view.lastSeq, record.seq)
+    if (record.seq > lastSeq) lastSeq = record.seq
     if (record.event_type === 'user.prompt') {
       const text = typeof record.payload.text === 'string' ? record.payload.text : ''
-      const finalized = view.turns.map((t) => settleTurn(t, 'completed'))
-      finalized.push({
+      settlePreviousIfNeeded('completed')
+      turns.push({
         id: `user-${record.seq}`,
         role: 'user',
         turnId: record.turn_id,
@@ -411,57 +493,210 @@ export function reduceJournalToView(
         tools: [],
         childAgents: [],
       })
-      view = { ...view, turns: finalized }
+      activeAssistantRef = null
     } else if (record.event_type === 'user.reply') {
       const kind = typeof record.payload.kind === 'string' ? record.payload.kind : 'prompt'
       const decision =
         typeof record.payload.decision === 'string' ? record.payload.decision : 'submitted'
-      view = {
-        ...view,
-        turns: [
-          ...view.turns,
-          {
-            id: `reply-${record.seq}`,
-            role: 'system',
+      turns.push({
+        id: `reply-${record.seq}`,
+        role: 'system',
+        turnId: record.turn_id,
+        epoch: record.epoch,
+        createdAt: record.created_at,
+        text: `Replied to ${kind} request: ${decision}`,
+        thinking: '',
+        tools: [],
+        childAgents: [],
+      })
+      activeAssistantRef = null
+    } else if (record.event_type === 'acp.event') {
+      const ev = parseAcpEvent(record.payload)
+      if (!ev) continue
+      const ts = record.created_at
+      switch (ev.type) {
+        case 'session_ready':
+          nativeSessionId = ev.native_session_id
+          break
+        case 'native_user_prompt':
+          settlePreviousIfNeeded('completed')
+          turns.push({
+            id: `user-${record.seq}`,
+            role: 'user',
             turnId: record.turn_id,
             epoch: record.epoch,
-            createdAt: record.created_at,
-            text: `Replied to ${kind} request: ${decision}`,
+            createdAt: typeof ev.created_at === 'number' ? ev.created_at : ts,
+            text: ev.text,
             thinking: '',
             tools: [],
             childAgents: [],
-          },
-        ],
-      }
-    } else if (record.event_type === 'acp.event') {
-      const parsed = parseAcpEvent(record.payload)
-      if (parsed) {
-        view = applyAcpEventToView(view, parsed, {
-          seq: record.seq,
-          epoch: record.epoch,
-          turnId: record.turn_id,
-          timestamp: record.created_at,
-        })
+          })
+          activeAssistantRef = null
+          break
+        case 'text_delta': {
+          const turn = getOrCreateAssistant(record.epoch, record.turn_id, ts, record.seq)
+          turn.text += ev.text
+          turn.streaming = true
+          const segs = turn.segments ?? (turn.segments = [])
+          const lastSeg = segs[segs.length - 1]
+          if (lastSeg && lastSeg.kind === 'text') {
+            lastSeg.text += ev.text
+          } else {
+            segs.push({ kind: 'text', text: ev.text })
+          }
+          break
+        }
+        case 'thinking_delta': {
+          const turn = getOrCreateAssistant(record.epoch, record.turn_id, ts, record.seq)
+          turn.thinking += ev.text
+          turn.streaming = true
+          break
+        }
+        case 'tool_update': {
+          const turn = getOrCreateAssistant(record.epoch, record.turn_id, ts, record.seq)
+          const hasStatus = typeof ev.status === 'string' && ev.status.trim().length > 0
+          const existingIdx = activeToolIdx.get(ev.call_id)
+          if (existingIdx !== undefined) {
+            const prev = turn.tools[existingIdx]
+            turn.tools[existingIdx] = {
+              ...prev,
+              name: mergeToolName(prev.name, ev.name),
+              kind: ev.kind || prev.kind,
+              status: hasStatus ? normalizeToolStatus(ev.status) : prev.status,
+              rawStatus: hasStatus ? ev.status : prev.rawStatus,
+              childAgentId: ev.child_agent_id ?? prev.childAgentId,
+              locations: mergeToolLocations(prev.locations, ev.locations),
+              input: ev.input !== undefined ? ev.input : prev.input,
+              output: ev.output !== undefined ? ev.output : prev.output,
+              diff: ev.diff !== undefined ? ev.diff : prev.diff,
+              updatedAt: ts,
+              seq: record.seq,
+            }
+          } else {
+            const normalized = hasStatus ? normalizeToolStatus(ev.status) : 'running'
+            activeToolIdx.set(ev.call_id, turn.tools.length)
+            turn.tools.push({
+              callId: ev.call_id,
+              name: (ev.name ?? '').trim() || 'tool',
+              kind: ev.kind ?? null,
+              status: normalized,
+              rawStatus: hasStatus ? ev.status : 'running',
+              childAgentId: ev.child_agent_id ?? null,
+              locations: mergeToolLocations(undefined, ev.locations),
+              input: ev.input,
+              output: ev.output,
+              diff: ev.diff ?? null,
+              startedAt: ts,
+              updatedAt: ts,
+              seq: record.seq,
+            })
+          }
+          if (!activeSegToolIds.has(ev.call_id)) {
+            activeSegToolIds.add(ev.call_id)
+            const segs = turn.segments ?? (turn.segments = [])
+            segs.push({ kind: 'tool', callId: ev.call_id })
+          }
+          break
+        }
+        case 'plan_update':
+          plan = Array.isArray(ev.entries)
+            ? ev.entries
+                .filter((e) => e && typeof e.content === 'string' && e.content.trim().length > 0)
+                .map((e) => ({
+                  content: e.content.trim(),
+                  status: normalizePlanStatus(e.status || 'pending'),
+                  priority: e.priority ?? null,
+                }))
+            : []
+          break
+        case 'child_session_event': {
+          const turn = getOrCreateAssistant(record.epoch, record.turn_id, ts, record.seq)
+          const step = {
+            seq: record.seq,
+            kind: ev.kind,
+            path: ev.path ?? null,
+            summary: ev.summary,
+            timestamp: ts,
+          }
+          const cIdx = activeChildIdx.get(ev.child_id)
+          if (cIdx !== undefined) {
+            const prev = turn.childAgents[cIdx]
+            prev.status = ev.kind === 'status' ? ev.summary : prev.status
+            prev.steps.push(step)
+            prev.lastSummary = ev.summary
+            prev.updatedAt = ts
+          } else {
+            activeChildIdx.set(ev.child_id, turn.childAgents.length)
+            turn.childAgents.push({
+              childId: ev.child_id,
+              status: ev.kind === 'status' ? ev.summary : 'active',
+              steps: [step],
+              lastSummary: ev.summary,
+              updatedAt: ts,
+            })
+          }
+          break
+        }
+        case 'usage_update':
+          usage = ev.usage
+          break
+        case 'compaction_state':
+          compaction = {
+            ...compaction,
+            phase: ev.phase,
+            deadlineAtMs: ev.deadline_at_ms ?? null,
+            contextEpoch: ev.context_epoch,
+          }
+          break
+        case 'session_exit':
+          settlePreviousIfNeeded('denied')
+          turns.push({
+            id: `system-exit-${record.seq}-${ts}`,
+            role: 'system',
+            turnId: record.turn_id,
+            epoch: record.epoch,
+            createdAt: ts,
+            text: `Session exited: ${ev.reason}`,
+            thinking: '',
+            tools: [],
+            childAgents: [],
+          })
+          exitedReason = ev.reason
+          activeAssistantRef = null
+          break
+        default:
+          break
       }
     }
   }
 
-  // Mark all historical loaded turns as non-streaming and settle any dangling running tools
-  view = {
-    ...view,
-    turns: view.turns.map((t) => settleTurn(t, 'completed')),
+  for (let i = 0; i < turns.length; i += 1) {
+    turns[i] = settleTurn(turns[i], 'completed')
   }
-  return view
+
+  return {
+    turns,
+    plan,
+    usage,
+    compaction,
+    lastSeq,
+    nativeSessionId,
+    exitedReason,
+  }
 }
 
 export interface NativeSyncReport {
   imported: number
   healed_tools: number
+  healed_unanswered?: boolean
   file_size: number
   synced_offset: number
+  min_imported_ts?: number | null
+  last_seq?: number | null
   last_client_name: string | null
   model: string | null
   stale_acp_detached: boolean
+  skipped_active_acp?: boolean
 }
 
 export interface NativeCliSessionInfo {
@@ -498,6 +733,30 @@ export interface CopilotSessionCatalogItem {
   updated_at: number
 }
 
+const NOISE_SESSION_MIN_BYTES = 4096
+const NOISE_PATH_SEGMENTS = [
+  '/appdata/local/temp/',
+  '/tmp/',
+  '/temp/',
+  '/scratchpad',
+  'fusion-runtime-',
+  'af-replay-exec',
+  'orca-slim-probe',
+]
+
+/** Identifies low-signal CLI clutter (empty <4 KB sessions or temp/harness directories)
+ *  so `All Copilot Sessions` stays focused on real workspace sessions by default. */
+export function isNoiseCopilotSession(item: CopilotSessionCatalogItem): boolean {
+  if (item.source === 'orca' || item.session_id) return false
+  if ((item.labels?.length ?? 0) > 0) return false
+  if ((item.events_size_bytes ?? 0) < NOISE_SESSION_MIN_BYTES) return true
+  if (item.project_id) return false
+  const norm = (item.cwd ?? '').replace(/\\/g, '/').toLowerCase()
+  if (!norm) return true
+  if (norm.endsWith('/testorca') || norm.includes('/testorca/')) return true
+  return NOISE_PATH_SEGMENTS.some((seg) => norm.includes(seg))
+}
+
 let activeEventUnsub: (() => void) | null = null
 
 interface SessionState {
@@ -525,6 +784,13 @@ interface SessionState {
   selectSession: (sessionId: string) => Promise<void>
   syncNativeSession: (sessionIdOverride?: string) => Promise<NativeSyncReport | null>
   detachSession: (sessionIdOverride?: string) => Promise<boolean>
+  openInCli: (params: {
+    sessionId?: string | null
+    nativeSessionId?: string | null
+    cwd?: string | null
+    worktreeId?: string | null
+    permissionMode?: string | null
+  }) => Promise<{ ptyId: string | null; watching: boolean } | null>
   listNativeCliSessions: (worktreeId: string) => Promise<NativeCliSessionInfo[]>
   loadAllCopilotSessions: () => Promise<CopilotSessionCatalogItem[]>
   updateSessionMeta: (params: {
@@ -688,11 +954,16 @@ export const useSessionStore = create<SessionState>((set, get) => ({
     )
 
     try {
-      // Pull any external Copilot CLI turns before hydrating journal events so dual-mode stays seamless.
+      // Pull any external Copilot CLI turns and attach live file watcher before hydrating journal events.
       if (session?.agent_kind === 'copilot' && session.native_session_id) {
-        const syncReport = await daemonRpc<NativeSyncReport>('session.sync_native', {
-          session_id: sessionId,
-        }).catch(() => null)
+        const [syncReport] = await Promise.all([
+          daemonRpc<NativeSyncReport>('session.sync_native', {
+            session_id: sessionId,
+          }).catch(() => null),
+          daemonRpc('session.watch_native', {
+            session_id: sessionId,
+          }).catch(() => null),
+        ])
         if (syncReport && get().activeSessionId === sessionId) {
           set({ lastNativeSync: syncReport })
         }
@@ -706,6 +977,7 @@ export const useSessionStore = create<SessionState>((set, get) => ({
       ])
       if (get().activeSessionId !== sessionId) return
       const reduced = reduceJournalToView(events, session)
+      const persistedEffort = caps?.current_effort ?? session?.effort ?? null
       set((s) => ({
         turns: reduced.turns,
         plan: reduced.plan,
@@ -716,10 +988,9 @@ export const useSessionStore = create<SessionState>((set, get) => ({
         capabilitiesBySession: caps
           ? { ...s.capabilitiesBySession, [sessionId]: caps }
           : s.capabilitiesBySession,
-        effortBySession:
-          caps?.current_effort
-            ? { ...s.effortBySession, [sessionId]: caps.current_effort }
-            : s.effortBySession,
+        effortBySession: persistedEffort
+          ? { ...s.effortBySession, [sessionId]: persistedEffort }
+          : s.effortBySession,
       }))
       hydrating = false
       for (const notif of buffered) {
@@ -734,9 +1005,12 @@ export const useSessionStore = create<SessionState>((set, get) => ({
   },
 
   syncNativeSession: async (sessionIdOverride) => {
-    const sid = sessionIdOverride ?? get().activeSessionId
+    const state = get()
+    // Re-entrancy & live-ACP-turn guard: never race concurrent syncs or interrupt an in-flight Chat turn.
+    if (state.syncingNative || state.promptInFlight) return null
+    const sid = sessionIdOverride ?? state.activeSessionId
     if (!sid) return null
-    const session = get().sessions.find((s) => s.id === sid) ?? null
+    const session = state.sessions.find((s) => s.id === sid) ?? null
     if (!session || session.agent_kind !== 'copilot' || !session.native_session_id) {
       return null
     }
@@ -745,20 +1019,49 @@ export const useSessionStore = create<SessionState>((set, get) => ({
       const report = await daemonRpc<NativeSyncReport>('session.sync_native', {
         session_id: sid,
       })
+      if (report.skipped_active_acp) return report
       set((s) => ({
         lastNativeSync: report,
-        sessions: report.model
-          ? s.sessions.map((rec) => (rec.id === sid ? { ...rec, model: report.model } : rec))
-          : s.sessions,
+        sessions: s.sessions.map((rec) => {
+          if (rec.id !== sid) return rec
+          return {
+            ...rec,
+            ...(report.model ? { model: report.model } : {}),
+            ...(report.stale_acp_detached && rec.status === 'live' ? { status: 'detached' } : {}),
+          }
+        }),
       }))
-      if ((report.imported > 0 || report.healed_tools > 0) && get().activeSessionId === sid) {
+      if (
+        (report.imported > 0 || report.healed_tools > 0 || report.healed_unanswered) &&
+        get().activeSessionId === sid
+      ) {
+        const cur = get()
+        const lastTurnTs = cur.turns.length > 0 ? cur.turns[cur.turns.length - 1].createdAt : 0
+        const canIncrementalTail =
+          cur.lastSeq > 0 &&
+          !report.healed_tools &&
+          !report.healed_unanswered &&
+          typeof report.min_imported_ts === 'number' &&
+          report.min_imported_ts >= lastTurnTs
+
         const events = await daemonRpc<JournalEventRecord[]>('session.events', {
           session_id: sid,
-          since_seq: 0,
+          since_seq: canIncrementalTail ? cur.lastSeq : 0,
         })
         if (get().activeSessionId === sid) {
           const updatedSession = get().sessions.find((s) => s.id === sid) ?? session
-          const reduced = reduceJournalToView(events, updatedSession)
+          const baseView: ReducedSessionView | null = canIncrementalTail
+            ? {
+                turns: cur.turns,
+                plan: cur.plan,
+                usage: cur.usage,
+                compaction: cur.compaction,
+                lastSeq: cur.lastSeq,
+                nativeSessionId: updatedSession.native_session_id ?? null,
+                exitedReason: null,
+              }
+            : null
+          const reduced = reduceJournalToView(events, updatedSession, baseView)
           set({
             turns: reduced.turns,
             plan: reduced.plan,
@@ -782,10 +1085,42 @@ export const useSessionStore = create<SessionState>((set, get) => ({
     if (!sid) return false
     try {
       await daemonRpc('session.detach', { session_id: sid })
+      set((s) => ({
+        sessions: s.sessions.map((rec) =>
+          rec.id === sid && rec.status === 'live' ? { ...rec, status: 'detached' } : rec,
+        ),
+      }))
       return true
     } catch (err) {
       set({ error: err instanceof Error ? err.message : String(err) })
       return false
+    }
+  },
+
+  openInCli: async ({ sessionId, nativeSessionId, cwd, worktreeId, permissionMode }) => {
+    try {
+      const res = await daemonRpc<{
+        pty?: { id: string }
+        detached?: boolean
+        watching?: boolean
+      }>('session.open_in_cli', {
+        session_id: sessionId || undefined,
+        native_session_id: nativeSessionId || undefined,
+        cwd: cwd || undefined,
+        worktree_id: worktreeId || undefined,
+        permission_mode: permissionMode || undefined,
+      })
+      if (sessionId) {
+        set((s) => ({
+          sessions: s.sessions.map((rec) =>
+            rec.id === sessionId && rec.status === 'live' ? { ...rec, status: 'detached' } : rec,
+          ),
+        }))
+      }
+      return { ptyId: res.pty?.id ?? null, watching: Boolean(res.watching) }
+    } catch (err) {
+      set({ error: err instanceof Error ? err.message : String(err) })
+      return null
     }
   },
 
@@ -894,9 +1229,13 @@ export const useSessionStore = create<SessionState>((set, get) => ({
     if (state.promptInFlight) {
       await state.cancelSession()
     }
-    // If retrying/editing the unanswered final user turn, replace its local entry cleanly instead of stacking duplicates.
+    // If retrying/editing the unanswered final user turn, supersede both SQLite and local UI cleanly.
+    const sid = get().activeSessionId
     const latest = get().turns[get().turns.length - 1]
     if (latest && latest.id === turn.id && latest.role === 'user') {
+      if (sid) {
+        await daemonRpc('session.supersede_last_user_turn', { session_id: sid }).catch(() => null)
+      }
       set((s) => ({
         turns: s.turns.slice(0, -1),
       }))
@@ -1127,7 +1466,17 @@ export const useSessionStore = create<SessionState>((set, get) => ({
         }))
       }
     } catch (err) {
-      set({ error: err instanceof Error ? err.message : String(err) })
+      const msg = err instanceof Error ? err.message : String(err)
+      // If session.prompt failed before persisting (e.g. CLI lock contention), remove the phantom local bubble.
+      set((s) => {
+        const last = s.turns[s.turns.length - 1]
+        const removeOptimistic =
+          sid === s.activeSessionId && last && last.id === optimisticUserTurn.id
+        return {
+          error: msg,
+          turns: removeOptimistic ? s.turns.slice(0, -1) : s.turns,
+        }
+      })
     } finally {
       if (sid === get().activeSessionId) {
         set((s) => ({

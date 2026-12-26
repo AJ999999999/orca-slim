@@ -23,6 +23,7 @@ pub struct SpawnPtyOptions {
     pub worktree_id: Option<String>,
     pub cwd: PathBuf,
     pub shell: Option<String>,
+    pub args: Vec<String>,
     pub cols: u16,
     pub rows: u16,
 }
@@ -85,7 +86,7 @@ impl PtyHost {
             .map_err(|e| PtyError::Backend(e.to_string()))?;
 
         let shell = opts.shell.unwrap_or_else(default_shell);
-        let mut cmd = CommandBuilder::new(&shell);
+        let mut cmd = build_pty_command(&shell, &opts.args);
         cmd.cwd(&opts.cwd);
 
         let child = pair
@@ -382,6 +383,55 @@ pub fn encode_base64(input: &[u8]) -> String {
         }
     }
     out
+}
+
+fn build_pty_command(program: &str, args: &[String]) -> CommandBuilder {
+    #[cfg(windows)]
+    {
+        if !args.is_empty() {
+            let resolved = resolve_windows_program(program);
+            let lower = resolved.to_ascii_lowercase();
+            if lower.ends_with(".cmd") || lower.ends_with(".bat") {
+                let mut cmd = CommandBuilder::new("cmd.exe");
+                cmd.arg("/d");
+                cmd.arg("/s");
+                cmd.arg("/c");
+                cmd.arg(&resolved);
+                for a in args {
+                    cmd.arg(a);
+                }
+                return cmd;
+            }
+            let mut cmd = CommandBuilder::new(&resolved);
+            for a in args {
+                cmd.arg(a);
+            }
+            return cmd;
+        }
+    }
+    let mut cmd = CommandBuilder::new(program);
+    for a in args {
+        cmd.arg(a);
+    }
+    cmd
+}
+
+#[cfg(windows)]
+fn resolve_windows_program(bin: &str) -> String {
+    let p = std::path::Path::new(bin);
+    if p.components().count() > 1 || p.extension().is_some() {
+        return bin.to_string();
+    }
+    let path_val = std::env::var("PATH").unwrap_or_default();
+    for dir in std::env::split_paths(&path_val) {
+        for ext in [".exe", ".cmd", ".bat"] {
+            let candidate = dir.join(format!("{bin}{ext}"));
+            if candidate.is_file() {
+                return candidate.to_string_lossy().into_owned();
+            }
+        }
+    }
+    bin.to_string()
 }
 
 fn default_shell() -> String {

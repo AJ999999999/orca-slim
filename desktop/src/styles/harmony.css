@@ -649,13 +649,21 @@
   max-width: 165px;
 }
 
+.composer-pill-select option,
+.composer-pill-select optgroup {
+  background-color: var(--popover);
+  color: var(--popover-foreground);
+}
+
 .composer-pill-select:hover:not(:disabled) {
   background: var(--pill-hover-bg);
   color: var(--foreground);
   border-color: var(--border);
 }
 
+.composer-pill-select:focus,
 .composer-pill-select:focus-visible {
+  background-color: var(--popover);
   border-color: var(--ring);
   color: var(--foreground);
 }

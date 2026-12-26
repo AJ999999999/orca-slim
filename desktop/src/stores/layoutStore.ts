@@ -147,6 +147,7 @@ export function applyThemeClass(theme: ThemeMode): void {
   const root = document.documentElement
   root.classList.remove('dark', 'light', 'sanguo')
   root.classList.add(theme)
+  root.style.colorScheme = theme === 'light' ? 'light' : 'dark'
 }
 
 function loadPersistedLayout(): PersistedLayoutV2 {

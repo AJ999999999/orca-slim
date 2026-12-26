@@ -142,6 +142,30 @@ textarea {
   transition: border-color 120ms ease, box-shadow 120ms ease;
 }
 
+select {
+  color-scheme: inherit;
+}
+
+select option,
+select optgroup {
+  background-color: var(--popover);
+  color: var(--popover-foreground);
+}
+
+.dark select,
+.sanguo select {
+  color-scheme: dark;
+}
+
+.light select {
+  color-scheme: light;
+}
+
+.sanguo select option:checked {
+  background-color: var(--accent);
+  color: var(--primary);
+}
+
 input::placeholder,
 textarea::placeholder {
   color: var(--muted-foreground);

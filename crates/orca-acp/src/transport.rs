@@ -506,6 +506,10 @@ pub fn map_effort_to_supported(requested: &str, supported: &[AcpConfigChoice]) -
         .unwrap_or_else(|| req.to_string())
 }
 
+/// Collision-free boundary inserted between Orca workspace instructions and the user's
+/// first prompt so `native_sync` never splits early on horizontal rules (`---`) inside `AGENTS.md`.
+pub const ORCA_PROMPT_BOUNDARY: &str = "\n\n<!-- orca-prompt-boundary -->\n\n";
+
 /// Single-protocol ACP JSON-RPC stdio transport supporting `copilot --acp` and `agy acp`.
 pub struct AcpTransportSession {
     pub session_id: String,
@@ -572,11 +576,17 @@ impl AcpTransportSession {
         };
 
         let created = proc.request(create_method, session_params).await?;
-        let native_id = created
+        let raw_native_id = created
             .get("sessionId")
             .and_then(Value::as_str)
-            .unwrap_or("acp-session")
-            .to_string();
+            .unwrap_or("acp-session");
+        let native_id = if is_safe_probe_session_id(raw_native_id) {
+            raw_native_id.to_string()
+        } else {
+            return Err(AcpError::Protocol(format!(
+                "provider returned unsafe sessionId: {raw_native_id:?}"
+            )));
+        };
         let mut capabilities = parse_session_capabilities(&created);
 
         // Apply permission, model, effort, and context_window options if requested
@@ -680,7 +690,8 @@ impl AcpTransportSession {
                 .instructions_text
                 .clone()
                 .filter(|s| !s.trim().is_empty()),
-            sent_instructions: AtomicBool::new(false),
+            // Resumed sessions already received workspace instructions on turn 1; never re-inject on CLI <-> Chat switch.
+            sent_instructions: AtomicBool::new(opts.resume_native_id.is_some()),
             proc,
         }))
     }
@@ -718,7 +729,7 @@ impl AcpTransportSession {
             && !self.sent_instructions.swap(true, Ordering::SeqCst)
         {
             if let Some(ref instr) = self.instructions_text {
-                format!("{instr}\n\n---\n\n{text}")
+                format!("{instr}{ORCA_PROMPT_BOUNDARY}{text}")
             } else {
                 text.to_string()
             }
@@ -922,7 +933,7 @@ pub async fn discover_agent_capabilities(
 
 fn is_safe_probe_session_id(id: &str) -> bool {
     !id.is_empty()
-        && id != "."
+        && !id.starts_with('.')
         && id != ".."
         && !id.contains("..")
         && id

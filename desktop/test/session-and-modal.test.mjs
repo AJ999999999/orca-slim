@@ -4,9 +4,8 @@ import { installTsImportHooks } from './_ts-loader.mjs'
 
 installTsImportHooks()
 
-const { applyAcpEventToView, normalizeToolStatus, reduceJournalToView } = await import(
-  '../src/stores/sessionStore.ts'
-)
+const { applyAcpEventToView, isNoiseCopilotSession, normalizeToolStatus, reduceJournalToView } =
+  await import('../src/stores/sessionStore.ts')
 const { canonicalPromptKey, useAcpModalStore } = await import('../src/stores/acpModalStore.ts')
 
 describe('sessionStore pure reducers', () => {
@@ -357,6 +356,89 @@ describe('sessionStore pure reducers', () => {
     const exitedTool = exitedAssistant?.tools.find((t) => t.callId === 'live-2')
     assert.equal(exitedTool?.status, 'denied')
   })
+
+  it('folds incremental CLI tail deltas and live native_user_prompt events in O(N) while backfilling turnId', () => {
+    const baseEvents = [
+      {
+        seq: 1,
+        session_id: 's-4',
+        epoch: 1,
+        turn_id: 'i-1',
+        event_type: 'user.prompt',
+        payload: { text: 'Initial prompt' },
+        created_at: 1000,
+      },
+      {
+        seq: 2,
+        session_id: 's-4',
+        epoch: 1,
+        turn_id: null,
+        event_type: 'acp.event',
+        payload: {
+          type: 'tool_update',
+          call_id: 't1',
+          name: 'edit main.rs',
+          status: 'completed',
+          child_agent_id: null,
+        },
+        created_at: 1100,
+      },
+      {
+        seq: 3,
+        session_id: 's-4',
+        epoch: 1,
+        turn_id: 'i-1',
+        event_type: 'acp.event',
+        payload: { type: 'text_delta', text: 'Done!' },
+        created_at: 1200,
+      },
+    ]
+
+    const base = reduceJournalToView(baseEvents)
+    assert.equal(base.turns.length, 2)
+    // Backfilled turnId onto assistant turn that started with a turnId: null tool
+    assert.equal(base.turns[1].turnId, 'i-1')
+
+    // Incremental tail fold from since_seq: 3
+    const tail = reduceJournalToView(
+      [
+        {
+          seq: 4,
+          session_id: 's-4',
+          epoch: 1,
+          turn_id: 'i-2',
+          event_type: 'user.prompt',
+          payload: { text: 'CLI follow-up', source: 'copilot_cli' },
+          created_at: 2000,
+        },
+        {
+          seq: 5,
+          session_id: 's-4',
+          epoch: 1,
+          turn_id: 'i-2',
+          event_type: 'acp.event',
+          payload: { type: 'text_delta', text: 'CLI reply' },
+          created_at: 2100,
+        },
+      ],
+      null,
+      base,
+    )
+    assert.equal(tail.turns.length, 4)
+    assert.equal(tail.turns[2].text, 'CLI follow-up')
+    assert.equal(tail.turns[3].text, 'CLI reply')
+    assert.equal(tail.lastSeq, 5)
+
+    // Live observer push via native_user_prompt
+    const live = applyAcpEventToView(
+      tail,
+      { type: 'native_user_prompt', text: 'Live docked CLI prompt', created_at: 3000 },
+      { seq: 6, epoch: 1, turnId: 'i-3', timestamp: 3000 },
+    )
+    assert.equal(live.turns.length, 5)
+    assert.equal(live.turns[4].role, 'user')
+    assert.equal(live.turns[4].text, 'Live docked CLI prompt')
+  })
 })
 
 describe('acpModalStore FIFO prompt queue', () => {
@@ -430,5 +512,64 @@ describe('acpModalStore FIFO prompt queue', () => {
     } finally {
       globalThis.window = prevWindow
     }
+  })
+})
+
+describe('isNoiseCopilotSession', () => {
+  const baseItem = {
+    key: 'native:abc',
+    source: 'cli',
+    session_id: null,
+    native_session_id: 'abc',
+    title: null,
+    auto_name: null,
+    labels: [],
+    project_id: null,
+    project_name: null,
+    worktree_id: null,
+    cwd: 'D:\\Workspace\\orca-slim',
+    branch: null,
+    model: null,
+    permission_mode: 'auto',
+    status: 'cli',
+    last_client_name: 'github/cli',
+    events_size_bytes: 12000,
+    created_at: 1,
+    updated_at: 1,
+  }
+
+  it('hides empty and temp/harness CLI clutter while keeping Orca-linked, labeled, and workspace sessions', () => {
+    assert.equal(isNoiseCopilotSession(baseItem), false)
+    assert.equal(isNoiseCopilotSession({ ...baseItem, events_size_bytes: 1024 }), true)
+    assert.equal(
+      isNoiseCopilotSession({
+        ...baseItem,
+        cwd: 'C:\\Users\\ajpla\\AppData\\Local\\Temp\\claude\\fusion-runtime-123',
+      }),
+      true,
+    )
+    assert.equal(
+      isNoiseCopilotSession({ ...baseItem, cwd: 'D:\\Workspace\\TestOrca' }),
+      true,
+    )
+    // Never hide Orca-linked sessions even if small
+    assert.equal(
+      isNoiseCopilotSession({
+        ...baseItem,
+        source: 'orca',
+        session_id: 's-1',
+        events_size_bytes: 0,
+      }),
+      false,
+    )
+    // Never hide user-labeled CLI sessions even if small
+    assert.equal(
+      isNoiseCopilotSession({
+        ...baseItem,
+        events_size_bytes: 512,
+        labels: ['important'],
+      }),
+      false,
+    )
   })
 })

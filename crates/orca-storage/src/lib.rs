@@ -9,7 +9,7 @@ pub mod work_items;
 pub mod scheduler;
 
 pub use bot_chats::{BotChatMessageRecord, BotChatThreadRecord, NewBotChatMessageInput};
-pub use core_db::CoreDb;
+pub use core_db::{CoreDb, NativeSyncCheckpoint, PendingJournalEvent};
 pub use diff_comments::*;
 pub use governance::{
     ActionOutboxRecord, AutonomyGrantRecord, BotScheduleRecord, DreamingTrialRecord,

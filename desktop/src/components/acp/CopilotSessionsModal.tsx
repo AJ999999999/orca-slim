@@ -12,9 +12,10 @@ import {
   TerminalSquare,
   X,
 } from 'lucide-react'
-import { copyToClipboard, pathBasename } from '../../rpc'
+import { copyToClipboard, daemonRpc, pathBasename, type ProjectRecord } from '../../rpc'
 import { useLayoutStore } from '../../stores/layoutStore'
 import {
+  isNoiseCopilotSession,
   useSessionStore,
   type CopilotSessionCatalogItem,
 } from '../../stores/sessionStore'
@@ -65,6 +66,7 @@ export function CopilotSessionsModal() {
   const activeWorktreeId = useWorkspaceStore((s) => s.activeWorktreeId)
   const selectProject = useWorkspaceStore((s) => s.selectProject)
   const selectWorktree = useWorkspaceStore((s) => s.selectWorktree)
+  const refreshWorkspace = useWorkspaceStore((s) => s.refresh)
 
   const allCopilotSessions = useSessionStore((s) => s.allCopilotSessions)
   const loadingAllCopilot = useSessionStore((s) => s.loadingAllCopilot)
@@ -72,11 +74,12 @@ export function CopilotSessionsModal() {
   const loadAllCopilotSessions = useSessionStore((s) => s.loadAllCopilotSessions)
   const selectSession = useSessionStore((s) => s.selectSession)
   const attachNativeCliSession = useSessionStore((s) => s.attachNativeCliSession)
-  const detachSession = useSessionStore((s) => s.detachSession)
+  const openInCli = useSessionStore((s) => s.openInCli)
   const updateSessionMeta = useSessionStore((s) => s.updateSessionMeta)
 
   const [query, setQuery] = useState('')
   const [scope, setScope] = useState<ScopeFilter>('all')
+  const [showNoise, setShowNoise] = useState(false)
   const [selectedLabel, setSelectedLabel] = useState<string | null>(null)
   const [editingKey, setEditingKey] = useState<string | null>(null)
   const [titleDraft, setTitleDraft] = useState('')
@@ -111,38 +114,48 @@ export function CopilotSessionsModal() {
     return Array.from(counts.entries()).sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
   }, [allCopilotSessions])
 
-  const filtered = useMemo(() => {
+  const { filtered, hiddenNoiseCount } = useMemo(() => {
     const q = query.trim().toLowerCase()
-    return allCopilotSessions.filter((item) => {
+    const includeNoise = showNoise || q.length > 0
+    let hiddenNoise = 0
+    const kept: CopilotSessionCatalogItem[] = []
+    for (const item of allCopilotSessions) {
       if (scope === 'workspace' && activeWorktreeId && item.worktree_id !== activeWorktreeId) {
-        return false
+        continue
       }
       if (scope === 'cli' && item.source !== 'cli' && item.last_client_name !== 'github/cli') {
-        return false
+        continue
       }
-      if (scope === 'live' && item.status !== 'live') {
-        return false
+      if (scope === 'live' && item.status !== 'live' && item.status !== 'detached') {
+        continue
       }
       if (selectedLabel && !(item.labels ?? []).some((l) => l.toLowerCase() === selectedLabel.toLowerCase())) {
-        return false
+        continue
       }
-      if (!q) return true
-      const haystack = [
-        item.title ?? '',
-        item.auto_name ?? '',
-        ...(item.labels ?? []),
-        item.project_name ?? '',
-        item.cwd ?? '',
-        item.branch ?? '',
-        item.model ?? '',
-        item.native_session_id ?? '',
-        item.session_id ?? '',
-      ]
-        .join(' ')
-        .toLowerCase()
-      return haystack.includes(q)
-    })
-  }, [allCopilotSessions, scope, activeWorktreeId, selectedLabel, query])
+      if (!includeNoise && isNoiseCopilotSession(item)) {
+        hiddenNoise += 1
+        continue
+      }
+      if (q) {
+        const haystack = [
+          item.title ?? '',
+          item.auto_name ?? '',
+          ...(item.labels ?? []),
+          item.project_name ?? '',
+          item.cwd ?? '',
+          item.branch ?? '',
+          item.model ?? '',
+          item.native_session_id ?? '',
+          item.session_id ?? '',
+        ]
+          .join(' ')
+          .toLowerCase()
+        if (!haystack.includes(q)) continue
+      }
+      kept.push(item)
+    }
+    return { filtered: kept, hiddenNoiseCount: hiddenNoise }
+  }, [allCopilotSessions, scope, activeWorktreeId, selectedLabel, query, showNoise])
 
   if (!open) return null
 
@@ -190,37 +203,46 @@ export function CopilotSessionsModal() {
       setOpen(false)
       return
     }
-    if (item.native_session_id && activeProjectId && activeWorktreeId) {
-      await attachNativeCliSession(activeProjectId, activeWorktreeId, item.native_session_id)
-      setOpen(false)
+    if (item.native_session_id && item.cwd) {
+      // Never attach a CLI session to the wrong active worktree: register its actual folder first!
+      const folderName = pathBasename(item.cwd) || 'workspace'
+      const proj = await daemonRpc<ProjectRecord>('project.register', {
+        name: folderName,
+        root_path: item.cwd,
+      }).catch(() => null)
+      if (proj) {
+        await refreshWorkspace()
+        await selectProject(proj.id)
+        const targetWt =
+          useWorkspaceStore.getState().worktrees.find((w) => w.project_id === proj.id) ?? null
+        if (targetWt) {
+          selectWorktree(targetWt.id)
+          await attachNativeCliSession(proj.id, targetWt.id, item.native_session_id)
+          setOpen(false)
+        }
+      }
     }
   }
 
   const handleOpenInTerminal = async (item: CopilotSessionCatalogItem) => {
     if (!item.native_session_id) return
-    if (item.session_id) {
-      await detachSession(item.session_id)
-    }
+    const cwd =
+      item.cwd ||
+      useWorkspaceStore.getState().worktrees.find((w) => w.id === activeWorktreeId)?.path ||
+      null
+    const res = await openInCli({
+      sessionId: item.session_id,
+      nativeSessionId: item.native_session_id,
+      cwd,
+      worktreeId: item.worktree_id,
+      permissionMode: item.permission_mode,
+    })
+    if (!res) return
     setActiveWorkspace('build')
     setTerminalDockOpen(true)
-    const termStore = useTerminalStore.getState()
-    await termStore.refresh()
-    const cwd = item.cwd || useWorkspaceStore.getState().worktrees.find((w) => w.id === activeWorktreeId)?.path
-    let targetPty =
-      useTerminalStore.getState().ptys.find((p) => !p.exited && (!item.worktree_id || p.worktree_id === item.worktree_id)) ??
-      null
-    if (!targetPty && cwd) {
-      targetPty = await useTerminalStore.getState().spawn(cwd, item.worktree_id)
-    } else if (targetPty) {
-      useTerminalStore.getState().selectPty(targetPty.id)
-    }
-    if (targetPty) {
-      const yolo =
-        item.permission_mode === 'full-access' || item.permission_mode === 'auto' ? ' --yolo' : ''
-      const cmd = `copilot --resume=${item.native_session_id}${yolo}\r`
-      window.setTimeout(() => {
-        void useTerminalStore.getState().writeInput(cmd, targetPty!.id)
-      }, 280)
+    await useTerminalStore.getState().refresh()
+    if (res.ptyId) {
+      useTerminalStore.getState().selectPty(res.ptyId)
     }
     setOpen(false)
   }
@@ -243,7 +265,11 @@ export function CopilotSessionsModal() {
           <div className="acp-modal-title">
             <MessagesSquare size={16} />
             <span>All Copilot Sessions</span>
-            <span className="acp-pill mono">{allCopilotSessions.length}</span>
+            <span className="acp-pill mono">
+              {filtered.length === allCopilotSessions.length
+                ? allCopilotSessions.length
+                : `${filtered.length} / ${allCopilotSessions.length}`}
+            </span>
           </div>
           <div className="row-tight">
             <button
@@ -309,6 +335,17 @@ export function CopilotSessionsModal() {
                 {label}
               </button>
             ))}
+            {(hiddenNoiseCount > 0 || showNoise) && (
+              <button
+                type="button"
+                className={`acp-tab acp-sessions-noise-toggle ${showNoise ? 'active' : ''}`}
+                aria-pressed={showNoise}
+                onClick={() => setShowNoise((v) => !v)}
+                title="Toggle empty (<4 KB) and temporary/scratchpad CLI sessions"
+              >
+                {showNoise ? 'Hide empty & temp' : `Show empty & temp (${hiddenNoiseCount})`}
+              </button>
+            )}
           </div>
 
           {allLabels.length > 0 && (
@@ -345,6 +382,15 @@ export function CopilotSessionsModal() {
           ) : filtered.length === 0 ? (
             <div className="acp-sessions-empty">
               <span>No Copilot sessions match your filter.</span>
+              {hiddenNoiseCount > 0 && !showNoise && (
+                <button
+                  type="button"
+                  className="acp-btn acp-btn-ghost acp-btn-xs"
+                  onClick={() => setShowNoise(true)}
+                >
+                  Show {hiddenNoiseCount} hidden empty &amp; temp
+                </button>
+              )}
             </div>
           ) : (
             filtered.map((item) => {
@@ -490,7 +536,7 @@ export function CopilotSessionsModal() {
                             <span>CLI</span>
                           </button>
                         )}
-                        {(item.session_id || item.project_id || activeProjectId) && (
+                        {(item.session_id || item.project_id || item.cwd) && (
                           <button
                             type="button"
                             className="acp-btn acp-btn-primary acp-btn-xs"
@@ -498,10 +544,18 @@ export function CopilotSessionsModal() {
                             title={
                               item.session_id
                                 ? 'Open this session in Chat'
-                                : 'Attach this CLI session and open in Chat'
+                                : item.project_id
+                                  ? 'Attach this CLI session and open in Chat'
+                                  : `Register ${item.cwd} and open this CLI session in Chat`
                             }
                           >
-                            <span>{item.session_id ? 'Open' : 'Attach'}</span>
+                            <span>
+                              {item.session_id
+                                ? 'Open'
+                                : item.project_id
+                                  ? 'Attach'
+                                  : 'Register & Open'}
+                            </span>
                           </button>
                         )}
                       </div>

@@ -87,7 +87,7 @@ export function AgentChatPanel({ projectId, worktreeId }: Props) {
     loadForWorktree,
     selectSession,
     syncNativeSession,
-    detachSession,
+    openInCli,
     listNativeCliSessions,
     attachNativeCliSession,
     updateSessionMeta,
@@ -125,7 +125,7 @@ export function AgentChatPanel({ projectId, worktreeId }: Props) {
       loadForWorktree: s.loadForWorktree,
       selectSession: s.selectSession,
       syncNativeSession: s.syncNativeSession,
-      detachSession: s.detachSession,
+      openInCli: s.openInCli,
       listNativeCliSessions: s.listNativeCliSessions,
       attachNativeCliSession: s.attachNativeCliSession,
       updateSessionMeta: s.updateSessionMeta,
@@ -263,35 +263,24 @@ export function AgentChatPanel({ projectId, worktreeId }: Props) {
       return
     }
     const nativeId = activeSession.native_session_id
-    // Detach live ACP transport first so Copilot CLI can resume without session lock contention.
-    await detachSession(activeSession.id)
+    const res = await openInCli({
+      sessionId: activeSession.id,
+      nativeSessionId: nativeId,
+      cwd: activeWorktree?.path ?? null,
+      worktreeId,
+      permissionMode: String(activeSession.permission_mode || 'auto'),
+    })
+    if (!res) return
     setTerminalDockOpen(true)
-
     const termStore = useTerminalStore.getState()
     await termStore.refresh()
-    const latestStore = useTerminalStore.getState()
-    let targetPty =
-      latestStore.ptys.find((p) => !p.exited && p.worktree_id === worktreeId) ??
-      latestStore.ptys.find((p) => !p.exited) ??
-      null
-    if (!targetPty && activeWorktree?.path) {
-      targetPty = await latestStore.spawn(activeWorktree.path, worktreeId)
-    } else if (targetPty) {
-      latestStore.selectPty(targetPty.id)
+    if (res.ptyId) {
+      useTerminalStore.getState().selectPty(res.ptyId)
     }
-    if (targetPty) {
-      const yoloFlag =
-        activeSession.permission_mode === 'full-access' || activeSession.permission_mode === 'auto'
-          ? ' --yolo'
-          : ''
-      const cmd = `copilot --resume=${nativeId}${yoloFlag}\r`
-      // Small delay so freshly spawned shell prompt is ready to accept input.
-      window.setTimeout(() => {
-        void useTerminalStore.getState().writeInput(cmd, targetPty!.id)
-      }, 280)
-      showCliToast(`Resumed ${nativeId.slice(0, 8)} in Terminal · turns sync back automatically`)
-    }
-  }, [activeSession, activeWorktree?.path, detachSession, setTerminalDockOpen, showCliToast, worktreeId])
+    showCliToast(
+      `Opened ${nativeId.slice(0, 8)} in dedicated CLI terminal${res.watching ? ' · live sync active' : ''}`,
+    )
+  }, [activeSession, activeWorktree?.path, openInCli, setTerminalDockOpen, showCliToast, worktreeId])
 
   const handleSyncCliNow = useCallback(async () => {
     if (worktreeId) {
@@ -922,18 +911,26 @@ export function AgentChatPanel({ projectId, worktreeId }: Props) {
               <button
                 type="button"
                 className={`acp-btn acp-btn-ghost acp-btn-xs ${cliPopoverOpen ? 'active' : ''}`}
-                disabled={syncingNative}
+                disabled={syncingNative || promptInFlight}
                 onClick={() => {
                   const next = !cliPopoverOpen
                   setCliPopoverOpen(next)
                   if (next) {
                     void listNativeCliSessions(worktreeId)
-                    if (activeSession?.agent_kind === 'copilot' && activeSession.native_session_id) {
+                    if (
+                      !promptInFlight &&
+                      activeSession?.agent_kind === 'copilot' &&
+                      activeSession.native_session_id
+                    ) {
                       void syncNativeSession(activeSession.id)
                     }
                   }
                 }}
-                title="Sync turns from Copilot CLI or attach a terminal session"
+                title={
+                  promptInFlight
+                    ? 'Sync paused while a Chat turn is streaming'
+                    : 'Sync turns from Copilot CLI or attach a terminal session'
+                }
                 aria-expanded={cliPopoverOpen}
               >
                 <RefreshCw size={12} className={syncingNative ? 'acp-spin' : undefined} />
@@ -953,7 +950,7 @@ export function AgentChatPanel({ projectId, worktreeId }: Props) {
                     <button
                       type="button"
                       className="acp-btn acp-btn-primary acp-btn-xs"
-                      disabled={syncingNative}
+                      disabled={syncingNative || promptInFlight}
                       onClick={() => {
                         void handleSyncCliNow()
                         setCliPopoverOpen(false)
@@ -1033,9 +1030,14 @@ export function AgentChatPanel({ projectId, worktreeId }: Props) {
         hasActiveSession={Boolean(activeSessionId || worktreeId)}
         promptInFlight={promptInFlight}
         agentKind={activeSession?.agent_kind ?? agent}
-        onEditResend={(turn, newText) =>
-          void (isLiveSession ? resendOrEditTurn(turn, newText) : sendWithBotMentions(newText))
-        }
+        onEditResend={(turn, newText) => {
+          const isBotTarget = /^@(lead|worker|ea|cos|sre|cicd|triage|app|etl)\b/i.test(
+            newText.trim(),
+          )
+          void (isLiveSession && !isBotTarget
+            ? resendOrEditTurn(turn, newText)
+            : sendWithBotMentions(newText))
+        }}
         onResend={(turn) =>
           void (isLiveSession ? resendOrEditTurn(turn, turn.text) : sendWithBotMentions(turn.text))
         }

@@ -123,6 +123,7 @@ export interface AgentSessionRecord {
   title?: string | null
   labels?: string[]
   model?: string | null
+  effort?: string | null
   permission_mode: PermissionMode | string
   context_epoch: number
   compaction_deadline_at?: number | null
@@ -356,6 +357,7 @@ export type AcpEvent =
     }
   | { type: 'text_delta'; text: string }
   | { type: 'thinking_delta'; text: string }
+  | { type: 'native_user_prompt'; text: string; created_at?: number }
   | {
       type: 'tool_update'
       call_id: string

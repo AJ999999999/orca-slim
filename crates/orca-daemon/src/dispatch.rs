@@ -61,6 +61,62 @@ pub fn canonical_request_id_key(request_id: &Value) -> String {
     }
 }
 
+const MAX_LIVE_TOOL_INPUT_BYTES: usize = 8_192;
+const MAX_LIVE_TOOL_OUTPUT_BYTES: usize = 16_384;
+const MAX_LIVE_TOOL_DIFF_BYTES: usize = 32_768;
+
+fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_string();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}… [truncated]", &s[..end])
+}
+
+fn truncate_json_bytes(val: &Value, max_bytes: usize) -> Value {
+    let serialized = serde_json::to_string(val).unwrap_or_default();
+    if serialized.len() <= max_bytes {
+        return val.clone();
+    }
+    Value::String(truncate_utf8_bytes(&serialized, max_bytes))
+}
+
+fn cap_acp_event_for_storage(ev: &AcpEvent) -> AcpEvent {
+    match ev {
+        AcpEvent::ToolUpdate {
+            call_id,
+            name,
+            status,
+            kind,
+            child_agent_id,
+            locations,
+            input,
+            output,
+            diff,
+        } => AcpEvent::ToolUpdate {
+            call_id: call_id.clone(),
+            name: name.clone(),
+            status: status.clone(),
+            kind: kind.clone(),
+            child_agent_id: child_agent_id.clone(),
+            locations: locations.clone(),
+            input: input
+                .as_ref()
+                .map(|v| truncate_json_bytes(v, MAX_LIVE_TOOL_INPUT_BYTES)),
+            output: output
+                .as_ref()
+                .map(|v| truncate_json_bytes(v, MAX_LIVE_TOOL_OUTPUT_BYTES)),
+            diff: diff
+                .as_deref()
+                .map(|d| truncate_utf8_bytes(d, MAX_LIVE_TOOL_DIFF_BYTES)),
+        },
+        other => other.clone(),
+    }
+}
+
 pub fn spawn_acp_event_pump(
     state: Arc<DaemonState>,
     session_id: String,
@@ -80,7 +136,8 @@ pub fn spawn_acp_event_pump(
         };
 
         let emit_event = |state: &DaemonState, session_id: &str, epoch: i64, ev: &AcpEvent| {
-            if let Ok(payload) = serde_json::to_value(ev) {
+            let bounded = cap_acp_event_for_storage(ev);
+            if let Ok(payload) = serde_json::to_value(&bounded) {
                 if let Ok(seq) = state.core_db.append_journal_event(
                     session_id,
                     epoch,
@@ -341,23 +398,46 @@ async fn sync_native_and_detach_if_stale(
     state: &Arc<DaemonState>,
     session_id: &str,
 ) -> Result<crate::native_sync::NativeSyncReport, (i32, String)> {
+    if crate::native_sync::is_acp_turn_active(session_id) {
+        return Ok(crate::native_sync::NativeSyncReport {
+            skipped_active_acp: true,
+            ..Default::default()
+        });
+    }
+    let sync_lock = crate::native_sync::session_sync_lock(session_id);
+    let _sync_guard = sync_lock.lock().await;
+    if crate::native_sync::is_acp_turn_active(session_id) {
+        return Ok(crate::native_sync::NativeSyncReport {
+            skipped_active_acp: true,
+            ..Default::default()
+        });
+    }
+
     let state_clone = Arc::clone(state);
     let sid = session_id.to_string();
-    let mut report = tokio::task::spawn_blocking(move || {
+    let (mut report, _emissions) = tokio::task::spawn_blocking(move || {
         crate::native_sync::sync_copilot_native_session(&state_clone.core_db, &sid)
     })
     .await
     .map_err(internal)?
     .map_err(|e| (-32004, e))?;
 
-    let is_stale = report.imported > 0
-        || crate::native_sync::is_acp_watermark_stale(session_id, report.file_size);
-    if is_stale {
+    let is_stale = !report.skipped_active_acp
+        && (report.imported > 0
+            || crate::native_sync::is_acp_watermark_stale(session_id, report.file_size));
+    if is_stale && !crate::native_sync::is_acp_turn_active(session_id) {
         let stale_acp = state.active_sessions.lock().await.remove(session_id);
         if let Some(acp) = stale_acp {
             let _ = acp.close().await;
             crate::native_sync::clear_acp_watermark(session_id);
             report.stale_acp_detached = true;
+            if let Ok(Some(mut rec)) = state.core_db.get_agent_session(session_id) {
+                if rec.status == "live" {
+                    rec.status = "detached".into();
+                    rec.updated_at = Utc::now().timestamp_millis();
+                    let _ = state.core_db.upsert_agent_session(&rec);
+                }
+            }
         }
     }
 
@@ -366,7 +446,7 @@ async fn sync_native_and_detach_if_stale(
 
 /// Returns a live ACP transport for `session_id`, transparently reviving/resuming
 /// detached sessions (e.g. after daemon restart, child exit, or external CLI turns)
-/// from SQLite metadata.
+/// from SQLite metadata. Never silently overwrites `native_session_id` with a fresh session.
 async fn ensure_live_session(
     state: &Arc<DaemonState>,
     session_id: &str,
@@ -391,6 +471,26 @@ async fn ensure_live_session(
         return Err((-32004, format!("session is closed: {session_id}")));
     }
 
+    if rec.agent_kind == AgentKind::Copilot {
+        if let Some(ref nid) = rec.native_session_id {
+            let nid_check = nid.clone();
+            let locked = tokio::task::spawn_blocking(move || {
+                crate::native_sync::is_copilot_cli_session_locked(&nid_check)
+            })
+            .await
+            .unwrap_or(false);
+            if locked {
+                return Err((
+                    -32009,
+                    format!(
+                        "Copilot session {} is currently open in Terminal CLI. Exit Copilot CLI (/exit) before sending from Chat.",
+                        &nid[..nid.len().min(8)]
+                    ),
+                ));
+            }
+        }
+    }
+
     let project = state
         .core_db
         .get_project(&rec.project_id)
@@ -402,6 +502,7 @@ async fn ensure_live_session(
         .map_err(internal)?
         .ok_or_else(|| (-32004, format!("worktree not found: {}", rec.worktree_id)))?;
 
+    let saved_effort = state.core_db.get_session_effort(session_id).ok().flatten();
     let context_window = rec.last_usage.as_ref().and_then(|u| u.context_window);
     let base_opts = build_interactive_launch_options(
         state,
@@ -411,26 +512,27 @@ async fn ensure_live_session(
         rec.agent_kind,
         rec.permission_mode,
         rec.model.clone(),
-        None,
+        saved_effort,
         context_window,
         rec.native_session_id.clone(),
     )
     .await;
 
     let (ev_tx, ev_rx) = mpsc::unbounded_channel();
-    let (acp, ev_tx, ev_rx) = match AcpTransportSession::start(base_opts.clone(), ev_tx.clone()).await {
-        Ok(sess) => (sess, ev_tx, ev_rx),
-        Err(_) if base_opts.resume_native_id.is_some() => {
-            // Native session expired or provider refused `session/resume`; revive cleanly via `session/new`.
-            let mut fresh_opts = base_opts;
-            fresh_opts.resume_native_id = None;
-            let (fresh_tx, fresh_rx) = mpsc::unbounded_channel();
-            let sess = AcpTransportSession::start(fresh_opts, fresh_tx.clone())
-                .await
-                .map_err(internal)?;
-            (sess, fresh_tx, fresh_rx)
+    let acp = match AcpTransportSession::start(base_opts, ev_tx.clone()).await {
+        Ok(sess) => sess,
+        Err(err) => {
+            if let Some(ref nid) = rec.native_session_id {
+                return Err((
+                    -32009,
+                    format!(
+                        "Failed to resume session {} ({err}). If it is open in Copilot CLI, exit CLI first or click Fresh session.",
+                        &nid[..nid.len().min(8)]
+                    ),
+                ));
+            }
+            return Err(internal(err));
         }
-        Err(err) => return Err(internal(err)),
     };
 
     if rec.agent_kind == AgentKind::Antigravity {
@@ -449,7 +551,9 @@ async fn ensure_live_session(
     if rec.agent_kind == AgentKind::Copilot {
         auto_reconcile_copilot_models(state, &caps.models);
     }
-    rec.native_session_id = Some(acp.native_session_id.clone());
+    if rec.native_session_id.is_none() {
+        rec.native_session_id = Some(acp.native_session_id.clone());
+    }
     if rec.model.is_none() {
         rec.model = caps.current_model;
     }
@@ -463,6 +567,11 @@ async fn ensure_live_session(
         .insert(session_id.to_string(), Arc::clone(&acp));
     if rec.agent_kind == AgentKind::Copilot {
         crate::native_sync::record_acp_watermark(session_id, &acp.native_session_id);
+        crate::native_sync::start_watching_native_session(
+            Arc::clone(state),
+            session_id.to_string(),
+            acp.native_session_id.clone(),
+        );
     }
 
     spawn_acp_event_pump(Arc::clone(state), session_id.to_string(), ev_rx);
@@ -508,6 +617,7 @@ async fn dispatch_inner(
         }
         "daemon.shutdown" => {
             state.watchers.stop_all().await;
+            crate::native_sync::stop_all_native_watchers();
             state.brain_observers.lock().await.clear();
             state.mcp_host.stop_all().await;
             state.shutdown.notify_waiters();
@@ -713,6 +823,15 @@ async fn dispatch_inner(
                 .get("shell")
                 .and_then(Value::as_str)
                 .map(ToOwned::to_owned);
+            let args: Vec<String> = params
+                .get("args")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(ToOwned::to_owned))
+                        .collect()
+                })
+                .unwrap_or_default();
             let cols = params.get("cols").and_then(Value::as_u64).unwrap_or(120) as u16;
             let rows = params.get("rows").and_then(Value::as_u64).unwrap_or(32) as u16;
             let info = state
@@ -721,6 +840,7 @@ async fn dispatch_inner(
                     worktree_id,
                     cwd,
                     shell,
+                    args,
                     cols,
                     rows,
                 })
@@ -1171,6 +1291,9 @@ async fn dispatch_inner(
                 updated_at: now,
             };
             state.core_db.upsert_agent_session(&rec).map_err(internal)?;
+            if let Some(ref eff) = initial_caps.current_effort {
+                let _ = state.core_db.set_session_effort(&session_id, Some(eff));
+            }
             let acp_native_id = acp.native_session_id.clone();
             state
                 .active_sessions
@@ -1179,6 +1302,11 @@ async fn dispatch_inner(
                 .insert(session_id.clone(), acp);
             if agent == AgentKind::Copilot {
                 crate::native_sync::record_acp_watermark(&session_id, &acp_native_id);
+                crate::native_sync::start_watching_native_session(
+                    Arc::clone(state),
+                    session_id.clone(),
+                    acp_native_id,
+                );
             }
 
             spawn_acp_event_pump(Arc::clone(state), session_id, ev_rx);
@@ -1258,19 +1386,36 @@ async fn dispatch_inner(
                 None,
             );
 
+            let _acp_turn_guard = if rec.agent_kind == AgentKind::Copilot {
+                Some(crate::native_sync::begin_acp_turn(
+                    &session_id,
+                    Some(acp.native_session_id.clone()),
+                ))
+            } else {
+                None
+            };
+
             let result = acp
                 .prompt_with_images(&text, &images)
                 .await
                 .map_err(internal)?;
 
-            if rec.agent_kind == AgentKind::Copilot {
-                crate::native_sync::record_acp_watermark(&session_id, &acp.native_session_id);
-            }
+            drop(_acp_turn_guard);
 
             {
                 let mut comp = state.compaction.lock().await;
                 comp.on_turn_end(&session_id, &turn_id);
             }
+            // Coalesce streaming text/thinking micro-chunks in SQLite after the 60ms event pump flushes.
+            let compact_state = Arc::clone(state);
+            let compact_sid = session_id.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+                let _ = tokio::task::spawn_blocking(move || {
+                    let _ = compact_state.core_db.compact_session_deltas(&compact_sid);
+                })
+                .await;
+            });
             Ok(json!({ "turn_id": turn_id, "result": result }))
         }
         "session.reply" => {
@@ -1406,9 +1551,18 @@ async fn dispatch_inner(
                 config_id.clone()
             };
             let acp_result = acp
-                .set_config_option(&resolved_config_id, resolved_value)
+                .set_config_option(&resolved_config_id, resolved_value.clone())
                 .await
                 .map_err(internal)?;
+
+            if matches!(
+                config_id.as_str(),
+                "effort" | "reasoning_effort" | "thought_level"
+            ) {
+                if let Some(eff_str) = resolved_value.as_str() {
+                    let _ = state.core_db.set_session_effort(&session_id, Some(eff_str));
+                }
+            }
 
             if let Ok(Some(mut rec)) = state.core_db.get_agent_session(&session_id) {
                 let mut changed = false;
@@ -1531,22 +1685,53 @@ async fn dispatch_inner(
                 .list_agent_sessions(worktree_id)
                 .map_err(internal)?;
             let meta_map = state.core_db.list_all_session_meta().unwrap_or_default();
-            let mut enriched = Vec::with_capacity(sessions.len());
-            for s in sessions {
-                let mut val = serde_json::to_value(&s).map_err(internal)?;
-                let (custom_title, labels) = lookup_session_meta_for(&meta_map, &s.id, s.native_session_id.as_deref());
-                let resolved_title = custom_title.or_else(|| {
-                    if s.agent_kind == AgentKind::Copilot {
-                        s.native_session_id
-                            .as_deref()
-                            .and_then(crate::native_sync::read_copilot_workspace_name)
+            // Resolve fallback Copilot workspace.yaml names on blocking pool (mtime-cached, never blocks Tokio).
+            let native_ids_to_lookup: Vec<String> = sessions
+                .iter()
+                .filter(|s| s.agent_kind == AgentKind::Copilot)
+                .filter_map(|s| {
+                    let (custom, _) =
+                        lookup_session_meta_for(&meta_map, &s.id, s.native_session_id.as_deref());
+                    if custom.is_none() {
+                        s.native_session_id.clone()
                     } else {
                         None
                     }
+                })
+                .collect();
+            let ws_names: HashMap<String, String> = if native_ids_to_lookup.is_empty() {
+                HashMap::new()
+            } else {
+                tokio::task::spawn_blocking(move || {
+                    let mut map = HashMap::new();
+                    for nid in native_ids_to_lookup {
+                        if let Some(name) = crate::native_sync::read_copilot_workspace_name(&nid) {
+                            map.insert(nid, name);
+                        }
+                    }
+                    map
+                })
+                .await
+                .unwrap_or_default()
+            };
+
+            let mut enriched = Vec::with_capacity(sessions.len());
+            for s in sessions {
+                let mut val = serde_json::to_value(&s).map_err(internal)?;
+                let (custom_title, labels) =
+                    lookup_session_meta_for(&meta_map, &s.id, s.native_session_id.as_deref());
+                let resolved_title = custom_title.or_else(|| {
+                    s.native_session_id
+                        .as_deref()
+                        .and_then(|nid| ws_names.get(nid).cloned())
                 });
+                let effort = state.core_db.get_session_effort(&s.id).ok().flatten();
                 if let Some(obj) = val.as_object_mut() {
                     obj.insert("title".into(), json!(resolved_title));
                     obj.insert("labels".into(), json!(labels));
+                    if let Some(eff) = effort {
+                        obj.insert("effort".into(), json!(eff));
+                    }
                 }
                 enriched.push(val);
             }
@@ -1637,10 +1822,10 @@ async fn dispatch_inner(
                 }
                 let (custom_title, labels) =
                     lookup_session_meta_for(&meta_map, "", Some(n.native_session_id.as_str()));
-                // Match against any registered worktree path so UI can 1-click attach
-                let norm_n = n.cwd.replace('/', "\\").to_ascii_lowercase();
+                // Match against any registered worktree path using normalized UNC/slash keys.
+                let norm_n = crate::native_sync::normalize_path_key(&n.cwd);
                 let matched_wt = wt_by_id.values().find(|w| {
-                    w.path.replace('/', "\\").to_ascii_lowercase() == norm_n
+                    !norm_n.is_empty() && crate::native_sync::normalize_path_key(&w.path) == norm_n
                 });
                 let matched_proj = matched_wt.and_then(|w| proj_by_id.get(&w.project_id));
                 items.push(json!({
@@ -1759,15 +1944,20 @@ async fn dispatch_inner(
             }
 
             let mut synced_workspace_yaml = false;
-            if let (Some(ref nid), Some(ref title)) = (&native_session_id, &next_title) {
-                let nid_owned = nid.clone();
-                let title_owned = title.clone();
-                if let Ok(Ok(ok)) = tokio::task::spawn_blocking(move || {
-                    crate::native_sync::update_copilot_workspace_name(&nid_owned, &title_owned)
-                })
-                .await
-                {
-                    synced_workspace_yaml = ok;
+            if params.get("title").is_some() {
+                if let Some(ref nid) = native_session_id {
+                    let nid_owned = nid.clone();
+                    let title_owned = next_title.clone();
+                    if let Ok(Ok(ok)) = tokio::task::spawn_blocking(move || {
+                        crate::native_sync::update_copilot_workspace_name(
+                            &nid_owned,
+                            title_owned.as_deref(),
+                        )
+                    })
+                    .await
+                    {
+                        synced_workspace_yaml = ok;
+                    }
                 }
             }
 
@@ -1784,6 +1974,21 @@ async fn dispatch_inner(
         "session.events" => {
             let session_id = req_str(&params, "session_id")?;
             let since_seq = params.get("since_seq").and_then(Value::as_i64).unwrap_or(0);
+            if since_seq <= 0
+                && !crate::native_sync::is_acp_turn_active(&session_id)
+                && state
+                    .core_db
+                    .count_journal_events(&session_id)
+                    .unwrap_or(0)
+                    > 500
+            {
+                let compact_state = Arc::clone(state);
+                let compact_sid = session_id.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    let _ = compact_state.core_db.compact_session_deltas(&compact_sid);
+                })
+                .await;
+            }
             let events = state
                 .core_db
                 .list_journal_events(&session_id, since_seq)
@@ -1803,7 +2008,158 @@ async fn dispatch_inner(
                 let _ = acp.close().await;
             }
             crate::native_sync::clear_acp_watermark(&session_id);
+            if let Ok(Some(mut rec)) = state.core_db.get_agent_session(&session_id) {
+                if rec.status == "live" {
+                    rec.status = "detached".into();
+                    rec.updated_at = Utc::now().timestamp_millis();
+                    let _ = state.core_db.upsert_agent_session(&rec);
+                }
+                if rec.agent_kind == AgentKind::Copilot {
+                    if let Some(nid) = rec.native_session_id {
+                        crate::native_sync::start_watching_native_session(
+                            Arc::clone(state),
+                            session_id,
+                            nid,
+                        );
+                    }
+                }
+            }
             Ok(json!({ "detached": was_live }))
+        }
+        "session.watch_native" => {
+            let session_id = req_str(&params, "session_id")?;
+            let watching = if let Ok(Some(rec)) = state.core_db.get_agent_session(&session_id) {
+                if rec.agent_kind == AgentKind::Copilot {
+                    if let Some(nid) = rec.native_session_id {
+                        crate::native_sync::start_watching_native_session(
+                            Arc::clone(state),
+                            session_id,
+                            nid,
+                        )
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+            Ok(json!({ "watching": watching }))
+        }
+        "session.open_in_cli" => {
+            let session_id = params
+                .get("session_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let mut native_session_id = params
+                .get("native_session_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned);
+            let mut cwd = params
+                .get("cwd")
+                .and_then(Value::as_str)
+                .map(PathBuf::from);
+            let mut worktree_id = params
+                .get("worktree_id")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned);
+            let mut permission_mode = params
+                .get("permission_mode")
+                .and_then(Value::as_str)
+                .and_then(PermissionMode::from_db)
+                .unwrap_or(PermissionMode::Auto);
+
+            let mut detached = false;
+            if let Some(sid) = session_id {
+                if let Some(acp) = state.active_sessions.lock().await.remove(sid) {
+                    let _ = acp.close().await;
+                    detached = true;
+                }
+                crate::native_sync::clear_acp_watermark(sid);
+                if let Ok(Some(mut rec)) = state.core_db.get_agent_session(sid) {
+                    if rec.status == "live" {
+                        rec.status = "detached".into();
+                        rec.updated_at = Utc::now().timestamp_millis();
+                        let _ = state.core_db.upsert_agent_session(&rec);
+                    }
+                    if native_session_id.is_none() {
+                        native_session_id = rec.native_session_id.clone();
+                    }
+                    if worktree_id.is_none() {
+                        worktree_id = Some(rec.worktree_id.clone());
+                    }
+                    permission_mode = rec.permission_mode;
+                    if cwd.is_none() {
+                        if let Ok(Some(wt)) = state.core_db.get_worktree(&rec.worktree_id) {
+                            cwd = Some(PathBuf::from(wt.path));
+                        }
+                    }
+                }
+            }
+
+            let native_id = native_session_id.ok_or_else(|| {
+                (-32602, "session.open_in_cli requires native_session_id".into())
+            })?;
+            if !crate::native_sync::is_safe_native_id(&native_id) {
+                return Err((-32602, format!("invalid native_session_id: {native_id:?}")));
+            }
+            let effective_cwd = cwd.ok_or_else(|| {
+                (-32602, "session.open_in_cli could not resolve working directory".into())
+            })?;
+            if !effective_cwd.is_dir() {
+                return Err((
+                    -32004,
+                    format!("working directory does not exist: {}", effective_cwd.display()),
+                ));
+            }
+
+            // Direct argv spawn (zero shell string interpolation, zero stomping of busy shells).
+            // Only pass `--yolo` when the session explicitly uses `full-access`.
+            let mut cli_args = vec!["--resume".to_string(), native_id.clone()];
+            if permission_mode == PermissionMode::FullAccess {
+                cli_args.push("--yolo".to_string());
+            }
+            let cols = params.get("cols").and_then(Value::as_u64).unwrap_or(120) as u16;
+            let rows = params.get("rows").and_then(Value::as_u64).unwrap_or(32) as u16;
+            let pty = state
+                .pty_host
+                .spawn(SpawnPtyOptions {
+                    worktree_id,
+                    cwd: effective_cwd,
+                    shell: Some("copilot".into()),
+                    args: cli_args,
+                    cols,
+                    rows,
+                })
+                .map_err(internal)?;
+
+            let watching = if let Some(sid) = session_id {
+                crate::native_sync::start_watching_native_session(
+                    Arc::clone(state),
+                    sid.to_string(),
+                    native_id,
+                )
+            } else {
+                false
+            };
+
+            Ok(json!({
+                "pty": pty,
+                "detached": detached,
+                "watching": watching,
+            }))
+        }
+        "session.supersede_last_user_turn" => {
+            let session_id = req_str(&params, "session_id")?;
+            let removed = state
+                .core_db
+                .delete_trailing_unanswered_user_prompt(&session_id)
+                .map_err(internal)?;
+            Ok(json!({ "removed": removed }))
         }
         "session.list_native_cli" => {
             let worktree_id = req_str(&params, "worktree_id")?;
@@ -1834,6 +2190,12 @@ async fn dispatch_inner(
             let project_id = req_str(&params, "project_id")?;
             let worktree_id = req_str(&params, "worktree_id")?;
             let native_session_id = req_str(&params, "native_session_id")?;
+            if !crate::native_sync::is_safe_native_id(&native_session_id) {
+                return Err((
+                    -32602,
+                    format!("invalid native_session_id: {native_session_id:?}"),
+                ));
+            }
             let perm_str = params
                 .get("permission_mode")
                 .and_then(Value::as_str)
@@ -1851,7 +2213,7 @@ async fn dispatch_inner(
                 .find(|s| s.native_session_id.as_deref() == Some(native_session_id.as_str()))
             {
                 if found.status == "closed" {
-                    found.status = "live".into();
+                    found.status = "detached".into();
                     found.updated_at = Utc::now().timestamp_millis();
                     state.core_db.upsert_agent_session(&found).map_err(internal)?;
                 }
@@ -1863,13 +2225,13 @@ async fn dispatch_inner(
                     project_id,
                     worktree_id,
                     agent_kind: AgentKind::Copilot,
-                    native_session_id: Some(native_session_id),
+                    native_session_id: Some(native_session_id.clone()),
                     model: None,
                     permission_mode,
                     context_epoch: 1,
                     compaction_deadline_at: None,
                     last_usage: None,
-                    status: "live".into(),
+                    status: "detached".into(),
                     created_at: now,
                     updated_at: now,
                 };
@@ -1878,6 +2240,11 @@ async fn dispatch_inner(
             };
 
             let sync_report = sync_native_and_detach_if_stale(state, &rec.id).await?;
+            crate::native_sync::start_watching_native_session(
+                Arc::clone(state),
+                rec.id.clone(),
+                native_session_id,
+            );
             let refreshed = state
                 .core_db
                 .get_agent_session(&rec.id)
@@ -1943,6 +2310,7 @@ async fn dispatch_inner(
                 .get("delete")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
+            crate::native_sync::stop_watching_native_session(&session_id);
             state.brain_observers.lock().await.remove(&session_id);
             state
                 .pending_prompts
@@ -1971,6 +2339,7 @@ async fn dispatch_inner(
         }
         "session.delete" => {
             let session_id = req_str(&params, "session_id")?;
+            crate::native_sync::stop_watching_native_session(&session_id);
             state.brain_observers.lock().await.remove(&session_id);
             state
                 .pending_prompts

@@ -16,7 +16,7 @@ pub use rewind::RewindCheckpointService;
 pub use transport::{
     discover_agent_capabilities, map_effort_to_supported, parse_session_capabilities,
     AcpConfigChoice, AcpEvent, AcpImageAttachment, AcpLaunchOptions, AcpModelOption, AcpPlanEntry,
-    AcpSessionCapabilities, AcpToolLocation, AcpTransportSession,
+    AcpSessionCapabilities, AcpToolLocation, AcpTransportSession, ORCA_PROMPT_BOUNDARY,
 };
 
 use thiserror::Error;
