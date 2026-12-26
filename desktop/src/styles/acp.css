@@ -18,6 +18,15 @@
   z-index: 1;
 }
 
+.acp-panel > .acp-slim-header,
+.acp-panel > .acp-header {
+  z-index: var(--z-popover);
+}
+
+.acp-panel > .acp-composer-wrap {
+  z-index: var(--z-panel);
+}
+
 .sanguo .acp-panel {
   background: var(--chat-canvas);
 }
@@ -1723,7 +1732,7 @@
 .acp-memory-state-pre {
   margin: var(--space-0);
   padding: var(--space-2);
-  max-height: 200px;
+  max-height: 176px;
   overflow-y: auto;
   border-radius: var(--radius-md);
   border: var(--stroke-thin) solid var(--border);
