@@ -390,7 +390,15 @@ async fn build_interactive_launch_options(
         });
     }
     let instructions_text = compile_prompt_ir(&blocks);
-    let mcp_servers = resolve_mcp_servers_for_project(state, &project.id, None).await;
+    let mut mcp_servers = resolve_mcp_servers_for_project(state, &project.id, None).await;
+    if !mcp_servers
+        .iter()
+        .any(|s| s.get("name").and_then(Value::as_str) == Some("orca-memory"))
+    {
+        mcp_servers.push(crate::dispatch_mcp::build_builtin_orca_memory_mcp_server(
+            state,
+        ));
+    }
 
     let orca_skills_dir = crate::work_engine::resolve_config_root().join("skills");
     let interactive_skill_dirs = if orca_skills_dir.is_dir() {
@@ -2422,6 +2430,245 @@ async fn dispatch_inner(
             .await
             .map_err(internal)?;
             Ok(serde_json::to_value(report).map_err(internal)?)
+        }
+        "memory.consolidate" => {
+            let project_id = params
+                .get("project_id")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned);
+            let cons_state = Arc::clone(state);
+            let report = tokio::task::spawn_blocking(move || {
+                crate::consolidator::consolidate_all_signals(&cons_state, project_id.as_deref())
+            })
+            .await
+            .map_err(internal)?;
+            Ok(serde_json::to_value(report).map_err(internal)?)
+        }
+        "memory.search" => {
+            let query = req_str(&params, "query")?;
+            let project_name = params.get("project_name").and_then(Value::as_str);
+            let limit = params
+                .get("limit")
+                .and_then(Value::as_u64)
+                .unwrap_or(6)
+                .clamp(1, 20) as usize;
+            let now_ms = Utc::now().timestamp_millis();
+            let hits = state
+                .index_db
+                .search_knowledge_fts_terms(&query, true, limit * 3)
+                .map_err(internal)?;
+            let slug_filter = project_name.map(crate::working_state::project_slug);
+            let mut results = Vec::new();
+            for hit in hits {
+                if results.len() >= limit {
+                    break;
+                }
+                if let Some(ref slug) = slug_filter {
+                    let matches_scope = hit.scope == "global"
+                        || hit
+                            .scope_id
+                            .as_deref()
+                            .is_some_and(|sid| sid.eq_ignore_ascii_case(slug));
+                    if !matches_scope {
+                        continue;
+                    }
+                }
+                if let Ok(Some(entry)) = state.core_db.get_knowledge_entry(&hit.id) {
+                    if entry.status != "active"
+                        || entry.expires_at.is_some_and(|exp| exp <= now_ms)
+                    {
+                        continue;
+                    }
+                    results.push(json!({
+                        "id": entry.id,
+                        "scope": entry.scope,
+                        "scope_id": entry.scope_id,
+                        "kind": entry.kind,
+                        "trust_tier": entry.trust_tier,
+                        "title": entry.title,
+                        "material_facts": entry.material_facts,
+                        "evidence_ref": entry.evidence_ref,
+                    }));
+                }
+            }
+            Ok(json!({ "hits": results }))
+        }
+        "memory.capture" => {
+            let project_name = params
+                .get("project_name")
+                .and_then(Value::as_str)
+                .unwrap_or("global");
+            let title = req_str(&params, "title")?;
+            let quote = req_str(&params, "quote")?;
+            let kind = params
+                .get("kind")
+                .and_then(Value::as_str)
+                .unwrap_or("pattern");
+            let evidence_ref = params
+                .get("evidence_ref")
+                .and_then(Value::as_str)
+                .unwrap_or("interactive_capture");
+            let now_ms = Utc::now().timestamp_millis();
+            let saved = crate::consolidator::capture_explicit_memory(
+                &state.core_db,
+                &state.index_db,
+                project_name,
+                &title,
+                &quote,
+                kind,
+                evidence_ref,
+                now_ms,
+            )
+            .map_err(|e| (-32602, e))?;
+            Ok(serde_json::to_value(saved).map_err(internal)?)
+        }
+        "memory.approve_soul_rule" => {
+            let knowledge_id = params
+                .get("knowledge_id")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned);
+            let rule_text = params
+                .get("rule_text")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned);
+            let st = Arc::clone(state);
+            let receipt = tokio::task::spawn_blocking(move || {
+                crate::copilot_brain::approve_soul_rule(
+                    &st,
+                    knowledge_id.as_deref(),
+                    rule_text.as_deref(),
+                )
+            })
+            .await
+            .map_err(internal)?
+            .map_err(|e| (-32000, e))?;
+            Ok(serde_json::to_value(receipt).map_err(internal)?)
+        }
+        "memory.activate_skill" => {
+            let skill_id = req_str(&params, "skill_id")?;
+            let markdown = params
+                .get("markdown")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned);
+            let st = Arc::clone(state);
+            let receipt = tokio::task::spawn_blocking(move || {
+                crate::copilot_brain::activate_skill_to_copilot(&st, &skill_id, markdown.as_deref())
+            })
+            .await
+            .map_err(internal)?
+            .map_err(|e| (-32000, e))?;
+            Ok(serde_json::to_value(receipt).map_err(internal)?)
+        }
+        "memory.sync_copilot_mcp" => {
+            let st = Arc::clone(state);
+            let receipt = tokio::task::spawn_blocking(move || {
+                crate::copilot_brain::sync_orca_memory_mcp_config(&st)
+            })
+            .await
+            .map_err(internal)?
+            .map_err(|e| (-32000, e))?;
+            Ok(serde_json::to_value(receipt).map_err(internal)?)
+        }
+        "memory.pulse" => {
+            let project_id = params.get("project_id").and_then(Value::as_str);
+            let project_name = params.get("project_name").and_then(Value::as_str);
+            let resolved_proj = match project_id {
+                Some(pid) => state.core_db.get_project(pid).map_err(internal)?,
+                None => None,
+            };
+            let name = resolved_proj
+                .as_ref()
+                .map(|p| p.name.as_str())
+                .or(project_name)
+                .unwrap_or("workspace");
+            let pid = resolved_proj.as_ref().map(|p| p.id.as_str()).or(project_id);
+            let slug = crate::working_state::project_slug(name);
+
+            let state_md = crate::working_state::read_project_state_capsule(
+                &state.ledger_dir,
+                name,
+                pid,
+                &state.core_db,
+            );
+            let all_entries = state
+                .core_db
+                .list_knowledge_entries(None, None, None, 300)
+                .unwrap_or_default();
+            let in_scope = |e: &orca_storage::KnowledgeEntryRecord| -> bool {
+                e.scope == "global"
+                    || e.scope_id.as_deref().is_some_and(|sid| {
+                        sid.eq_ignore_ascii_case(name)
+                            || sid.eq_ignore_ascii_case(&slug)
+                            || pid == Some(sid)
+                    })
+            };
+            let mut active_count = 0usize;
+            let mut pinned_count = 0usize;
+            let mut pending_candidates: Vec<Value> = Vec::new();
+            for e in &all_entries {
+                if !in_scope(e) {
+                    continue;
+                }
+                if e.status == "active" {
+                    active_count += 1;
+                    if e.trust_tier == "trusted_kernel" {
+                        pinned_count += 1;
+                    }
+                } else if e.status == "candidate" && pending_candidates.len() < 12 {
+                    let quote = e
+                        .material_facts
+                        .first()
+                        .map(|f| f.quote.clone())
+                        .unwrap_or_default();
+                    let is_soul = e.scope == "global" && e.kind == "judgment";
+                    pending_candidates.push(json!({
+                        "id": e.id,
+                        "kind": e.kind,
+                        "scope": e.scope,
+                        "scope_id": e.scope_id,
+                        "is_soul_candidate": is_soul,
+                        "title": e.title,
+                        "quote": quote,
+                        "evidence_ref": e.evidence_ref,
+                        "conflict_with": e.conflict_with,
+                        "updated_at": e.updated_at,
+                    }));
+                }
+            }
+            let pending_skills: Vec<Value> = state
+                .core_db
+                .list_skills(Some("candidate"), 20)
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|s| {
+                    s.traits.is_empty()
+                        || s.traits.iter().any(|t| t.eq_ignore_ascii_case(&slug))
+                })
+                .take(8)
+                .map(|s| {
+                    json!({
+                        "id": s.id,
+                        "name": s.name,
+                        "description": s.description,
+                        "applies_when": s.applies_when,
+                        "skill_file": s.skill_file,
+                    })
+                })
+                .collect();
+            let vault_stats = state.index_db.vault_stats().unwrap_or_default();
+            let copilot_mcp_synced = crate::copilot_brain::is_orca_memory_mcp_synced();
+
+            Ok(json!({
+                "project_slug": slug,
+                "state_md": state_md,
+                "active_count": active_count,
+                "pinned_count": pinned_count,
+                "pending_candidates": pending_candidates,
+                "pending_skills": pending_skills,
+                "copilot_mcp_synced": copilot_mcp_synced,
+                "vault_stats": vault_stats,
+                "ledger_dir": state.ledger_dir.display().to_string(),
+            }))
         }
         "memory.state_get" => {
             let project_id = params.get("project_id").and_then(Value::as_str);

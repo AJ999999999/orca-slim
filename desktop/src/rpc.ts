@@ -1074,8 +1074,104 @@ export interface ProjectWorkingStateResponse {
   ledger_dir: string
 }
 
+export interface ConsolidationReport {
+  signals_processed: number
+  knowledge_upserted: number
+  knowledge_activated: number
+  soul_candidates_staged: number
+  skill_proposals_drafted: number
+  conflicts_flagged: number
+  dropped_quote_gate: number
+}
+
+export interface PulseCandidateItem {
+  id: string
+  kind: string
+  scope: string
+  scope_id: string | null
+  is_soul_candidate: boolean
+  title: string
+  quote: string
+  evidence_ref: string | null
+  conflict_with: string | null
+  updated_at: number
+}
+
+export interface PulseSkillItem {
+  id: string
+  name: string
+  description: string
+  applies_when: string | null
+  skill_file: string
+}
+
+export interface ExperiencePulseResponse {
+  project_slug: string
+  state_md: string | null
+  active_count: number
+  pinned_count: number
+  pending_candidates: PulseCandidateItem[]
+  pending_skills: PulseSkillItem[]
+  copilot_mcp_synced: boolean
+  vault_stats: VaultStats
+  ledger_dir: string
+}
+
+export interface SoulSyncReceipt {
+  instructions_path: string
+  rule_id: string
+  total_rules: number
+  synced_to_copilot: boolean
+  pinned_in_ledger: boolean
+}
+
+export interface SkillActivateReceipt {
+  skill_id: string
+  copilot_skill_path: string
+  status: string
+}
+
+export interface CopilotMcpSyncReceipt {
+  config_path: string
+  command: string
+  endpoint: string
+  synced: boolean
+}
+
 export function memoryHarvest(): Promise<HarvestReport> {
   return daemonRpc<HarvestReport>('memory.harvest', {})
+}
+
+export function memoryConsolidate(projectId?: string | null): Promise<ConsolidationReport> {
+  return daemonRpc<ConsolidationReport>('memory.consolidate', { project_id: projectId ?? null })
+}
+
+export function memoryPulse(params: {
+  project_id?: string | null
+  project_name?: string | null
+}): Promise<ExperiencePulseResponse> {
+  return daemonRpc<ExperiencePulseResponse>('memory.pulse', params)
+}
+
+export function memoryApproveSoulRule(params: {
+  knowledge_id?: string | null
+  rule_text?: string | null
+}): Promise<SoulSyncReceipt> {
+  return daemonRpc<SoulSyncReceipt>('memory.approve_soul_rule', params)
+}
+
+export function memoryActivateSkill(
+  skillId: string,
+  markdown?: string | null,
+): Promise<SkillActivateReceipt> {
+  return daemonRpc<SkillActivateReceipt>('memory.activate_skill', {
+    skill_id: skillId,
+    markdown: markdown ?? null,
+  })
+}
+
+export function memorySyncCopilotMcp(): Promise<CopilotMcpSyncReceipt> {
+  return daemonRpc<CopilotMcpSyncReceipt>('memory.sync_copilot_mcp', {})
 }
 
 export function memoryStateGet(params: {

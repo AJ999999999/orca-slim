@@ -173,10 +173,21 @@ fn is_trivial_probe_prompt(text: &str) -> bool {
         )
 }
 
-fn is_human_correction_prompt(text: &str) -> bool {
-    let lower = text.to_ascii_lowercase();
-    let trimmed = lower.trim();
-    if trimmed.len() < 4 {
+fn is_human_correction_prompt(text: &str, user_turn_index: usize) -> bool {
+    // Turn 1 is always an initial task/brief (e.g. .af/harness specs), never a correction.
+    if user_turn_index < 2 {
+        return false;
+    }
+    let trimmed = text.trim();
+    if trimmed.len() < 6 || trimmed.len() > 280 {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    // Skip automated hook / harness prompt injections
+    if lower.starts_with("stop gate:")
+        || lower.contains("phase: no open assumptions")
+        || lower.contains("riskiest open assumption")
+    {
         return false;
     }
     const MARKERS: &[&str] = &[
@@ -201,7 +212,7 @@ fn is_human_correction_prompt(text: &str) -> bool {
         "别再",
         "重来",
     ];
-    MARKERS.iter().any(|m| trimmed.contains(m))
+    MARKERS.iter().any(|m| lower.contains(m))
 }
 
 fn is_resume_stall_prompt(text: &str) -> bool {
@@ -423,6 +434,17 @@ pub fn harvest_all_sessions(state: &Arc<DaemonState>) -> HarvestReport {
         &mut report,
         now_ms,
     );
+    // Automatically run quote-gated signal consolidation whenever new signals were harvested.
+    if report.signals_extracted > 0 {
+        let _ = crate::consolidator::consolidate_harvested_signals(
+            &state.core_db,
+            &state.index_db,
+            &state.ledger_dir,
+            &state.self_writes,
+            None,
+            now_ms,
+        );
+    }
     report.ledger_dir = state.ledger_dir.display().to_string();
     report.vault_stats = state.index_db.vault_stats().unwrap_or_default();
     report
@@ -516,6 +538,7 @@ pub fn harvest_copilot_root(
         let mut recent_failures: VecDeque<RecentFailure> = VecDeque::new();
         let mut tool_counts: HashMap<&'static str, usize> = HashMap::new();
         let mut subagent_count = 0usize;
+        let mut user_turn_count = 0usize;
         let mut resume_count = 0usize;
         let mut rate_limit_429_count = 0usize;
 
@@ -572,6 +595,7 @@ pub fn harvest_copilot_root(
                     if cleaned.is_empty() {
                         continue;
                     }
+                    user_turn_count += 1;
                     messages.push(PendingVaultMessage {
                         role: "user".into(),
                         content: truncate_utf8(&cleaned, MAX_VAULT_MSG_BYTES),
@@ -618,7 +642,7 @@ pub fn harvest_copilot_root(
                         skills_invoked.insert(skill_id);
                     }
 
-                    if is_human_correction_prompt(&cleaned) {
+                    if is_human_correction_prompt(&cleaned, user_turn_count) {
                         let quote = one_line(&cleaned, MAX_QUOTE_BYTES);
                         let summary = format!("[collab] User steering in {display_name}: {quote}");
                         let sig_id = format!(

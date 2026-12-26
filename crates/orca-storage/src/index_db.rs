@@ -643,6 +643,29 @@ impl IndexDb {
         Ok(out)
     }
 
+    pub fn mark_signals_consolidated(
+        &self,
+        signal_ids: &[String],
+        now_ms: i64,
+    ) -> StorageResult<usize> {
+        if signal_ids.is_empty() {
+            return Ok(0);
+        }
+        let mut conn = self.conn.lock().expect("index db lock poisoned");
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut updated = 0usize;
+        {
+            let mut stmt = tx.prepare_cached(
+                "UPDATE harvested_signals SET consolidated_at = ?2 WHERE id = ?1 AND consolidated_at IS NULL",
+            )?;
+            for id in signal_ids {
+                updated += stmt.execute(params![id, now_ms])?;
+            }
+        }
+        tx.commit()?;
+        Ok(updated)
+    }
+
     pub fn vault_stats(&self) -> StorageResult<VaultStats> {
         let conn = self.conn.lock().expect("index db lock poisoned");
         let sessions: i64 = conn.query_row("SELECT COUNT(*) FROM vault_sessions", [], |r| r.get(0))?;

@@ -1,6 +1,8 @@
 mod autonomy;
 mod circuit_breakers;
 mod compaction_loop;
+mod consolidator;
+mod copilot_brain;
 mod dispatch;
 mod dispatch_fs;
 mod dispatch_git;

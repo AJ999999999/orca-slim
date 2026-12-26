@@ -1031,9 +1031,9 @@ impl CoreDb {
                     applies_when, failure_boundary, provenance_json, evidence_status, evidence_ref,
                     conflict_with, manual_override, expires_at, created_at, updated_at,
                     source_file, source_hash, trigger_traits_json, authority_level, superseded_by,
-                    invalidates_when, last_verified_at)
+                    invalidates_when, last_verified_at, material_facts_json, narrowing_clauses_json)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?17,
-                         ?18, ?19, ?20, ?21, ?22, ?23, ?24)",
+                         ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26)",
                 params![
                     input.id,
                     input.scope,
@@ -1059,6 +1059,8 @@ impl CoreDb {
                     input.superseded_by,
                     input.invalidates_when,
                     input.last_verified_at,
+                    serde_json::to_string(&input.material_facts)?,
+                    serde_json::to_string(&input.narrowing_clauses)?,
                 ],
             )?;
         }

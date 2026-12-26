@@ -90,6 +90,18 @@ pub fn compute_turn_token(
     }
 }
 
+/// Builds the ACP `mcpServers` stdio descriptor for the built-in `orca-memory` MCP bridge
+/// mounted in interactive Chat sessions (and synced to `~/.copilot/mcp-config.json` for CLI).
+pub fn build_builtin_orca_memory_mcp_server(state: &DaemonState) -> Value {
+    let command = resolve_orca_cli_binary();
+    json!({
+        "name": "orca-memory",
+        "command": command,
+        "args": ["--endpoint", state.endpoint, "mcp-memory"],
+        "env": []
+    })
+}
+
 /// Builds the ACP `mcpServers` stdio descriptor for the built-in `orca-work` MCP bridge.
 /// Passes a per-turn HMAC token via CLI argument (never via stripped `ORCA_*` env vars)
 /// and strictly honors `BotContract.envelope.allowed_servers`.

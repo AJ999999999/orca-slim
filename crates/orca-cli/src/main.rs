@@ -1,5 +1,6 @@
 mod eval_cmds;
 mod git_cmds;
+mod mcp_memory;
 mod mcp_serve;
 mod phase4_cmds;
 mod stream;
@@ -106,6 +107,13 @@ enum Commands {
         #[arg(long, default_value = ".")]
         root: std::path::PathBuf,
     },
+    /// Run the built-in `orca-memory` stdio MCP server bridge for Copilot CLI & Orca Chat.
+    McpMemory,
+    /// Manage Orca's Experience Compiler (harvest, consolidate, Copilot MCP sync).
+    Memory {
+        #[command(subcommand)]
+        action: MemoryAction,
+    },
     /// Run the built-in `orca-work` stdio MCP server bridge to orca-daemon.
     McpServe {
         #[arg(long)]
@@ -120,6 +128,20 @@ enum Commands {
         /// Peer consult hop depth propagated by daemon (max 2).
         #[arg(long, default_value_t = 0)]
         hop_depth: u32,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum MemoryAction {
+    Harvest,
+    Consolidate {
+        #[arg(long)]
+        project_id: Option<String>,
+    },
+    SyncCopilotMcp,
+    State {
+        #[arg(long)]
+        project_name: Option<String>,
     },
 }
 
@@ -332,6 +354,10 @@ async fn main() -> Result<()> {
         return Ok(());
     }
 
+    if let Commands::McpMemory = cli.command {
+        return mcp_memory::serve_memory_mcp_stdio(endpoint).await;
+    }
+
     if let Commands::McpServe {
         work_item_id,
         bot_id,
@@ -354,9 +380,24 @@ async fn main() -> Result<()> {
     }
 
     let (method, params) = match cli.command {
-        Commands::Stream { .. } | Commands::CleanupAudit { .. } | Commands::McpServe { .. } => {
+        Commands::Stream { .. }
+        | Commands::CleanupAudit { .. }
+        | Commands::McpServe { .. }
+        | Commands::McpMemory => {
             unreachable!()
         }
+        Commands::Memory { action } => match action {
+            MemoryAction::Harvest => ("memory.harvest", json!({})),
+            MemoryAction::Consolidate { project_id } => (
+                "memory.consolidate",
+                json!({ "project_id": project_id }),
+            ),
+            MemoryAction::SyncCopilotMcp => ("memory.sync_copilot_mcp", json!({})),
+            MemoryAction::State { project_name } => (
+                "memory.state_get",
+                json!({ "project_name": project_name }),
+            ),
+        },
         Commands::ChaosDrill => ("governance.chaos_drill", json!({})),
         Commands::Git { action } => git_action_to_rpc(action),
         Commands::Hooks { action } => hooks_action_to_rpc(action),

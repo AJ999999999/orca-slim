@@ -32,6 +32,11 @@ import { useWorkspaceStore } from '../stores/workspaceStore'
 import { EmptyState } from './ui/EmptyState'
 import { Popover } from './ui/Popover'
 import { MessageList } from './acp/MessageList'
+import {
+  ExperiencePulseBar,
+  MemoryHeaderPill,
+  useExperiencePulse,
+} from './acp/ExperiencePulseBar'
 import { PromptComposer, type AcpImageAttachment } from './acp/PromptComposer'
 import { SessionProgressTray } from './acp/SessionProgressTray'
 import { BuildWorkerStrip } from './bots/BuildWorkerStrip'
@@ -143,11 +148,17 @@ export function AgentChatPanel({ projectId, worktreeId }: Props) {
   )
 
   const pickAndRegisterProject = useWorkspaceStore((s) => s.pickAndRegisterProject)
+  const projects = useWorkspaceStore((s) => s.projects)
   const worktrees = useWorkspaceStore((s) => s.worktrees)
+  const activeProject = useMemo(
+    () => projects.find((p) => p.id === projectId) ?? null,
+    [projects, projectId],
+  )
   const activeWorktree = useMemo(
     () => worktrees.find((w) => w.id === worktreeId) ?? null,
     [worktrees, worktreeId],
   )
+  const experiencePulse = useExperiencePulse(projectId, activeProject?.name ?? null, turns.length)
   const pendingCount = useAcpModalStore((s) => s.promptQueue.length)
   const openHandoffModal = useAcpModalStore((s) => s.openHandoffModal)
 
@@ -771,6 +782,8 @@ export function AgentChatPanel({ projectId, worktreeId }: Props) {
         </div>
 
         <div className="acp-header-actions">
+          <MemoryHeaderPill controller={experiencePulse} />
+
           <button
             type="button"
             className="acp-btn acp-btn-ghost acp-btn-xs"
@@ -1073,6 +1086,9 @@ export function AgentChatPanel({ projectId, worktreeId }: Props) {
         promptStartedAt={promptStartedAt}
         onCancel={() => void cancelSession()}
       />
+
+      {/* 10-Second Non-Blocking Experience Pulse Swipe Bar (Soul / Memory / Skill Drafts) */}
+      <ExperiencePulseBar controller={experiencePulse} />
 
       {/* Streamlined Composer with Integrated Runtime, Model, Effort, Permission & Context Ring */}
       <PromptComposer
