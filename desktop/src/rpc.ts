@@ -120,6 +120,8 @@ export interface AgentSessionRecord {
   worktree_id: string
   agent_kind: AgentKind
   native_session_id: string | null
+  title?: string | null
+  labels?: string[]
   model?: string | null
   permission_mode: PermissionMode | string
   context_epoch: number
@@ -592,6 +594,7 @@ declare global {
       revealInExplorer: (targetPath: string) => Promise<boolean>
       openExternal: (url: string) => Promise<boolean>
       copyText: (text: string) => Promise<boolean>
+      readText?: () => Promise<string>
     }
   }
 }
@@ -1008,6 +1011,14 @@ export async function copyToClipboard(text: string): Promise<boolean> {
     return true
   }
   return false
+}
+
+export async function readFromClipboard(): Promise<string> {
+  if (window.orca?.readText) return (await window.orca.readText()) ?? ''
+  if (navigator.clipboard?.readText) {
+    return (await navigator.clipboard.readText()) ?? ''
+  }
+  return ''
 }
 
 export function pathBasename(p: string): string {

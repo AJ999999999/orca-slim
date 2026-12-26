@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useShallow } from 'zustand/react/shallow'
 import {
   AlertTriangle,
@@ -10,12 +10,15 @@ import {
   History,
   Layers,
   Loader2,
+  MessagesSquare,
   Minimize2,
+  Pencil,
   Plus,
   RefreshCw,
   RotateCcw,
   Shield,
   Sparkles,
+  TerminalSquare,
   X,
 } from 'lucide-react'
 import type { AgentKind, PermissionMode } from '../rpc'
@@ -24,6 +27,7 @@ import { extractMentions, GROUP_CHAT_ID, isBotId, useBotChatStore } from '../sto
 import { useEditorStore } from '../stores/editorStore'
 import { useLayoutStore } from '../stores/layoutStore'
 import { useSessionStore } from '../stores/sessionStore'
+import { useTerminalStore } from '../stores/terminalStore'
 import { useWorkspaceStore } from '../stores/workspaceStore'
 import { EmptyState } from './ui/EmptyState'
 import { Popover } from './ui/Popover'
@@ -74,12 +78,20 @@ export function AgentChatPanel({ projectId, worktreeId }: Props) {
     usage,
     compaction,
     busy,
+    syncingNative,
+    nativeCliSessions,
     promptInFlight,
     promptStartedAt,
     restoringCheckpointId,
     error,
     loadForWorktree,
     selectSession,
+    syncNativeSession,
+    detachSession,
+    listNativeCliSessions,
+    attachNativeCliSession,
+    updateSessionMeta,
+    resendOrEditTurn,
     discoverModels,
     startSession,
     closeSession,
@@ -104,12 +116,20 @@ export function AgentChatPanel({ projectId, worktreeId }: Props) {
       usage: s.usage,
       compaction: s.compaction,
       busy: s.busy,
+      syncingNative: s.syncingNative,
+      nativeCliSessions: s.nativeCliSessions,
       promptInFlight: s.promptInFlight,
       promptStartedAt: s.promptStartedAt,
       restoringCheckpointId: s.restoringCheckpointId,
       error: s.error,
       loadForWorktree: s.loadForWorktree,
       selectSession: s.selectSession,
+      syncNativeSession: s.syncNativeSession,
+      detachSession: s.detachSession,
+      listNativeCliSessions: s.listNativeCliSessions,
+      attachNativeCliSession: s.attachNativeCliSession,
+      updateSessionMeta: s.updateSessionMeta,
+      resendOrEditTurn: s.resendOrEditTurn,
       discoverModels: s.discoverModels,
       startSession: s.startSession,
       closeSession: s.closeSession,
@@ -123,15 +143,23 @@ export function AgentChatPanel({ projectId, worktreeId }: Props) {
   )
 
   const pickAndRegisterProject = useWorkspaceStore((s) => s.pickAndRegisterProject)
+  const worktrees = useWorkspaceStore((s) => s.worktrees)
+  const activeWorktree = useMemo(
+    () => worktrees.find((w) => w.id === worktreeId) ?? null,
+    [worktrees, worktreeId],
+  )
   const pendingCount = useAcpModalStore((s) => s.promptQueue.length)
   const openHandoffModal = useAcpModalStore((s) => s.openHandoffModal)
 
   const theme = useLayoutStore((s) => s.theme)
   const isSanguo = theme === 'sanguo'
+  const terminalDockOpen = useLayoutStore((s) => s.terminalDockOpen)
+  const setTerminalDockOpen = useLayoutStore((s) => s.setTerminalDockOpen)
   const openBotChat = useLayoutStore((s) => s.openBotChat)
   const openBuildInspector = useLayoutStore((s) => s.openBuildInspector)
   const openTriage = useLayoutStore((s) => s.openTriage)
   const openFleet = useLayoutStore((s) => s.openFleet)
+  const setSessionsModalOpen = useLayoutStore((s) => s.setSessionsModalOpen)
   const requestConfirm = useLayoutStore((s) => s.requestConfirm)
 
   const queues = useBotChatStore((s) => s.queues)
@@ -148,10 +176,15 @@ export function AgentChatPanel({ projectId, worktreeId }: Props) {
 
   const [quoteSnippet, setQuoteSnippet] = useState<{ nonce: number; text: string } | null>(null)
   const [delegationToast, setDelegationToast] = useState<string | null>(null)
+  const [cliSyncToast, setCliSyncToast] = useState<string | null>(null)
+  const [cliPopoverOpen, setCliPopoverOpen] = useState(false)
+  const [renamingTabId, setRenamingTabId] = useState<string | null>(null)
+  const [tabRenameDraft, setTabRenameDraft] = useState('')
   const [contextPopoverOpen, setContextPopoverOpen] = useState(false)
   const [rewindPopoverOpen, setRewindPopoverOpen] = useState(false)
   const [confirmCheckpointId, setConfirmCheckpointId] = useState<string | null>(null)
   const [nowMs, setNowMs] = useState(() => Date.now())
+  const prevTerminalOpenRef = useRef(terminalDockOpen)
 
   // Pre-launch preferences driven by live ACP model discovery
   const [agent, setAgent] = useState<AgentKind>('copilot')
@@ -182,6 +215,99 @@ export function AgentChatPanel({ projectId, worktreeId }: Props) {
   useEffect(() => {
     return () => useSessionStore.getState().detachSubscription()
   }, [])
+
+  // Auto-sync external Copilot CLI turns when window regains focus or Terminal dock closes.
+  useEffect(() => {
+    if (!activeSessionId || activeSession?.agent_kind !== 'copilot' || !activeSession.native_session_id) {
+      return
+    }
+    const triggerSync = () => {
+      if (useSessionStore.getState().promptInFlight) return
+      void syncNativeSession(activeSessionId)
+    }
+    window.addEventListener('focus', triggerSync)
+    return () => window.removeEventListener('focus', triggerSync)
+  }, [activeSessionId, activeSession?.agent_kind, activeSession?.native_session_id, syncNativeSession])
+
+  useEffect(() => {
+    const wasOpen = prevTerminalOpenRef.current
+    prevTerminalOpenRef.current = terminalDockOpen
+    if (
+      wasOpen &&
+      !terminalDockOpen &&
+      activeSessionId &&
+      activeSession?.agent_kind === 'copilot' &&
+      activeSession.native_session_id &&
+      !promptInFlight
+    ) {
+      void syncNativeSession(activeSessionId)
+    }
+  }, [
+    terminalDockOpen,
+    activeSessionId,
+    activeSession?.agent_kind,
+    activeSession?.native_session_id,
+    promptInFlight,
+    syncNativeSession,
+  ])
+
+  const showCliToast = useCallback((msg: string) => {
+    setCliSyncToast(msg)
+    window.setTimeout(() => {
+      setCliSyncToast((cur) => (cur === msg ? null : cur))
+    }, 4500)
+  }, [])
+
+  const handleOpenInTerminalCli = useCallback(async () => {
+    if (!activeSession || activeSession.agent_kind !== 'copilot' || !activeSession.native_session_id) {
+      return
+    }
+    const nativeId = activeSession.native_session_id
+    // Detach live ACP transport first so Copilot CLI can resume without session lock contention.
+    await detachSession(activeSession.id)
+    setTerminalDockOpen(true)
+
+    const termStore = useTerminalStore.getState()
+    await termStore.refresh()
+    const latestStore = useTerminalStore.getState()
+    let targetPty =
+      latestStore.ptys.find((p) => !p.exited && p.worktree_id === worktreeId) ??
+      latestStore.ptys.find((p) => !p.exited) ??
+      null
+    if (!targetPty && activeWorktree?.path) {
+      targetPty = await latestStore.spawn(activeWorktree.path, worktreeId)
+    } else if (targetPty) {
+      latestStore.selectPty(targetPty.id)
+    }
+    if (targetPty) {
+      const yoloFlag =
+        activeSession.permission_mode === 'full-access' || activeSession.permission_mode === 'auto'
+          ? ' --yolo'
+          : ''
+      const cmd = `copilot --resume=${nativeId}${yoloFlag}\r`
+      // Small delay so freshly spawned shell prompt is ready to accept input.
+      window.setTimeout(() => {
+        void useTerminalStore.getState().writeInput(cmd, targetPty!.id)
+      }, 280)
+      showCliToast(`Resumed ${nativeId.slice(0, 8)} in Terminal · turns sync back automatically`)
+    }
+  }, [activeSession, activeWorktree?.path, detachSession, setTerminalDockOpen, showCliToast, worktreeId])
+
+  const handleSyncCliNow = useCallback(async () => {
+    if (worktreeId) {
+      void listNativeCliSessions(worktreeId)
+    }
+    if (!activeSessionId) return
+    const report = await syncNativeSession(activeSessionId)
+    if (!report) return
+    if (report.imported > 0) {
+      showCliToast(
+        `Synced ${report.imported} event${report.imported === 1 ? '' : 's'} from Copilot CLI`,
+      )
+    } else {
+      showCliToast('Chat is up to date with Copilot CLI')
+    }
+  }, [activeSessionId, listNativeCliSessions, showCliToast, syncNativeSession, worktreeId])
 
   // Defer live model discovery slightly so Wave 1 workspace & session hydration stays fast
   useEffect(() => {
@@ -519,12 +645,40 @@ export function AgentChatPanel({ projectId, worktreeId }: Props) {
         </div>
       )}
 
+      {cliSyncToast && (
+        <div
+          className="acp-error-banner"
+          style={{
+            background: 'var(--card)',
+            borderColor: 'var(--border-strong)',
+            color: 'var(--foreground)',
+          }}
+        >
+          <span>{cliSyncToast}</span>
+          <button
+            type="button"
+            className="icon-btn"
+            onClick={() => setCliSyncToast(null)}
+            aria-label="Dismiss CLI sync notice"
+          >
+            <X size={12} />
+          </button>
+        </div>
+      )}
+
       {/* Single slim 34px Session Strip (replaces 4 stacked bars!) */}
       <div className="acp-slim-header">
         <div className="acp-sessions-scroll" role="tablist" aria-label="ACP sessions">
           {sessions.map((s) => {
             const isActive = s.id === activeSessionId
             const isClosed = s.status === 'closed'
+            const isRenaming = renamingTabId === s.id
+            const tabLabel =
+              s.title ||
+              (isActive && autoTitle) ||
+              s.native_session_id?.slice(0, 8) ||
+              s.agent_kind
+            const firstLabel = s.labels && s.labels.length > 0 ? s.labels[0] : null
             return (
               <div
                 key={s.id}
@@ -533,32 +687,84 @@ export function AgentChatPanel({ projectId, worktreeId }: Props) {
                 className={`acp-session-pill ${isActive ? 'active' : ''}`}
                 style={{ opacity: isClosed ? 0.65 : 1 }}
                 onClick={() => void selectSession(s.id)}
+                onDoubleClick={(e) => {
+                  e.stopPropagation()
+                  setRenamingTabId(s.id)
+                  setTabRenameDraft(s.title || (isActive && autoTitle ? autoTitle : ''))
+                }}
               >
                 <span className={`acp-agent-dot ${s.agent_kind}`} />
-                <span
-                  className="truncate"
-                  style={{ maxWidth: 160 }}
-                  title={isActive && autoTitle ? autoTitle : `${s.agent_kind} (${s.model || 'default'})`}
-                >
-                  {isActive && autoTitle ? autoTitle : s.agent_kind}
-                </span>
-                {isClosed && (
-                  <span className="muted-xs" style={{ opacity: 0.7 }}>
-                    closed
-                  </span>
+                {isRenaming ? (
+                  <input
+                    className="acp-select"
+                    style={{ width: 150, height: 20, fontSize: 'var(--text-2xs)' }}
+                    value={tabRenameDraft}
+                    autoFocus
+                    onClick={(e) => e.stopPropagation()}
+                    onChange={(e) => setTabRenameDraft(e.target.value)}
+                    onBlur={() => setRenamingTabId(null)}
+                    onKeyDown={(e) => {
+                      e.stopPropagation()
+                      if (e.key === 'Enter') {
+                        e.preventDefault()
+                        void updateSessionMeta({
+                          sessionId: s.id,
+                          nativeSessionId: s.native_session_id,
+                          title: tabRenameDraft,
+                        }).then(() => setRenamingTabId(null))
+                      } else if (e.key === 'Escape') {
+                        setRenamingTabId(null)
+                      }
+                    }}
+                  />
+                ) : (
+                  <>
+                    <span
+                      className="truncate"
+                      style={{ maxWidth: 180 }}
+                      title={`${tabLabel} (${s.model || 'default'})${s.labels?.length ? ` · [${s.labels.join(', ')}]` : ''} — double-click to rename`}
+                    >
+                      {tabLabel}
+                    </span>
+                    {firstLabel && (
+                      <span className="acp-pill" style={{ padding: '0 var(--space-1)' }}>
+                        {firstLabel}
+                      </span>
+                    )}
+                    {isClosed && (
+                      <span className="muted-xs" style={{ opacity: 0.7 }}>
+                        closed
+                      </span>
+                    )}
+                    {isActive && (
+                      <button
+                        type="button"
+                        className="acp-session-close"
+                        title="Rename session"
+                        aria-label="Rename session"
+                        onClick={(e) => {
+                          e.stopPropagation()
+                          setRenamingTabId(s.id)
+                          setTabRenameDraft(s.title || autoTitle || '')
+                        }}
+                      >
+                        <Pencil size={10} />
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      className="acp-session-close"
+                      title={isClosed ? 'Delete closed session' : 'Close session'}
+                      aria-label={isClosed ? `Delete ${s.agent_kind} session` : `Close ${s.agent_kind} session`}
+                      onClick={(e) => {
+                        e.stopPropagation()
+                        handleCloseOrDeleteSession(s)
+                      }}
+                    >
+                      <X size={11} />
+                    </button>
+                  </>
                 )}
-                <button
-                  type="button"
-                  className="acp-session-close"
-                  title={isClosed ? 'Delete closed session' : 'Close session'}
-                  aria-label={isClosed ? `Delete ${s.agent_kind} session` : `Close ${s.agent_kind} session`}
-                  onClick={(e) => {
-                    e.stopPropagation()
-                    handleCloseOrDeleteSession(s)
-                  }}
-                >
-                  <X size={11} />
-                </button>
               </div>
             )
           })}
@@ -576,6 +782,17 @@ export function AgentChatPanel({ projectId, worktreeId }: Props) {
         </div>
 
         <div className="acp-header-actions">
+          <button
+            type="button"
+            className="acp-btn acp-btn-ghost acp-btn-xs"
+            onClick={() => setSessionsModalOpen(true)}
+            title="All Copilot sessions across workspaces and CLI (rename & label)"
+            data-testid="chat-all-sessions-btn"
+          >
+            <MessagesSquare size={12} />
+            <span>Sessions</span>
+          </button>
+
           {pendingCount > 0 && (
             <span className="acp-pill amber" title="Pending approval or elicitation prompts">
               <Bell size={11} />
@@ -687,6 +904,116 @@ export function AgentChatPanel({ projectId, worktreeId }: Props) {
             </div>
           )}
 
+          {activeSession?.agent_kind === 'copilot' && activeSession.native_session_id && (
+            <button
+              type="button"
+              className="acp-btn acp-btn-ghost acp-btn-xs"
+              disabled={busy || promptInFlight}
+              onClick={() => void handleOpenInTerminalCli()}
+              title={`Continue session ${activeSession.native_session_id.slice(0, 8)} in Terminal (copilot --resume)`}
+            >
+              <TerminalSquare size={12} />
+              <span>CLI</span>
+            </button>
+          )}
+
+          {worktreeId && (
+            <div className="popover-anchor">
+              <button
+                type="button"
+                className={`acp-btn acp-btn-ghost acp-btn-xs ${cliPopoverOpen ? 'active' : ''}`}
+                disabled={syncingNative}
+                onClick={() => {
+                  const next = !cliPopoverOpen
+                  setCliPopoverOpen(next)
+                  if (next) {
+                    void listNativeCliSessions(worktreeId)
+                    if (activeSession?.agent_kind === 'copilot' && activeSession.native_session_id) {
+                      void syncNativeSession(activeSession.id)
+                    }
+                  }
+                }}
+                title="Sync turns from Copilot CLI or attach a terminal session"
+                aria-expanded={cliPopoverOpen}
+              >
+                <RefreshCw size={12} className={syncingNative ? 'acp-spin' : undefined} />
+                <span>Sync CLI</span>
+              </button>
+
+              <Popover
+                open={cliPopoverOpen}
+                onClose={() => setCliPopoverOpen(false)}
+                align="right"
+                side="bottom"
+                width={320}
+              >
+                <div className="popover-title">
+                  <span>Copilot Dual-Mode Sync</span>
+                  {activeSession?.agent_kind === 'copilot' && activeSession.native_session_id && (
+                    <button
+                      type="button"
+                      className="acp-btn acp-btn-primary acp-btn-xs"
+                      disabled={syncingNative}
+                      onClick={() => {
+                        void handleSyncCliNow()
+                        setCliPopoverOpen(false)
+                      }}
+                    >
+                      {syncingNative ? <Loader2 size={11} className="acp-spin" /> : <RefreshCw size={11} />}
+                      <span>Sync Now</span>
+                    </button>
+                  )}
+                </div>
+                <div className="rewind-popover-list">
+                  {nativeCliSessions.length === 0 ? (
+                    <div className="muted-xs" style={{ padding: 'var(--space-1-5)' }}>
+                      No Copilot CLI sessions found for this workspace yet.
+                    </div>
+                  ) : (
+                    nativeCliSessions.map((cli) => {
+                      const isCurrent =
+                        activeSession?.native_session_id === cli.native_session_id
+                      const sizeMb = (cli.events_size_bytes / (1024 * 1024)).toFixed(1)
+                      return (
+                        <div key={cli.native_session_id} className="rewind-popover-row">
+                          <div style={{ minWidth: 0, flex: 1 }}>
+                            <div className="truncate" style={{ fontWeight: isCurrent ? 600 : 500 }}>
+                              {cli.name || cli.native_session_id.slice(0, 12)}
+                            </div>
+                            <div className="muted-xs mono truncate">
+                              {cli.native_session_id.slice(0, 8)} · {cli.last_client_name || 'cli'} · {sizeMb}MB
+                            </div>
+                          </div>
+                          {isCurrent ? (
+                            <span className="acp-pill green">Active</span>
+                          ) : (
+                            <button
+                              type="button"
+                              className="acp-btn acp-btn-ghost acp-btn-xs"
+                              disabled={busy || !projectId || !worktreeId}
+                              onClick={async () => {
+                                if (!projectId || !worktreeId) return
+                                setCliPopoverOpen(false)
+                                await attachNativeCliSession(
+                                  projectId,
+                                  worktreeId,
+                                  cli.native_session_id,
+                                )
+                                showCliToast(`Attached Copilot session ${cli.native_session_id.slice(0, 8)}`)
+                              }}
+                            >
+                              {cli.linked_session_id ? 'Open' : 'Attach'}
+                            </button>
+                          )}
+                        </div>
+                      )
+                    })
+                  )}
+                </div>
+              </Popover>
+            </div>
+          )}
+
           <button
             type="button"
             className="acp-btn acp-btn-ghost acp-btn-xs"
@@ -704,8 +1031,14 @@ export function AgentChatPanel({ projectId, worktreeId }: Props) {
       <MessageList
         turns={turns}
         hasActiveSession={Boolean(activeSessionId || worktreeId)}
+        promptInFlight={promptInFlight}
         agentKind={activeSession?.agent_kind ?? agent}
-        onEditResend={(_turn, newText) => void sendWithBotMentions(newText)}
+        onEditResend={(turn, newText) =>
+          void (isLiveSession ? resendOrEditTurn(turn, newText) : sendWithBotMentions(newText))
+        }
+        onResend={(turn) =>
+          void (isLiveSession ? resendOrEditTurn(turn, turn.text) : sendWithBotMentions(turn.text))
+        }
         onRewindTo={(turn) => {
           const exact =
             checkpoints.find((c) => turn.turnId && c.turn_id === turn.turnId) ??

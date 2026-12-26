@@ -489,7 +489,8 @@ export function PromptComposer({
   }
 
   return (
-    <div className="acp-composer-wrap" style={{ position: 'relative' }}>
+    <div className="acp-composer-wrap">
+      <div className="acp-composer-stage">
       {queuedMessages.length > 0 && (
         <div
           className="acp-queue-list"
@@ -631,9 +632,9 @@ export function PromptComposer({
           style={{
             position: 'absolute',
             bottom: '100%',
-            left: 12,
-            right: 12,
-            marginBottom: 4,
+            left: 0,
+            right: 0,
+            marginBottom: 'var(--space-1)',
             background: 'var(--popover)',
             border: '1px solid var(--border)',
             borderRadius: 'var(--radius-md)',
@@ -688,9 +689,9 @@ export function PromptComposer({
           style={{
             position: 'absolute',
             bottom: '100%',
-            left: 12,
-            right: 12,
-            marginBottom: 4,
+            left: 0,
+            right: 0,
+            marginBottom: 'var(--space-1)',
             background: 'var(--popover)',
             border: '1px solid var(--border)',
             borderRadius: 'var(--radius-md)',
@@ -889,6 +890,7 @@ export function PromptComposer({
           )}
         </div>
       </form>
+      </div>
     </div>
   )
 }

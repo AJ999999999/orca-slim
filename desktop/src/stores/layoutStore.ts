@@ -181,6 +181,7 @@ interface LayoutState extends PersistedLayoutV2 {
   fleetSelection: string
   activeBotChatId: string | null
   commandPaletteOpen: boolean
+  sessionsModalOpen: boolean
   settingsOpen: boolean
   settingsTab: SettingsTab
   worktreeDialogMode: WorktreeDialogMode
@@ -230,6 +231,8 @@ interface LayoutState extends PersistedLayoutV2 {
   // Overlays & modals
   setCommandPaletteOpen: (open: boolean) => void
   toggleCommandPalette: () => void
+  setSessionsModalOpen: (open: boolean) => void
+  toggleSessionsModal: () => void
   openSettings: (tab?: SettingsTab) => void
   setSettingsOpen: (open: boolean) => void
   setSettingsTab: (tab: SettingsTab) => void
@@ -286,6 +289,7 @@ export const useLayoutStore = create<LayoutState>((set, get) => ({
   lastStandardTheme: initial.theme === 'light' ? 'light' : 'dark',
   fleetSelection: 'overview',
   commandPaletteOpen: false,
+  sessionsModalOpen: false,
   settingsOpen: false,
   settingsTab: 'project',
   worktreeDialogMode: 'none',
@@ -530,6 +534,8 @@ export const useLayoutStore = create<LayoutState>((set, get) => ({
 
   setCommandPaletteOpen: (commandPaletteOpen) => set({ commandPaletteOpen }),
   toggleCommandPalette: () => set((s) => ({ commandPaletteOpen: !s.commandPaletteOpen })),
+  setSessionsModalOpen: (sessionsModalOpen) => set({ sessionsModalOpen }),
+  toggleSessionsModal: () => set((s) => ({ sessionsModalOpen: !s.sessionsModalOpen })),
 
   openSettings: (tab) =>
     set((s) => ({

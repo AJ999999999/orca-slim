@@ -11,6 +11,7 @@ mod eval_toolchain;
 mod events;
 mod ledger;
 mod memory_lifecycle;
+mod native_sync;
 mod scheduler_loop;
 mod server;
 mod solver;

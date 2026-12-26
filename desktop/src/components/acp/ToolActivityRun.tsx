@@ -258,34 +258,44 @@ function InlineDiffPreview({ diff }: { diff: string }) {
 interface ToolLineProps {
   tool: ToolCallItem
   nowMs: number
+  live: boolean
   onOpenFileLine?: (path: string, line: number) => void
   defaultExpanded?: boolean
 }
 
-function ToolActivityLine({ tool, nowMs, onOpenFileLine, defaultExpanded = false }: ToolLineProps) {
+function ToolActivityLine({
+  tool,
+  nowMs,
+  live,
+  onOpenFileLine,
+  defaultExpanded = false,
+}: ToolLineProps) {
   const [expanded, setExpanded] = useState(defaultExpanded)
   const category = classifyToolCategory(tool)
   const CatIcon = categoryIcon(category)
   const displayTitle = inferToolDisplayTitle(tool)
   const exitCode = extractExitCode(tool.output)
   const errorSnippet = extractToolErrorSnippet(tool)
-  const isRunning = tool.status === 'running'
-  const elapsedMs = isRunning ? Math.max(0, nowMs - tool.startedAt) : Math.max(0, tool.updatedAt - tool.startedAt)
+  const isRunning = live && tool.status === 'running'
+  const effectiveStatus = !live && tool.status === 'running' ? 'completed' : tool.status
+  const elapsedMs = isRunning
+    ? Math.max(0, nowMs - tool.startedAt)
+    : Math.max(0, tool.updatedAt - tool.startedAt)
   const duration = formatDurationMs(elapsedMs)
   const hasDetail =
     tool.input !== undefined || tool.output !== undefined || Boolean(tool.diff) || isRunning
 
   const StatusIcon =
-    tool.status === 'completed'
+    effectiveStatus === 'completed'
       ? CheckCircle2
-      : tool.status === 'failed'
+      : effectiveStatus === 'failed'
         ? XCircle
-        : tool.status === 'denied'
+        : effectiveStatus === 'denied'
           ? ShieldAlert
           : Loader2
 
   return (
-    <div className={`acp-tool-line ${tool.status}`}>
+    <div className={`acp-tool-line ${effectiveStatus}`}>
       <div className="acp-tool-line-row">
         <button
           type="button"
@@ -298,7 +308,7 @@ function ToolActivityLine({ tool, nowMs, onOpenFileLine, defaultExpanded = false
             <CatIcon
               size={12}
               className={
-                tool.status === 'failed'
+                effectiveStatus === 'failed'
                   ? 'acp-tone-failed'
                   : isRunning
                     ? 'acp-tone-running'
@@ -332,7 +342,7 @@ function ToolActivityLine({ tool, nowMs, onOpenFileLine, defaultExpanded = false
             </span>
           )}
           {duration && <span className="acp-tool-duration mono">{duration}</span>}
-          <span className={`acp-tool-status-dot ${tool.status}`} title={tool.status}>
+          <span className={`acp-tool-status-dot ${effectiveStatus}`} title={effectiveStatus}>
             <StatusIcon size={12} className={isRunning ? 'acp-spin' : undefined} />
           </span>
           {hasDetail && (
@@ -398,11 +408,11 @@ export function ToolActivityRun({ tools, turnStreaming = false, onOpenFileLine }
 
   const [nowMs, setNowMs] = useState(() => Date.now())
   useEffect(() => {
-    if (!hasRunning) return
+    if (!live) return
     setNowMs(Date.now())
     const timer = window.setInterval(() => setNowMs(Date.now()), 500)
     return () => window.clearInterval(timer)
-  }, [hasRunning])
+  }, [live])
 
   const stats = useMemo(() => {
     let completed = 0
@@ -412,20 +422,21 @@ export function ToolActivityRun({ tools, turnStreaming = false, onOpenFileLine }
     let minStart = Number.POSITIVE_INFINITY
     let maxEnd = 0
     for (const t of tools) {
-      if (t.status === 'completed') completed += 1
-      else if (t.status === 'failed') failed += 1
-      else if (t.status === 'denied') denied += 1
+      const effective = !live && t.status === 'running' ? 'completed' : t.status
+      if (effective === 'completed') completed += 1
+      else if (effective === 'failed') failed += 1
+      else if (effective === 'denied') denied += 1
       else running += 1
       if (t.startedAt < minStart) minStart = t.startedAt
       if (t.updatedAt > maxEnd) maxEnd = t.updatedAt
     }
     return { completed, failed, denied, running, minStart, maxEnd }
-  }, [tools])
+  }, [tools, live])
 
   if (tools.length === 0) return null
 
   const summarySentence = summarizeToolRun(tools, live)
-  const activeTool = tools.slice().reverse().find((t) => t.status === 'running') ?? null
+  const activeTool = live ? (tools.slice().reverse().find((t) => t.status === 'running') ?? null) : null
   const loneTool = tools.length === 1 ? tools[0] : null
   const headerPrimary =
     !live && loneTool ? inferToolDisplayTitle(loneTool) : summarySentence
@@ -433,16 +444,21 @@ export function ToolActivityRun({ tools, turnStreaming = false, onOpenFileLine }
 
   const spanMs =
     stats.minStart < Number.POSITIVE_INFINITY
-      ? (hasRunning ? nowMs : stats.maxEnd) - stats.minStart
+      ? (live ? nowMs : stats.maxEnd) - stats.minStart
       : 0
   const spanLabel = formatDurationMs(spanMs)
 
-  // While collapsed, still spotlight currently running tools and failed tools so progress & errors are never invisible!
+  // While collapsed, still spotlight currently live tools and failed/denied tools so progress & errors are never invisible.
   const spotlightTools = !open
-    ? tools.filter((t) => t.status === 'running' || t.status === 'failed' || t.status === 'denied')
+    ? tools.filter(
+        (t) =>
+          (live && t.status === 'running') ||
+          t.status === 'failed' ||
+          t.status === 'denied',
+      )
     : []
 
-  const allSucceeded = !hasRunning && stats.failed === 0 && stats.denied === 0
+  const allSucceeded = !live && stats.failed === 0 && stats.denied === 0
 
   return (
     <div className={`acp-tool-run ${live ? 'live' : 'settled'}`} data-testid="tool-activity-run">
@@ -498,6 +514,7 @@ export function ToolActivityRun({ tools, turnStreaming = false, onOpenFileLine }
               key={tool.callId}
               tool={tool}
               nowMs={nowMs}
+              live={live}
               onOpenFileLine={onOpenFileLine}
               defaultExpanded={Boolean(tool.diff) && tools.length === 1}
             />
@@ -511,6 +528,7 @@ export function ToolActivityRun({ tools, turnStreaming = false, onOpenFileLine }
                 key={tool.callId}
                 tool={tool}
                 nowMs={nowMs}
+                live={live}
                 onOpenFileLine={onOpenFileLine}
               />
             ))}

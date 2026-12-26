@@ -57,7 +57,7 @@ After evaluating [Microsoft Fluent 2 Layout](https://fluent2.microsoft.design/la
   - Default `--grid-card-min: 280px` (collapses to `1fr` automatically below `640px`).
   - Page container gutter: `--space-4` (`16px`) on Large/X-Large, `--space-6` (`24px`) on XX-Large+.
 - **Long-Form Reading & Chat Measure:**
-  - Constrain narrative prose, chat threads, and review rationales to `--chat-content-max-width: 46rem` (`736px`) centered with horizontal breathing room (`padding-inline: var(--space-4)`).
+  - Allocate **76%** of the chat stage width (`--chat-content-width: 76%`, `--chat-content-max-width: 76%`) centered between **12%** left and **12%** right breathing/flank margins (`--chat-flank-width: 12%`). Below `720px` container width (mobile and narrow split panes), collapse smoothly to `100%` width with `padding-inline: var(--space-3)`.
 - **Split-Pane Minimums:**
   - Sidebar: `default 19%`, `min 14%`, `max 32%`.
   - Workspace Primary Stage: `min 42%` (center chat column `min 32%`).
@@ -156,7 +156,7 @@ After evaluating [Microsoft Fluent 2 Layout](https://fluent2.microsoft.design/la
 | **Medium** | `480px – 639px` | Compact | Same single-pane flow as Small; allow 2-column compact metric grids where cards fit `>= 200px`. |
 | **Large (Tablet / Narrow Split)** | `640px – 1023px` | Compact/Regular | Keep 44px Activity Rail; Sidebar overlays or collapses by default; Inspector docks at full width or stacked vertically when open; Topbar secondary badges truncate cleanly. |
 | **X-Large (Laptop)** | `1024px – 1365px` | Regular | Full desktop shell (Rail + collapsible Sidebar + Workspace Canvas); Inspector shares width with `min-width` guards. |
-| **XX-Large (Desktop)** | `1366px – 1919px` | Regular | **Primary target (`1440×900`)**. Full multi-pane workbench with comfortable `--space-4` / `--space-6` gutters and `46rem` chat reading column. |
+| **XX-Large (Desktop)** | `1366px – 1919px` | Regular | **Primary target (`1440×900`)**. Full multi-pane workbench with comfortable `--space-4` / `--space-6` gutters and 12% / 76% / 12% chat column. |
 | **XXX-Large (Ultrawide)** | `>= 1920px` | Regular | Cap reading/form columns (`--chat-content-max-width`) so lines never stretch beyond readable length; card grids expand cleanly across available columns. |
 
 ---

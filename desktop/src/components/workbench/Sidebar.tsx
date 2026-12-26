@@ -3,6 +3,7 @@ import { useShallow } from 'zustand/react/shallow'
 import {
   Archive,
   Bot,
+  Check,
   ChevronDown,
   ChevronRight,
   Copy,
@@ -12,6 +13,8 @@ import {
   FolderPlus,
   GitBranch,
   HelpCircle,
+  MessagesSquare,
+  Pencil,
   Plus,
   RefreshCw,
   Send,
@@ -23,6 +26,7 @@ import { copyToClipboard, pathBasename, revealInExplorer } from '../../rpc'
 import { useAmbientStore } from '../../stores/ambientStore'
 import { useBotChatStore } from '../../stores/botChatStore'
 import { useLayoutStore } from '../../stores/layoutStore'
+import { useSessionStore } from '../../stores/sessionStore'
 import { useWorkspaceStore } from '../../stores/workspaceStore'
 import { SanguoSidebarOrnament } from './SanguoArt'
 
@@ -63,7 +67,13 @@ export function Sidebar() {
   const setWorktreeDialogMode = useLayoutStore((s) => s.setWorktreeDialogMode)
   const openBuildInspector = useLayoutStore((s) => s.openBuildInspector)
   const openFleet = useLayoutStore((s) => s.openFleet)
+  const setSessionsModalOpen = useLayoutStore((s) => s.setSessionsModalOpen)
   const requestConfirm = useLayoutStore((s) => s.requestConfirm)
+
+  const sessions = useSessionStore((s) => s.sessions)
+  const activeSessionId = useSessionStore((s) => s.activeSessionId)
+  const selectSession = useSessionStore((s) => s.selectSession)
+  const updateSessionMeta = useSessionStore((s) => s.updateSessionMeta)
 
   const activeBotsCount = useAmbientStore((s) => s.activeBotsCount)
   const readyBotGatesCount = useAmbientStore((s) => s.readyBotGatesCount)
@@ -73,6 +83,9 @@ export function Sidebar() {
 
   const [projectsOpen, setProjectsOpen] = useState(true)
   const [worktreesOpen, setWorktreesOpen] = useState(true)
+  const [sessionsOpen, setSessionsOpen] = useState(true)
+  const [renamingSessionId, setRenamingSessionId] = useState<string | null>(null)
+  const [renameDraft, setRenameDraft] = useState('')
   const [quickAnswerOpen, setQuickAnswerOpen] = useState(false)
   const [quickDraft, setQuickDraft] = useState('')
 
@@ -80,7 +93,7 @@ export function Sidebar() {
 
   return (
     <aside className="wb-sidebar" data-testid="workbench-sidebar">
-      {theme === 'sanguo' && <SanguoSidebarOrnament dense={worktrees.length > 5} />}
+      {theme === 'sanguo' && <SanguoSidebarOrnament dense={worktrees.length + sessions.length > 6} />}
       <div className="sidebar-section">
         <div className="section-title">
           <button
@@ -180,7 +193,7 @@ export function Sidebar() {
         )}
       </div>
 
-      <div className="sidebar-section sidebar-section-grow">
+      <div className="sidebar-section">
         <div className="section-title">
           <button
             type="button"
@@ -330,6 +343,141 @@ export function Sidebar() {
             })}
             {activeProjectId && worktrees.length === 0 && (
               <div className="empty-hint">No worktrees in this project.</div>
+            )}
+          </div>
+        )}
+      </div>
+
+      {/* Copilot Sessions for current worktree + quick jump to All Copilot Sessions catalog */}
+      <div className="sidebar-section sidebar-section-grow">
+        <div className="section-title">
+          <button
+            type="button"
+            className="section-toggle"
+            onClick={() => setSessionsOpen((v) => !v)}
+            aria-expanded={sessionsOpen}
+          >
+            {sessionsOpen ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
+            <span>Sessions</span>
+            <span className="sidebar-count">{sessions.length}</span>
+          </button>
+          <button
+            type="button"
+            className="acp-btn acp-btn-ghost acp-btn-xs"
+            title="View, search, rename & label all Copilot sessions across workspaces and CLI"
+            data-testid="sidebar-all-sessions-btn"
+            onClick={() => setSessionsModalOpen(true)}
+          >
+            <MessagesSquare size={11} />
+            <span>All</span>
+          </button>
+        </div>
+
+        {sessionsOpen && (
+          <div className="sidebar-list">
+            {sessions.map((s) => {
+              const isActive = s.id === activeSessionId
+              const isRenaming = renamingSessionId === s.id
+              const displayName =
+                s.title || s.native_session_id?.slice(0, 8) || s.agent_kind
+              const labels = s.labels ?? []
+              return (
+                <div
+                  key={s.id}
+                  className={`worktree-row ${isActive ? 'active' : ''}`}
+                  data-current={isActive ? 'true' : undefined}
+                >
+                  {isRenaming ? (
+                    <div className="row-tight" style={{ flex: 1, padding: 'var(--space-0-5) var(--space-1)', gap: 'var(--space-1)' }}>
+                      <input
+                        className="acp-select"
+                        style={{ flex: 1, minWidth: 0 }}
+                        value={renameDraft}
+                        autoFocus
+                        placeholder="Session name…"
+                        onChange={(e) => setRenameDraft(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter') {
+                            e.preventDefault()
+                            void updateSessionMeta({
+                              sessionId: s.id,
+                              nativeSessionId: s.native_session_id,
+                              title: renameDraft,
+                            }).then(() => setRenamingSessionId(null))
+                          } else if (e.key === 'Escape') {
+                            setRenamingSessionId(null)
+                          }
+                        }}
+                      />
+                      <button
+                        type="button"
+                        className="icon-btn"
+                        title="Save name"
+                        onClick={() =>
+                          void updateSessionMeta({
+                            sessionId: s.id,
+                            nativeSessionId: s.native_session_id,
+                            title: renameDraft,
+                          }).then(() => setRenamingSessionId(null))
+                        }
+                      >
+                        <Check size={12} />
+                      </button>
+                    </div>
+                  ) : (
+                    <>
+                      <button
+                        type="button"
+                        className="worktree-select-btn"
+                        onClick={() => void selectSession(s.id)}
+                        onDoubleClick={() => {
+                          setRenamingSessionId(s.id)
+                          setRenameDraft(s.title ?? '')
+                        }}
+                        title={`${displayName}${s.native_session_id ? ` · ${s.native_session_id}` : ''}${labels.length ? ` · [${labels.join(', ')}]` : ''}`}
+                      >
+                        <span className="list-item-main">
+                          <span className={`acp-agent-dot ${s.agent_kind}`} />
+                          <span className="truncate">{displayName}</span>
+                        </span>
+                        {labels.length > 0 && (
+                          <span className="worktree-badges">
+                            <span className="badge badge-muted">{labels[0]}</span>
+                            {labels.length > 1 && (
+                              <span className="badge badge-muted mono">+{labels.length - 1}</span>
+                            )}
+                          </span>
+                        )}
+                      </button>
+                      <div className="worktree-actions">
+                        <button
+                          type="button"
+                          className="icon-btn"
+                          title="Rename session"
+                          aria-label="Rename session"
+                          onClick={() => {
+                            setRenamingSessionId(s.id)
+                            setRenameDraft(s.title ?? '')
+                          }}
+                        >
+                          <Pencil size={11} />
+                        </button>
+                      </div>
+                    </>
+                  )}
+                </div>
+              )
+            })}
+            {sessions.length === 0 && (
+              <button
+                type="button"
+                className="sidebar-pulse-btn"
+                onClick={() => setSessionsModalOpen(true)}
+                title="Browse all Copilot sessions"
+              >
+                <MessagesSquare size={12} className="muted-icon" />
+                <span className="muted-xs">Browse all Copilot sessions…</span>
+              </button>
             )}
           </div>
         )}

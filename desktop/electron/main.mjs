@@ -251,6 +251,11 @@ ipcMain.handle('orca:copyText', (event, text) => {
   return true
 })
 
+ipcMain.handle('orca:readText', (event) => {
+  assertTrustedSender(event)
+  return clipboard.readText()
+})
+
 app.whenReady().then(async () => {
   const appCsp = buildAppCsp()
   session.defaultSession.webRequest.onHeadersReceived((details, callback) => {

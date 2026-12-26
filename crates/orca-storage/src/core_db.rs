@@ -119,6 +119,26 @@ CREATE TABLE IF NOT EXISTS mailbox_messages (
   body_json TEXT NOT NULL,
   created_at INTEGER NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS native_session_sync (
+  session_id TEXT PRIMARY KEY REFERENCES agent_sessions(id) ON DELETE CASCADE,
+  native_session_id TEXT NOT NULL,
+  synced_byte_offset INTEGER NOT NULL DEFAULT 0,
+  updated_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS native_synced_events (
+  session_id TEXT NOT NULL REFERENCES agent_sessions(id) ON DELETE CASCADE,
+  native_event_id TEXT NOT NULL,
+  PRIMARY KEY (session_id, native_event_id)
+);
+
+CREATE TABLE IF NOT EXISTS session_meta (
+  meta_key TEXT PRIMARY KEY,
+  title TEXT,
+  labels_json TEXT NOT NULL DEFAULT '[]',
+  updated_at INTEGER NOT NULL
+);
 "#;
 
 pub struct CoreDb {
@@ -635,27 +655,191 @@ impl CoreDb {
         payload: &serde_json::Value,
         output_blob: Option<&[u8]>,
     ) -> StorageResult<i64> {
+        self.append_journal_event_at(
+            session_id,
+            epoch,
+            turn_id,
+            event_type,
+            payload,
+            output_blob,
+            Utc::now().timestamp_millis(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn append_journal_event_at(
+        &self,
+        session_id: &str,
+        epoch: i64,
+        turn_id: Option<&str>,
+        event_type: &str,
+        payload: &serde_json::Value,
+        output_blob: Option<&[u8]>,
+        created_at: i64,
+    ) -> StorageResult<i64> {
         self.assert_active()?;
         let mut conn = self.conn.lock().expect("core db lock poisoned");
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let payload_json = serde_json::to_string(payload)?;
-        let now = Utc::now().timestamp_millis();
         tx.execute(
             "INSERT INTO journal_events (session_id, epoch, turn_id, event_type, payload_json, output_blob, created_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-            params![session_id, epoch, turn_id, event_type, payload_json, output_blob, now],
+            params![session_id, epoch, turn_id, event_type, payload_json, output_blob, created_at],
         )?;
         let seq = tx.last_insert_rowid();
         tx.commit()?;
         Ok(seq)
     }
 
-    pub fn list_journal_events(&self, session_id: &str, since_seq: i64) -> StorageResult<Vec<JournalEventRecord>> {
+    pub fn get_native_sync_offset(&self, session_id: &str) -> StorageResult<Option<(String, u64)>> {
+        let conn = self.conn.lock().expect("core db lock poisoned");
+        let row = conn
+            .query_row(
+                "SELECT native_session_id, synced_byte_offset FROM native_session_sync WHERE session_id = ?1",
+                params![session_id],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)),
+            )
+            .optional()?;
+        Ok(row.map(|(nid, off)| (nid, off.max(0) as u64)))
+    }
+
+    pub fn upsert_native_sync_offset(
+        &self,
+        session_id: &str,
+        native_session_id: &str,
+        byte_offset: u64,
+    ) -> StorageResult<()> {
+        self.assert_active()?;
+        let mut conn = self.conn.lock().expect("core db lock poisoned");
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let now = Utc::now().timestamp_millis();
+        tx.execute(
+            "INSERT INTO native_session_sync (session_id, native_session_id, synced_byte_offset, updated_at)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(session_id) DO UPDATE SET
+               native_session_id = excluded.native_session_id,
+               synced_byte_offset = excluded.synced_byte_offset,
+               updated_at = excluded.updated_at",
+            params![session_id, native_session_id, byte_offset as i64, now],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn load_synced_native_event_ids(
+        &self,
+        session_id: &str,
+    ) -> StorageResult<std::collections::HashSet<String>> {
         let conn = self.conn.lock().expect("core db lock poisoned");
         let mut stmt = conn.prepare(
-            "SELECT seq, session_id, epoch, turn_id, event_type, payload_json, created_at
-             FROM journal_events WHERE session_id = ?1 AND seq > ?2 ORDER BY seq ASC",
+            "SELECT native_event_id FROM native_synced_events WHERE session_id = ?1",
         )?;
+        let mut out = std::collections::HashSet::new();
+        for row in stmt.query_map(params![session_id], |r| r.get::<_, String>(0))? {
+            out.insert(row?);
+        }
+        Ok(out)
+    }
+
+    pub fn mark_synced_native_events(
+        &self,
+        session_id: &str,
+        event_ids: &[String],
+    ) -> StorageResult<()> {
+        if event_ids.is_empty() {
+            return Ok(());
+        }
+        self.assert_active()?;
+        let mut conn = self.conn.lock().expect("core db lock poisoned");
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        {
+            let mut stmt = tx.prepare(
+                "INSERT OR IGNORE INTO native_synced_events (session_id, native_event_id) VALUES (?1, ?2)",
+            )?;
+            for id in event_ids {
+                stmt.execute(params![session_id, id])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn get_session_meta(
+        &self,
+        meta_key: &str,
+    ) -> StorageResult<Option<(Option<String>, Vec<String>)>> {
+        let conn = self.conn.lock().expect("core db lock poisoned");
+        let row = conn
+            .query_row(
+                "SELECT title, labels_json FROM session_meta WHERE meta_key = ?1",
+                params![meta_key],
+                |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, String>(1)?)),
+            )
+            .optional()?;
+        match row {
+            Some((title, labels_json)) => {
+                let labels: Vec<String> = serde_json::from_str(&labels_json).unwrap_or_default();
+                Ok(Some((title, labels)))
+            }
+            None => Ok(None),
+        }
+    }
+
+    pub fn list_all_session_meta(
+        &self,
+    ) -> StorageResult<std::collections::HashMap<String, (Option<String>, Vec<String>)>> {
+        let conn = self.conn.lock().expect("core db lock poisoned");
+        let mut stmt = conn.prepare("SELECT meta_key, title, labels_json FROM session_meta")?;
+        let mut out = std::collections::HashMap::new();
+        for row in stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, Option<String>>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })? {
+            let (key, title, labels_json) = row?;
+            let labels: Vec<String> = serde_json::from_str(&labels_json).unwrap_or_default();
+            out.insert(key, (title, labels));
+        }
+        Ok(out)
+    }
+
+    pub fn upsert_session_meta(
+        &self,
+        meta_key: &str,
+        title: Option<&str>,
+        labels: &[String],
+    ) -> StorageResult<()> {
+        self.assert_active()?;
+        let mut conn = self.conn.lock().expect("core db lock poisoned");
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let clean_title = title.map(str::trim).filter(|s| !s.is_empty());
+        let labels_json = serde_json::to_string(labels)?;
+        let now = Utc::now().timestamp_millis();
+        tx.execute(
+            "INSERT INTO session_meta (meta_key, title, labels_json, updated_at)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(meta_key) DO UPDATE SET
+               title = excluded.title,
+               labels_json = excluded.labels_json,
+               updated_at = excluded.updated_at",
+            params![meta_key, clean_title, labels_json, now],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn list_journal_events(&self, session_id: &str, since_seq: i64) -> StorageResult<Vec<JournalEventRecord>> {
+        let conn = self.conn.lock().expect("core db lock poisoned");
+        let sql = if since_seq <= 0 {
+            "SELECT seq, session_id, epoch, turn_id, event_type, payload_json, created_at
+             FROM journal_events WHERE session_id = ?1 AND seq > ?2 ORDER BY created_at ASC, seq ASC"
+        } else {
+            "SELECT seq, session_id, epoch, turn_id, event_type, payload_json, created_at
+             FROM journal_events WHERE session_id = ?1 AND seq > ?2 ORDER BY seq ASC"
+        };
+        let mut stmt = conn.prepare(sql)?;
         let rows = stmt.query_map(params![session_id, since_seq], |r| {
             Ok((
                 r.get::<_, i64>(0)?,

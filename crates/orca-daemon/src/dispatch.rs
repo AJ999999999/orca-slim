@@ -335,12 +335,45 @@ async fn build_interactive_launch_options(
     }
 }
 
+/// Synchronizes any externally appended Copilot CLI turns from `~/.copilot/session-state/<native_id>/events.jsonl`
+/// and detaches any stale in-memory ACP process whose file watermark predates those CLI writes.
+async fn sync_native_and_detach_if_stale(
+    state: &Arc<DaemonState>,
+    session_id: &str,
+) -> Result<crate::native_sync::NativeSyncReport, (i32, String)> {
+    let state_clone = Arc::clone(state);
+    let sid = session_id.to_string();
+    let mut report = tokio::task::spawn_blocking(move || {
+        crate::native_sync::sync_copilot_native_session(&state_clone.core_db, &sid)
+    })
+    .await
+    .map_err(internal)?
+    .map_err(|e| (-32004, e))?;
+
+    let is_stale = report.imported > 0
+        || crate::native_sync::is_acp_watermark_stale(session_id, report.file_size);
+    if is_stale {
+        let stale_acp = state.active_sessions.lock().await.remove(session_id);
+        if let Some(acp) = stale_acp {
+            let _ = acp.close().await;
+            crate::native_sync::clear_acp_watermark(session_id);
+            report.stale_acp_detached = true;
+        }
+    }
+
+    Ok(report)
+}
+
 /// Returns a live ACP transport for `session_id`, transparently reviving/resuming
-/// detached sessions (e.g. after daemon restart or child exit) from SQLite metadata.
+/// detached sessions (e.g. after daemon restart, child exit, or external CLI turns)
+/// from SQLite metadata.
 async fn ensure_live_session(
     state: &Arc<DaemonState>,
     session_id: &str,
 ) -> Result<Arc<AcpTransportSession>, (i32, String)> {
+    // If Copilot CLI appended turns externally, pull them into journal and detach stale ACP first.
+    let _ = sync_native_and_detach_if_stale(state, session_id).await;
+
     if let Some(existing) = state.active_sessions.lock().await.get(session_id).cloned() {
         if existing.is_alive() {
             return Ok(existing);
@@ -428,6 +461,9 @@ async fn ensure_live_session(
         .lock()
         .await
         .insert(session_id.to_string(), Arc::clone(&acp));
+    if rec.agent_kind == AgentKind::Copilot {
+        crate::native_sync::record_acp_watermark(session_id, &acp.native_session_id);
+    }
 
     spawn_acp_event_pump(Arc::clone(state), session_id.to_string(), ev_rx);
     Ok(acp)
@@ -1135,11 +1171,15 @@ async fn dispatch_inner(
                 updated_at: now,
             };
             state.core_db.upsert_agent_session(&rec).map_err(internal)?;
+            let acp_native_id = acp.native_session_id.clone();
             state
                 .active_sessions
                 .lock()
                 .await
                 .insert(session_id.clone(), acp);
+            if agent == AgentKind::Copilot {
+                crate::native_sync::record_acp_watermark(&session_id, &acp_native_id);
+            }
 
             spawn_acp_event_pump(Arc::clone(state), session_id, ev_rx);
 
@@ -1222,6 +1262,10 @@ async fn dispatch_inner(
                 .prompt_with_images(&text, &images)
                 .await
                 .map_err(internal)?;
+
+            if rec.agent_kind == AgentKind::Copilot {
+                crate::native_sync::record_acp_watermark(&session_id, &acp.native_session_id);
+            }
 
             {
                 let mut comp = state.compaction.lock().await;
@@ -1486,7 +1530,256 @@ async fn dispatch_inner(
                 .core_db
                 .list_agent_sessions(worktree_id)
                 .map_err(internal)?;
-            Ok(serde_json::to_value(sessions).map_err(internal)?)
+            let meta_map = state.core_db.list_all_session_meta().unwrap_or_default();
+            let mut enriched = Vec::with_capacity(sessions.len());
+            for s in sessions {
+                let mut val = serde_json::to_value(&s).map_err(internal)?;
+                let (custom_title, labels) = lookup_session_meta_for(&meta_map, &s.id, s.native_session_id.as_deref());
+                let resolved_title = custom_title.or_else(|| {
+                    if s.agent_kind == AgentKind::Copilot {
+                        s.native_session_id
+                            .as_deref()
+                            .and_then(crate::native_sync::read_copilot_workspace_name)
+                    } else {
+                        None
+                    }
+                });
+                if let Some(obj) = val.as_object_mut() {
+                    obj.insert("title".into(), json!(resolved_title));
+                    obj.insert("labels".into(), json!(labels));
+                }
+                enriched.push(val);
+            }
+            Ok(Value::Array(enriched))
+        }
+        "session.list_all_copilot" => {
+            let orca_sessions = state.core_db.list_agent_sessions(None).map_err(internal)?;
+            let projects = state.core_db.list_projects().unwrap_or_default();
+            let worktrees = state.core_db.list_worktrees(None).unwrap_or_default();
+            let meta_map = state.core_db.list_all_session_meta().unwrap_or_default();
+
+            let proj_by_id: HashMap<String, ProjectRecord> =
+                projects.into_iter().map(|p| (p.id.clone(), p)).collect();
+            let wt_by_id: HashMap<String, WorktreeRecord> =
+                worktrees.into_iter().map(|w| (w.id.clone(), w)).collect();
+
+            let mut linked_by_native: HashMap<String, String> = HashMap::new();
+            for s in &orca_sessions {
+                if s.agent_kind == AgentKind::Copilot {
+                    if let Some(ref nid) = s.native_session_id {
+                        linked_by_native.insert(nid.clone(), s.id.clone());
+                    }
+                }
+            }
+            let linked_clone = linked_by_native.clone();
+            let native_all = tokio::task::spawn_blocking(move || {
+                crate::native_sync::list_all_native_cli_sessions(&linked_clone)
+            })
+            .await
+            .map_err(internal)?;
+
+            let mut native_by_id: HashMap<String, crate::native_sync::NativeCliSessionInfo> =
+                HashMap::new();
+            for item in &native_all {
+                native_by_id.insert(item.native_session_id.clone(), item.clone());
+            }
+
+            let mut items: Vec<Value> = Vec::new();
+            let mut seen_native: std::collections::HashSet<String> = std::collections::HashSet::new();
+
+            for s in orca_sessions {
+                if s.agent_kind != AgentKind::Copilot {
+                    continue;
+                }
+                let native_info = s
+                    .native_session_id
+                    .as_deref()
+                    .and_then(|nid| native_by_id.get(nid));
+                if let Some(ref nid) = s.native_session_id {
+                    seen_native.insert(nid.clone());
+                }
+                let (custom_title, labels) =
+                    lookup_session_meta_for(&meta_map, &s.id, s.native_session_id.as_deref());
+                let auto_name = native_info.and_then(|n| n.name.clone());
+                let proj = proj_by_id.get(&s.project_id);
+                let wt = wt_by_id.get(&s.worktree_id);
+                let updated_at = std::cmp::max(
+                    s.updated_at,
+                    native_info.map(|n| n.updated_at_ms).unwrap_or(0),
+                );
+                items.push(json!({
+                    "key": format!("orca:{}", s.id),
+                    "source": "orca",
+                    "session_id": s.id,
+                    "native_session_id": s.native_session_id,
+                    "title": custom_title.or(auto_name.clone()),
+                    "auto_name": auto_name,
+                    "labels": labels,
+                    "project_id": s.project_id,
+                    "project_name": proj.map(|p| p.name.clone()),
+                    "worktree_id": s.worktree_id,
+                    "cwd": wt.map(|w| w.path.clone()).or_else(|| native_info.map(|n| n.cwd.clone())),
+                    "branch": wt.and_then(|w| w.branch.clone()),
+                    "model": s.model,
+                    "permission_mode": s.permission_mode.as_str(),
+                    "status": s.status,
+                    "last_client_name": native_info.and_then(|n| n.last_client_name.clone()),
+                    "events_size_bytes": native_info.map(|n| n.events_size_bytes).unwrap_or(0),
+                    "created_at": s.created_at,
+                    "updated_at": updated_at,
+                }));
+            }
+
+            // Include CLI-only Copilot sessions not yet linked to any Orca session
+            for n in native_all {
+                if seen_native.contains(&n.native_session_id) {
+                    continue;
+                }
+                let (custom_title, labels) =
+                    lookup_session_meta_for(&meta_map, "", Some(n.native_session_id.as_str()));
+                // Match against any registered worktree path so UI can 1-click attach
+                let norm_n = n.cwd.replace('/', "\\").to_ascii_lowercase();
+                let matched_wt = wt_by_id.values().find(|w| {
+                    w.path.replace('/', "\\").to_ascii_lowercase() == norm_n
+                });
+                let matched_proj = matched_wt.and_then(|w| proj_by_id.get(&w.project_id));
+                items.push(json!({
+                    "key": format!("native:{}", n.native_session_id),
+                    "source": "cli",
+                    "session_id": null,
+                    "native_session_id": n.native_session_id,
+                    "title": custom_title.or(n.name.clone()),
+                    "auto_name": n.name,
+                    "labels": labels,
+                    "project_id": matched_wt.map(|w| w.project_id.clone()),
+                    "project_name": matched_proj.map(|p| p.name.clone()),
+                    "worktree_id": matched_wt.map(|w| w.id.clone()),
+                    "cwd": n.cwd,
+                    "branch": matched_wt.and_then(|w| w.branch.clone()),
+                    "model": null,
+                    "permission_mode": "auto",
+                    "status": "cli",
+                    "last_client_name": n.last_client_name.or(n.client_name),
+                    "events_size_bytes": n.events_size_bytes,
+                    "created_at": n.updated_at_ms,
+                    "updated_at": n.updated_at_ms,
+                }));
+            }
+
+            items.sort_by(|a, b| {
+                let ta = a.get("updated_at").and_then(Value::as_i64).unwrap_or(0);
+                let tb = b.get("updated_at").and_then(Value::as_i64).unwrap_or(0);
+                tb.cmp(&ta)
+            });
+            Ok(Value::Array(items))
+        }
+        "session.update_meta" => {
+            let session_id = params
+                .get("session_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let mut native_session_id = params
+                .get("native_session_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned);
+
+            if native_session_id.is_none() {
+                if let Some(sid) = session_id {
+                    if let Ok(Some(rec)) = state.core_db.get_agent_session(sid) {
+                        native_session_id = rec.native_session_id;
+                    }
+                }
+            }
+
+            let meta_key = if let Some(ref nid) = native_session_id {
+                format!("native:{nid}")
+            } else if let Some(sid) = session_id {
+                format!("orca:{sid}")
+            } else {
+                return Err((
+                    -32602,
+                    "session.update_meta requires session_id or native_session_id".into(),
+                ));
+            };
+
+            let existing = state
+                .core_db
+                .get_session_meta(&meta_key)
+                .map_err(internal)?
+                .unwrap_or((None, Vec::new()));
+
+            let next_title: Option<String> = match params.get("title") {
+                Some(Value::String(s)) => {
+                    let trimmed = s.trim();
+                    if trimmed.is_empty() {
+                        None
+                    } else {
+                        Some(trimmed.to_string())
+                    }
+                }
+                Some(Value::Null) => None,
+                _ => existing.0,
+            };
+
+            let next_labels: Vec<String> = match params.get("labels") {
+                Some(Value::Array(arr)) => {
+                    let mut deduped: Vec<String> = Vec::new();
+                    for item in arr {
+                        if let Some(raw) = item.as_str() {
+                            let clean = raw.trim();
+                            if !clean.is_empty()
+                                && !deduped.iter().any(|l| l.eq_ignore_ascii_case(clean))
+                            {
+                                deduped.push(clean.to_string());
+                            }
+                        }
+                    }
+                    deduped
+                }
+                _ => existing.1,
+            };
+
+            state
+                .core_db
+                .upsert_session_meta(&meta_key, next_title.as_deref(), &next_labels)
+                .map_err(internal)?;
+            // Also keep orca:<session_id> mirrored if session_id was provided
+            if let Some(sid) = session_id {
+                let orca_key = format!("orca:{sid}");
+                if orca_key != meta_key {
+                    let _ = state.core_db.upsert_session_meta(
+                        &orca_key,
+                        next_title.as_deref(),
+                        &next_labels,
+                    );
+                }
+            }
+
+            let mut synced_workspace_yaml = false;
+            if let (Some(ref nid), Some(ref title)) = (&native_session_id, &next_title) {
+                let nid_owned = nid.clone();
+                let title_owned = title.clone();
+                if let Ok(Ok(ok)) = tokio::task::spawn_blocking(move || {
+                    crate::native_sync::update_copilot_workspace_name(&nid_owned, &title_owned)
+                })
+                .await
+                {
+                    synced_workspace_yaml = ok;
+                }
+            }
+
+            Ok(json!({
+                "ok": true,
+                "meta_key": meta_key,
+                "session_id": session_id,
+                "native_session_id": native_session_id,
+                "title": next_title,
+                "labels": next_labels,
+                "synced_workspace_yaml": synced_workspace_yaml,
+            }))
         }
         "session.events" => {
             let session_id = req_str(&params, "session_id")?;
@@ -1496,6 +1789,108 @@ async fn dispatch_inner(
                 .list_journal_events(&session_id, since_seq)
                 .map_err(internal)?;
             Ok(serde_json::to_value(events).map_err(internal)?)
+        }
+        "session.sync_native" => {
+            let session_id = req_str(&params, "session_id")?;
+            let report = sync_native_and_detach_if_stale(state, &session_id).await?;
+            Ok(serde_json::to_value(report).map_err(internal)?)
+        }
+        "session.detach" => {
+            let session_id = req_str(&params, "session_id")?;
+            let removed = state.active_sessions.lock().await.remove(&session_id);
+            let was_live = removed.is_some();
+            if let Some(acp) = removed {
+                let _ = acp.close().await;
+            }
+            crate::native_sync::clear_acp_watermark(&session_id);
+            Ok(json!({ "detached": was_live }))
+        }
+        "session.list_native_cli" => {
+            let worktree_id = req_str(&params, "worktree_id")?;
+            let wt = state
+                .core_db
+                .get_worktree(&worktree_id)
+                .map_err(internal)?
+                .ok_or_else(|| (-32004, format!("worktree not found: {worktree_id}")))?;
+            let existing = state
+                .core_db
+                .list_agent_sessions(Some(&worktree_id))
+                .map_err(internal)?;
+            let mut linked_by_native = HashMap::new();
+            for s in existing {
+                if let Some(nid) = s.native_session_id {
+                    linked_by_native.insert(nid, s.id);
+                }
+            }
+            let wt_path = PathBuf::from(&wt.path);
+            let list = tokio::task::spawn_blocking(move || {
+                crate::native_sync::list_native_cli_sessions_for_cwd(&wt_path, &linked_by_native)
+            })
+            .await
+            .map_err(internal)?;
+            Ok(serde_json::to_value(list).map_err(internal)?)
+        }
+        "session.attach_native" => {
+            let project_id = req_str(&params, "project_id")?;
+            let worktree_id = req_str(&params, "worktree_id")?;
+            let native_session_id = req_str(&params, "native_session_id")?;
+            let perm_str = params
+                .get("permission_mode")
+                .and_then(Value::as_str)
+                .unwrap_or("auto");
+            let permission_mode = PermissionMode::from_db(perm_str)
+                .ok_or_else(|| (-32602, format!("invalid permission_mode: {perm_str}")))?;
+
+            // Reuse existing session record if already linked to this native_session_id in this worktree.
+            let existing = state
+                .core_db
+                .list_agent_sessions(Some(&worktree_id))
+                .map_err(internal)?;
+            let rec = if let Some(mut found) = existing
+                .into_iter()
+                .find(|s| s.native_session_id.as_deref() == Some(native_session_id.as_str()))
+            {
+                if found.status == "closed" {
+                    found.status = "live".into();
+                    found.updated_at = Utc::now().timestamp_millis();
+                    state.core_db.upsert_agent_session(&found).map_err(internal)?;
+                }
+                found
+            } else {
+                let now = Utc::now().timestamp_millis();
+                let created = AgentSessionRecord {
+                    id: Uuid::new_v4().to_string(),
+                    project_id,
+                    worktree_id,
+                    agent_kind: AgentKind::Copilot,
+                    native_session_id: Some(native_session_id),
+                    model: None,
+                    permission_mode,
+                    context_epoch: 1,
+                    compaction_deadline_at: None,
+                    last_usage: None,
+                    status: "live".into(),
+                    created_at: now,
+                    updated_at: now,
+                };
+                state.core_db.upsert_agent_session(&created).map_err(internal)?;
+                created
+            };
+
+            let sync_report = sync_native_and_detach_if_stale(state, &rec.id).await?;
+            let refreshed = state
+                .core_db
+                .get_agent_session(&rec.id)
+                .map_err(internal)?
+                .unwrap_or(rec);
+            let mut out = serde_json::to_value(refreshed).map_err(internal)?;
+            if let Some(obj) = out.as_object_mut() {
+                obj.insert(
+                    "sync_report".into(),
+                    serde_json::to_value(sync_report).map_err(internal)?,
+                );
+            }
+            Ok(out)
         }
         "session.checkpoints" => {
             let session_id = req_str(&params, "session_id")?;
@@ -1652,6 +2047,24 @@ fn auto_reconcile_copilot_models(state: &Arc<DaemonState>, models: &[AcpModelOpt
             tracing::warn!("auto-reconcile copilot models skipped: {err}");
         }
     }
+}
+
+fn lookup_session_meta_for(
+    meta_map: &HashMap<String, (Option<String>, Vec<String>)>,
+    session_id: &str,
+    native_session_id: Option<&str>,
+) -> (Option<String>, Vec<String>) {
+    if let Some(nid) = native_session_id {
+        if let Some(hit) = meta_map.get(&format!("native:{nid}")) {
+            return hit.clone();
+        }
+    }
+    if !session_id.is_empty() {
+        if let Some(hit) = meta_map.get(&format!("orca:{session_id}")) {
+            return hit.clone();
+        }
+    }
+    (None, Vec::new())
 }
 
 fn req_str(params: &Value, key: &str) -> Result<String, (i32, String)> {

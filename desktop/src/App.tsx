@@ -1,6 +1,7 @@
 import { Suspense, useEffect } from 'react'
 import { AgentChatPanel } from './components/AgentChatPanel'
 import { AcpModalHost } from './components/acp/AcpModalHost'
+import { CopilotSessionsModal } from './components/acp/CopilotSessionsModal'
 import {
   LazyCommandPalette,
   LazySettingsModal,
@@ -32,6 +33,7 @@ export function App() {
   const refresh = useWorkspaceStore((s) => s.refresh)
 
   const commandPaletteOpen = useLayoutStore((s) => s.commandPaletteOpen)
+  const sessionsModalOpen = useLayoutStore((s) => s.sessionsModalOpen)
   const settingsOpen = useLayoutStore((s) => s.settingsOpen)
 
   useEffect(() => {
@@ -128,6 +130,14 @@ export function App() {
         shortcut: 'Ctrl+K',
         keywords: ['commands', 'palette', 'search'],
         run: () => useLayoutStore.getState().toggleCommandPalette(),
+      },
+      {
+        id: 'sessions.openAllCopilot',
+        title: 'All Copilot Sessions (Browse, Rename & Label)',
+        subtitle: 'Search all Orca & Copilot CLI sessions across workspaces',
+        category: 'Sessions',
+        keywords: ['copilot', 'sessions', 'history', 'rename', 'label', 'resume', 'cli'],
+        run: () => useLayoutStore.getState().setSessionsModalOpen(true),
       },
       {
         id: 'workbench.openProjectFolder',
@@ -456,6 +466,7 @@ export function App() {
           <LazySettingsModal />
         </Suspense>
       )}
+      {sessionsModalOpen && <CopilotSessionsModal />}
       <AcpModalHost projectId={activeProjectId} worktreeId={activeWorktreeId} />
     </>
   )

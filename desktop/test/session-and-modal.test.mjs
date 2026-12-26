@@ -291,6 +291,72 @@ describe('sessionStore pure reducers', () => {
       { kind: 'text', text: 'Done!' },
     ])
   })
+
+  it('settles dangling running tools when loading history or starting a new turn', () => {
+    const events = [
+      {
+        seq: 1,
+        session_id: 's-3',
+        epoch: 1,
+        turn_id: 't-1',
+        event_type: 'user.prompt',
+        payload: { text: 'Synthesize slices' },
+        created_at: 10_000,
+      },
+      {
+        seq: 2,
+        session_id: 's-3',
+        epoch: 1,
+        turn_id: 't-1',
+        event_type: 'acp.event',
+        payload: {
+          type: 'tool_update',
+          call_id: 'orphan-1',
+          name: 'Synthesize ZJ nobility chars part 1',
+          status: 'in_progress',
+          child_agent_id: null,
+        },
+        created_at: 11_000,
+      },
+      {
+        seq: 3,
+        session_id: 's-3',
+        epoch: 1,
+        turn_id: 't-1',
+        event_type: 'acp.event',
+        payload: { type: 'text_delta', text: 'Completed wave 1.' },
+        created_at: 25_000,
+      },
+    ]
+
+    const view = reduceJournalToView(events)
+    const assistant = view.turns[1]
+    assert.equal(assistant.streaming, false)
+    assert.equal(assistant.tools.length, 1)
+    assert.equal(assistant.tools[0].status, 'completed')
+    assert.equal(assistant.tools[0].updatedAt, 11_000)
+
+    // Live session_exit also settles any in-flight tools to denied instead of leaving them running
+    const runningLive = applyAcpEventToView(
+      view,
+      {
+        type: 'tool_update',
+        call_id: 'live-2',
+        name: 'long command',
+        status: 'running',
+        child_agent_id: null,
+      },
+      { seq: 4, epoch: 1, turnId: 't-2', timestamp: 30_000 },
+    )
+    const exited = applyAcpEventToView(
+      runningLive,
+      { type: 'session_exit', reason: 'closed' },
+      { seq: 5, epoch: 1, turnId: 't-2', timestamp: 35_000 },
+    )
+    const exitedAssistant = exited.turns.find((t) => t.turnId === 't-2' && t.role === 'assistant')
+    const exitedTool = exitedAssistant?.tools.find((t) => t.callId === 'live-2')
+    assert.equal(exitedTool?.status, 'denied')
+  })
 })
 
 describe('acpModalStore FIFO prompt queue', () => {

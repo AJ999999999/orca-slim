@@ -5,10 +5,14 @@ import { WebLinksAddon } from '@xterm/addon-web-links'
 import '@xterm/xterm/css/xterm.css'
 import { Maximize2, Minimize2, Plus, TerminalSquare, Trash2, X } from 'lucide-react'
 import { useShallow } from 'zustand/react/shallow'
-import { toRepoRelativePath } from '../rpc'
+import { copyToClipboard, readFromClipboard, toRepoRelativePath } from '../rpc'
 import { useEditorStore } from '../stores/editorStore'
 import { useLayoutStore } from '../stores/layoutStore'
 import { useTerminalStore } from '../stores/terminalStore'
+import {
+  resolveTerminalContextMenuAction,
+  resolveTerminalKeyAction,
+} from './terminalClipboard'
 
 const TERMINAL_FILE_LINE_RE =
   /(?:^|[\s([{'"])((?:[A-Za-z]:[\\/])?(?:[A-Za-z0-9_.-]+[\\/])+[A-Za-z0-9_.-]+\.[A-Za-z0-9]+):(\d+)(?::(\d+))?/g
@@ -138,6 +142,88 @@ export function VisibleTerminalPanel({
     term.loadAddon(fitAddon)
     term.loadAddon(linksAddon)
     term.open(host)
+
+    const isMac = typeof navigator !== 'undefined' && navigator.userAgent.includes('Mac')
+    let lastExplicitPasteAt = 0
+    let suppressCtrlCUntilKeyup = false
+
+    const copySelection = () => {
+      if (!term.hasSelection()) return false
+      const selected = term.getSelection()
+      if (!selected) return false
+      void copyToClipboard(selected)
+      term.clearSelection()
+      return true
+    }
+
+    const pasteFromClipboard = async () => {
+      lastExplicitPasteAt = Date.now()
+      try {
+        const text = await readFromClipboard()
+        if (!disposed && text) {
+          term.paste(text)
+        }
+      } catch {
+        // Ignore clipboard read failures in headless or restricted contexts.
+      }
+    }
+
+    // Native Windows/macOS terminal clipboard keys:
+    // - Ctrl+C copies when text is highlighted; sends SIGINT (\x03) only when nothing is selected.
+    // - Holding Ctrl+C after copying never leaks a repeat SIGINT.
+    // - Ctrl+Shift+C / Ctrl+Insert always copy.
+    // - Ctrl+V / Ctrl+Shift+V / Shift+Insert paste cleanly via xterm.paste().
+    term.attachCustomKeyEventHandler((ev) => {
+      const lowerKey = ev.key.toLowerCase()
+      if (ev.type === 'keyup' && (lowerKey === 'c' || lowerKey === 'control' || lowerKey === 'meta')) {
+        suppressCtrlCUntilKeyup = false
+      }
+      if (suppressCtrlCUntilKeyup && lowerKey === 'c' && (ev.ctrlKey || ev.metaKey)) {
+        ev.preventDefault()
+        ev.stopPropagation()
+        return false
+      }
+
+      const action = resolveTerminalKeyAction(ev, term.hasSelection(), isMac)
+      if (action === 'passthrough') return true
+      if (ev.type === 'keydown') {
+        ev.preventDefault()
+        ev.stopPropagation()
+        if (action === 'copy') {
+          if (lowerKey === 'c' && !ev.shiftKey) {
+            suppressCtrlCUntilKeyup = true
+          }
+          copySelection()
+        } else {
+          void pasteFromClipboard()
+        }
+      }
+      return false
+    })
+
+    // Suppress duplicate native DOM paste if Electron's Edit menu fires right after Ctrl+V.
+    const onHostPasteCapture = (ev: ClipboardEvent) => {
+      if (Date.now() - lastExplicitPasteAt < 180) {
+        ev.preventDefault()
+        ev.stopPropagation()
+      }
+    }
+
+    // Native Windows Console / Windows Terminal right-click QuickEdit:
+    // copies selection when highlighted, otherwise pastes clipboard text to the prompt.
+    const onHostContextMenu = (ev: MouseEvent) => {
+      ev.preventDefault()
+      const action = resolveTerminalContextMenuAction(term.hasSelection())
+      if (action === 'copy') {
+        copySelection()
+      } else {
+        void pasteFromClipboard()
+      }
+      term.focus()
+    }
+
+    host.addEventListener('paste', onHostPasteCapture, true)
+    host.addEventListener('contextmenu', onHostContextMenu)
 
     const fileLinkDisposable = term.registerLinkProvider({
       provideLinks(bufferLineNumber, callback) {
@@ -273,6 +359,8 @@ export function VisibleTerminalPanel({
       if (writeRafId !== null) window.cancelAnimationFrame(writeRafId)
       if (resizeTimer) clearTimeout(resizeTimer)
       resizeObserver.disconnect()
+      host.removeEventListener('paste', onHostPasteCapture, true)
+      host.removeEventListener('contextmenu', onHostContextMenu)
       unsubOutput()
       fileLinkDisposable.dispose()
       inputDisposable.dispose()

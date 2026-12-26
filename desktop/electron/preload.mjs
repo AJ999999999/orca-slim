@@ -13,4 +13,5 @@ contextBridge.exposeInMainWorld('orca', {
   revealInExplorer: (targetPath) => ipcRenderer.invoke('orca:revealInExplorer', targetPath),
   openExternal: (url) => ipcRenderer.invoke('orca:openExternal', url),
   copyText: (text) => ipcRenderer.invoke('orca:copyText', text),
+  readText: () => ipcRenderer.invoke('orca:readText'),
 })

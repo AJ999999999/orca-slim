@@ -434,6 +434,7 @@ export function BotHomeChatPanel() {
           <MessageList
             turns={messages}
             hasActiveSession
+            promptInFlight={busy}
             assistantLabel={isGroup ? 'War Room' : botSummary?.display_name ?? botId ?? 'Bot'}
             onEditResend={handleEditResend}
             onRewindTo={handleRewindTo}

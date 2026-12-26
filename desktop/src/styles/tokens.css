@@ -63,7 +63,9 @@
   --pill-height: var(--control-h-sm);
   --pane-card-header-height: 28px;
   --grid-card-min: 280px;
-  --chat-content-max-width: 46rem;
+  --chat-content-width: 76%;
+  --chat-flank-width: 12%;
+  --chat-content-max-width: 76%;
 
   /* Safe-area insets (Apple HIG) */
   --safe-top: env(safe-area-inset-top, 0px);

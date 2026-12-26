@@ -137,7 +137,7 @@
 }
 
 .sanguo-flank {
-  width: clamp(110px, calc((100% - var(--chat-content-max-width)) / 2 - 12px), 320px);
+  width: var(--chat-flank-width);
   height: 100%;
   color: var(--primary);
   opacity: 0.32;
@@ -163,7 +163,7 @@
   display: block;
 }
 
-@container (max-width: 940px) {
+@container (max-width: 760px) {
   .sanguo-chat-flanks {
     display: none;
   }

@@ -9,9 +9,11 @@ import {
   Copy,
   GitFork,
   Inbox,
+  Loader2,
   Pencil,
   Quote,
   RotateCcw,
+  RotateCw,
   Search,
   Send,
   Sparkles,
@@ -152,6 +154,8 @@ function renderHighlightedText(text: string, query: string) {
 interface TurnRowProps {
   turn: ChatTurnItem
   isLatestTurn?: boolean
+  isLastUserTurn?: boolean
+  promptInFlight?: boolean
   agentKind?: string | null
   assistantLabel?: string
   findQuery: string
@@ -165,6 +169,7 @@ interface TurnRowProps {
   onChangeEditDraft: (val: string) => void
   onCancelEdit: () => void
   onSubmitEdit: (turn: ChatTurnItem) => void
+  onResend?: (turn: ChatTurnItem) => void
   onCopy: (id: string, text: string) => void
   onRequestRewind: (id: string) => void
   onCancelRewind: () => void
@@ -174,12 +179,15 @@ interface TurnRowProps {
   onOpenFileLine?: (path: string, line: number) => void
   onOpenGate?: (gateId: string) => void
   hasEditResend: boolean
+  hasResend: boolean
   hasRewind: boolean
 }
 
 const TurnRow = memo(function TurnRow({
   turn,
   isLatestTurn = false,
+  isLastUserTurn = false,
+  promptInFlight = false,
   agentKind,
   assistantLabel,
   findQuery,
@@ -193,6 +201,7 @@ const TurnRow = memo(function TurnRow({
   onChangeEditDraft,
   onCancelEdit,
   onSubmitEdit,
+  onResend,
   onCopy,
   onRequestRewind,
   onCancelRewind,
@@ -202,6 +211,7 @@ const TurnRow = memo(function TurnRow({
   onOpenFileLine,
   onOpenGate,
   hasEditResend,
+  hasResend,
   hasRewind,
 }: TurnRowProps) {
   const extTurn = turn as ChatTurnItem & {
@@ -303,6 +313,18 @@ const TurnRow = memo(function TurnRow({
               <Pencil size={11} />
             </button>
           )}
+          {isUser && hasResend && !isEditing && (
+            <button
+              type="button"
+              className="icon-btn"
+              style={{ width: 20, height: 20 }}
+              title="Resend message"
+              aria-label="Resend message"
+              onClick={() => onResend?.(turn)}
+            >
+              <RotateCw size={11} />
+            </button>
+          )}
           {isUser && hasRewind && !isEditing && (
             <button
               type="button"
@@ -373,7 +395,7 @@ const TurnRow = memo(function TurnRow({
         <div style={{ display: 'flex', flexDirection: 'column', gap: 'var(--space-1-5)' }}>
           <textarea
             className="acp-composer-input"
-            rows={3}
+            rows={4}
             value={editDraft}
             autoFocus
             onChange={(e) => onChangeEditDraft(e.target.value)}
@@ -405,7 +427,55 @@ const TurnRow = memo(function TurnRow({
           </div>
         </div>
       ) : isUser && turn.text ? (
-        renderHighlightedText(turn.text, findQuery)
+        <>
+          {renderHighlightedText(turn.text, findQuery)}
+          {isLastUserTurn &&
+            (hasEditResend || hasResend) &&
+            (isLatestTurn || turn.text.length > 240 || turn.text.includes('\n\n')) && (
+              <div className="acp-turn-footer" data-testid="last-user-turn-actions">
+                <span className="acp-turn-footer-status">
+                  {isLatestTurn ? (
+                    promptInFlight ? (
+                      <>
+                        <Loader2 size={11} className="acp-spin acp-tone-running" />
+                        <span>Waiting for response…</span>
+                      </>
+                    ) : (
+                      <span>No response yet</span>
+                    )
+                  ) : null}
+                </span>
+                <span className="acp-turn-footer-btns">
+                  {hasEditResend && (
+                    <button
+                      type="button"
+                      className="acp-btn acp-btn-ghost acp-btn-xs"
+                      onClick={() => onStartEdit(turn)}
+                      title="Edit this message and resend"
+                    >
+                      <Pencil size={11} />
+                      <span>Edit</span>
+                    </button>
+                  )}
+                  {hasResend && (
+                    <button
+                      type="button"
+                      className={`acp-btn acp-btn-xs ${isLatestTurn ? 'acp-btn-primary' : 'acp-btn-ghost'}`}
+                      onClick={() => onResend?.(turn)}
+                      title={
+                        isLatestTurn && promptInFlight
+                          ? 'Cancel hung request and resend this message'
+                          : 'Resend this message'
+                      }
+                    >
+                      <RotateCw size={11} />
+                      <span>{isLatestTurn && promptInFlight ? 'Cancel & Resend' : 'Resend'}</span>
+                    </button>
+                  )}
+                </span>
+              </div>
+            )}
+        </>
       ) : (
         buildTurnBlocks(turn).map((block) =>
           block.kind === 'text' ? (
@@ -414,7 +484,7 @@ const TurnRow = memo(function TurnRow({
             <ToolActivityRun
               key={block.key}
               tools={block.tools}
-              turnStreaming={Boolean(turn.streaming || isLatestTurn)}
+              turnStreaming={Boolean(turn.streaming || (isLatestTurn && promptInFlight))}
               onOpenFileLine={onOpenFileLine}
             />
           ),
@@ -519,9 +589,11 @@ const TurnRow = memo(function TurnRow({
 interface Props {
   turns: ChatTurnItem[]
   hasActiveSession: boolean
+  promptInFlight?: boolean
   agentKind?: string | null
   assistantLabel?: string
   onEditResend?: (turn: ChatTurnItem, newText: string) => void
+  onResend?: (turn: ChatTurnItem) => void
   onRewindTo?: (turn: ChatTurnItem) => void
   onForkFrom?: (turn: ChatTurnItem) => void
   onQuote?: (snippet: string) => void
@@ -532,9 +604,11 @@ interface Props {
 export function MessageList({
   turns,
   hasActiveSession,
+  promptInFlight = false,
   agentKind,
   assistantLabel,
   onEditResend,
+  onResend,
   onRewindTo,
   onForkFrom,
   onQuote,
@@ -601,8 +675,15 @@ export function MessageList({
     turnRefs.current[matchTurnIds[wrapped]]?.scrollIntoView({ block: 'center', behavior: 'smooth' })
   }
 
-  const callbacksRef = useRef({ onEditResend, onRewindTo, onForkFrom, editDraft })
-  callbacksRef.current = { onEditResend, onRewindTo, onForkFrom, editDraft }
+  const callbacksRef = useRef({ onEditResend, onResend, onRewindTo, onForkFrom, editDraft })
+  callbacksRef.current = { onEditResend, onResend, onRewindTo, onForkFrom, editDraft }
+
+  const lastUserTurnId = useMemo(() => {
+    for (let i = turns.length - 1; i >= 0; i -= 1) {
+      if (turns[i].role === 'user') return turns[i].id
+    }
+    return null
+  }, [turns])
 
   const handleCopy = useCallback((id: string, text: string) => {
     void navigator.clipboard?.writeText(text)
@@ -628,6 +709,14 @@ export function MessageList({
     if (draft) {
       callbacksRef.current.onEditResend?.(turn, draft)
       setEditingId(null)
+    }
+  }, [])
+
+  const handleResendStable = useCallback((turn: ChatTurnItem) => {
+    if (callbacksRef.current.onResend) {
+      callbacksRef.current.onResend(turn)
+    } else if (callbacksRef.current.onEditResend && turn.text.trim()) {
+      callbacksRef.current.onEditResend(turn, turn.text)
     }
   }, [])
 
@@ -753,6 +842,8 @@ export function MessageList({
               key={turn.id}
               turn={turn}
               isLatestTurn={idx === turns.length - 1}
+              isLastUserTurn={turn.id === lastUserTurnId}
+              promptInFlight={promptInFlight}
               agentKind={agentKind}
               assistantLabel={assistantLabel}
               findQuery={findQuery}
@@ -766,6 +857,7 @@ export function MessageList({
               onChangeEditDraft={setEditDraft}
               onCancelEdit={handleCancelEdit}
               onSubmitEdit={handleSubmitEdit}
+              onResend={onResend || onEditResend ? handleResendStable : undefined}
               onCopy={handleCopy}
               onRequestRewind={handleRequestRewind}
               onCancelRewind={handleCancelRewind}
@@ -775,6 +867,7 @@ export function MessageList({
               onOpenFileLine={onOpenFileLine}
               onOpenGate={onOpenGate}
               hasEditResend={Boolean(onEditResend)}
+              hasResend={Boolean(onResend || onEditResend)}
               hasRewind={Boolean(onRewindTo)}
             />
           ))}
