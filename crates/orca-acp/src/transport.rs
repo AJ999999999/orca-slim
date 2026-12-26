@@ -55,6 +55,21 @@ pub struct AcpSessionCapabilities {
     pub context_window_config_id: Option<String>,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AcpToolLocation {
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line: Option<u32>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AcpPlanEntry {
+    pub content: String,
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub priority: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum AcpEvent {
@@ -73,13 +88,20 @@ pub enum AcpEvent {
         call_id: String,
         name: String,
         status: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        kind: Option<String>,
         child_agent_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        locations: Vec<AcpToolLocation>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         input: Option<Value>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         output: Option<Value>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         diff: Option<String>,
+    },
+    PlanUpdate {
+        entries: Vec<AcpPlanEntry>,
     },
     UsageUpdate {
         usage: ContextUsage,
@@ -670,6 +692,10 @@ impl AcpTransportSession {
             .unwrap_or_default()
     }
 
+    pub fn is_alive(&self) -> bool {
+        self.proc.is_alive()
+    }
+
     pub fn update_capabilities(&self, mut next: AcpSessionCapabilities) {
         if let Ok(mut guard) = self.capabilities.lock() {
             if next.models.is_empty() && !guard.models.is_empty() {
@@ -1179,36 +1205,89 @@ fn parse_session_update(
         }
     }
 
+    if update_kind == "plan" {
+        if let Some(entries_arr) = update.get("entries").and_then(Value::as_array) {
+            let entries: Vec<AcpPlanEntry> = entries_arr
+                .iter()
+                .filter_map(|item| {
+                    let content = item
+                        .get("content")
+                        .or_else(|| item.get("text"))
+                        .or_else(|| item.get("title"))
+                        .and_then(Value::as_str)?
+                        .trim();
+                    if content.is_empty() {
+                        return None;
+                    }
+                    let status = item
+                        .get("status")
+                        .and_then(Value::as_str)
+                        .unwrap_or("pending")
+                        .to_string();
+                    let priority = item
+                        .get("priority")
+                        .and_then(Value::as_str)
+                        .map(ToOwned::to_owned);
+                    Some(AcpPlanEntry {
+                        content: content.to_string(),
+                        status,
+                        priority,
+                    })
+                })
+                .collect();
+            let _ = ev_tx.send(AcpEvent::PlanUpdate { entries });
+            return;
+        }
+    }
+
     if let Some(call_id) = update.get("toolCallId").and_then(Value::as_str) {
+        // Leave `name` empty on title-less `tool_call_update` deltas so the UI preserves
+        // the original descriptive title from the initial `tool_call` event.
         let name = update
             .get("title")
             .or_else(|| update.get("name"))
             .and_then(Value::as_str)
-            .unwrap_or("tool")
+            .map(str::trim)
+            .unwrap_or("")
             .to_string();
         let status = update
             .get("status")
             .and_then(Value::as_str)
-            .unwrap_or("running")
+            .unwrap_or(if update_kind == "tool_call_update" {
+                ""
+            } else {
+                "running"
+            })
             .to_string();
+        let kind = update
+            .get("kind")
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty());
         let child_agent_id = profile.extract_child_agent_id(call_id);
+        let locations = parse_tool_locations(update.get("locations"));
         let input = update
             .get("rawInput")
             .or_else(|| update.get("input"))
             .cloned();
+        let (content_text, content_diff) = extract_tool_content(update.get("content"));
         let output = update
             .get("rawOutput")
             .or_else(|| update.get("output"))
-            .cloned();
+            .cloned()
+            .or_else(|| content_text.map(Value::String));
         let diff = update
             .get("diff")
             .and_then(Value::as_str)
-            .map(ToOwned::to_owned);
+            .map(ToOwned::to_owned)
+            .or(content_diff);
         let _ = ev_tx.send(AcpEvent::ToolUpdate {
             call_id: call_id.to_string(),
             name,
             status,
+            kind,
             child_agent_id,
+            locations,
             input,
             output,
             diff,
@@ -1221,6 +1300,75 @@ fn parse_session_update(
             text: text.to_string(),
         });
     }
+}
+
+fn parse_tool_locations(val: Option<&Value>) -> Vec<AcpToolLocation> {
+    let Some(arr) = val.and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    arr.iter()
+        .filter_map(|item| {
+            let path = item.get("path").and_then(Value::as_str)?.trim();
+            if path.is_empty() {
+                return None;
+            }
+            let line = item
+                .get("line")
+                .and_then(Value::as_u64)
+                .and_then(|n| u32::try_from(n).ok());
+            Some(AcpToolLocation {
+                path: path.to_string(),
+                line,
+            })
+        })
+        .collect()
+}
+
+fn extract_tool_content(val: Option<&Value>) -> (Option<String>, Option<String>) {
+    let Some(arr) = val.and_then(Value::as_array) else {
+        return (None, None);
+    };
+    let mut texts: Vec<String> = Vec::new();
+    let mut diffs: Vec<String> = Vec::new();
+    for item in arr {
+        let item_type = item.get("type").and_then(Value::as_str).unwrap_or_default();
+        if item_type == "diff" {
+            let path = item.get("path").and_then(Value::as_str).unwrap_or("file");
+            let old_text = item.get("oldText").and_then(Value::as_str).unwrap_or("");
+            let new_text = item.get("newText").and_then(Value::as_str).unwrap_or("");
+            let mut buf = format!("--- {path}\n+++ {path}\n");
+            for line in old_text.lines().take(60) {
+                buf.push('-');
+                buf.push_str(line);
+                buf.push('\n');
+            }
+            for line in new_text.lines().take(60) {
+                buf.push('+');
+                buf.push_str(line);
+                buf.push('\n');
+            }
+            diffs.push(buf.trim_end().to_string());
+        } else if let Some(text) = item
+            .pointer("/content/text")
+            .or_else(|| item.get("text"))
+            .and_then(Value::as_str)
+        {
+            if !text.is_empty() {
+                texts.push(text.to_string());
+            }
+        }
+    }
+    let joined_text = if texts.is_empty() {
+        None
+    } else {
+        Some(texts.join("\n"))
+    };
+    let joined_diff = if diffs.is_empty() {
+        None
+    } else {
+        Some(diffs.join("\n\n"))
+    };
+    (joined_text, joined_diff)
 }
 
 fn parse_context_usage(val: &Value) -> Option<ContextUsage> {
@@ -1381,6 +1529,114 @@ rl.on('line', (line) => {
         assert!(saw_usage, "expected UsageUpdate");
 
         session.close().await.unwrap();
+    }
+
+    #[test]
+    fn parse_session_update_preserves_empty_title_on_tool_delta_and_parses_plan_and_content() {
+        let profile = profile_for(AgentKind::Copilot);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+
+        // 1. Initial tool_call with full title, kind, and locations
+        parse_session_update(
+            &json!({
+                "update": {
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "tc-42",
+                    "title": "python prepare_sources.py",
+                    "kind": "execute",
+                    "status": "in_progress",
+                    "locations": [{ "path": "world_models/prepare_sources.py", "line": 18 }]
+                }
+            }),
+            &profile,
+            &tx,
+        );
+
+        // 2. Follow-up tool_call_update WITHOUT title, carrying ACP content text & diff
+        parse_session_update(
+            &json!({
+                "update": {
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": "tc-42",
+                    "status": "failed",
+                    "content": [
+                        { "type": "content", "content": { "type": "text", "text": "AssertionError: mismatch at line 18" } },
+                        { "type": "diff", "path": "prepare_sources.py", "oldText": "assert a == b", "newText": "assert a.strip() == b.strip()" }
+                    ]
+                }
+            }),
+            &profile,
+            &tx,
+        );
+
+        // 3. ACP plan update
+        parse_session_update(
+            &json!({
+                "update": {
+                    "sessionUpdate": "plan",
+                    "entries": [
+                        { "content": "Clean source texts", "status": "completed", "priority": "high" },
+                        { "content": "Generate bibles/", "status": "in_progress" }
+                    ]
+                }
+            }),
+            &profile,
+            &tx,
+        );
+
+        let ev1 = rx.try_recv().unwrap();
+        match ev1 {
+            AcpEvent::ToolUpdate {
+                call_id,
+                name,
+                status,
+                kind,
+                locations,
+                ..
+            } => {
+                assert_eq!(call_id, "tc-42");
+                assert_eq!(name, "python prepare_sources.py");
+                assert_eq!(status, "in_progress");
+                assert_eq!(kind.as_deref(), Some("execute"));
+                assert_eq!(locations.len(), 1);
+                assert_eq!(locations[0].path, "world_models/prepare_sources.py");
+                assert_eq!(locations[0].line, Some(18));
+            }
+            other => panic!("unexpected ev1: {other:?}"),
+        }
+
+        let ev2 = rx.try_recv().unwrap();
+        match ev2 {
+            AcpEvent::ToolUpdate {
+                call_id,
+                name,
+                status,
+                output,
+                diff,
+                ..
+            } => {
+                assert_eq!(call_id, "tc-42");
+                assert_eq!(name, "", "titleless delta must NOT clobber with 'tool'");
+                assert_eq!(status, "failed");
+                assert_eq!(
+                    output.as_ref().and_then(Value::as_str),
+                    Some("AssertionError: mismatch at line 18")
+                );
+                assert!(diff.as_deref().unwrap_or("").contains("+assert a.strip()"));
+            }
+            other => panic!("unexpected ev2: {other:?}"),
+        }
+
+        let ev3 = rx.try_recv().unwrap();
+        match ev3 {
+            AcpEvent::PlanUpdate { entries } => {
+                assert_eq!(entries.len(), 2);
+                assert_eq!(entries[0].content, "Clean source texts");
+                assert_eq!(entries[0].status, "completed");
+                assert_eq!(entries[1].status, "in_progress");
+            }
+            other => panic!("unexpected ev3: {other:?}"),
+        }
     }
 
     #[test]

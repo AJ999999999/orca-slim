@@ -28,7 +28,7 @@ import {
 } from 'lucide-react'
 import type { AcpImageAttachment, QueuedMessage } from '../../stores/botChatStore'
 import { useLayoutStore } from '../../stores/layoutStore'
-import { SANGUO_ASSETS } from '../workbench/sanguoAssets'
+import { SanguoSendArrowIcon } from '../workbench/SanguoArt'
 
 export type { AcpImageAttachment }
 
@@ -865,7 +865,7 @@ export function PromptComposer({
               aria-label="Send prompt"
             >
               {isSanguo ? (
-                <img src={SANGUO_ASSETS.sendArrow} alt="" className="sanguo-send-arrow" />
+                <SanguoSendArrowIcon size={15} />
               ) : (
                 <Send size={13} />
               )}

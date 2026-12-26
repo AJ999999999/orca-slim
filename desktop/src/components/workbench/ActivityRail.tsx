@@ -11,7 +11,12 @@ import {
   loadTriageWorkspace,
   prefetchChunk,
 } from './lazyChunks'
-import { SANGUO_ASSETS } from './sanguoAssets'
+import {
+  SanguoBuildIcon,
+  SanguoFleetIcon,
+  SanguoMemoryIcon,
+  SanguoTriageIcon,
+} from './SanguoArt'
 
 const isMac = typeof navigator !== 'undefined' && navigator.userAgent.includes('Mac')
 const modKey = isMac ? '⌘' : 'Ctrl+'
@@ -46,7 +51,7 @@ export function ActivityRail() {
     id: WorkspaceMode
     label: string
     sanguoLabel: string
-    sanguoIcon: string
+    sanguoIcon: typeof SanguoBuildIcon
     shortcut: string
     icon: typeof Layers
     badge?: number
@@ -57,7 +62,7 @@ export function ActivityRail() {
       id: 'build',
       label: 'Build',
       sanguoLabel: '营盘 · Build',
-      sanguoIcon: SANGUO_ASSETS.build,
+      sanguoIcon: SanguoBuildIcon,
       shortcut: `${modKey}1`,
       icon: Layers,
     },
@@ -65,7 +70,7 @@ export function ActivityRail() {
       id: 'triage',
       label: 'Triage',
       sanguoLabel: '虎符 · Triage',
-      sanguoIcon: SANGUO_ASSETS.triage,
+      sanguoIcon: SanguoTriageIcon,
       shortcut: `${modKey}2`,
       icon: Inbox,
       badge: triageAttentionCount > 0 ? triageAttentionCount : undefined,
@@ -75,7 +80,7 @@ export function ActivityRail() {
       id: 'fleet',
       label: 'Fleet',
       sanguoLabel: '将台 · Fleet',
-      sanguoIcon: SANGUO_ASSETS.fleet,
+      sanguoIcon: SanguoFleetIcon,
       shortcut: `${modKey}3`,
       icon: Bot,
       dotTone: fleetActive ? 'active' : null,
@@ -85,7 +90,7 @@ export function ActivityRail() {
       id: 'memory',
       label: 'Memory',
       sanguoLabel: '兵书 · Memory',
-      sanguoIcon: SANGUO_ASSETS.memory,
+      sanguoIcon: SanguoMemoryIcon,
       shortcut: `${modKey}4`,
       icon: BookOpen,
       dotTone: memoryAlert,
@@ -99,7 +104,7 @@ export function ActivityRail() {
     <nav className="wb-rail" aria-label="Workspaces" data-testid="workbench-rail">
       <div className="wb-rail-group">
         {items.map((item) => {
-          const Icon = item.icon
+          const Icon = isSanguo ? item.sanguoIcon : item.icon
           const active = activeWorkspace === item.id
           const displayLabel = isSanguo ? item.sanguoLabel : item.label
           return (
@@ -114,11 +119,7 @@ export function ActivityRail() {
               onMouseEnter={item.onHover}
               onClick={() => setActiveWorkspace(item.id)}
             >
-              {isSanguo ? (
-                <img src={item.sanguoIcon} alt="" className="sanguo-rail-emblem" />
-              ) : (
-                <Icon size={17} strokeWidth={active ? 2 : 1.75} />
-              )}
+              <Icon size={isSanguo ? 18 : 17} strokeWidth={active ? 2 : 1.75} />
               {item.badge !== undefined && (
                 <span className="wb-rail-badge mono" aria-label={`${item.badge} pending`}>
                   {item.badge > 99 ? '99+' : item.badge}

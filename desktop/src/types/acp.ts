@@ -6,12 +6,19 @@ import type {
 
 export type ToolCallStatus = 'running' | 'completed' | 'failed' | 'denied'
 
+export interface ToolCallLocation {
+  path: string
+  line?: number | null
+}
+
 export interface ToolCallItem {
   callId: string
   name: string
+  kind?: string | null
   status: ToolCallStatus
   rawStatus: string
   childAgentId: string | null
+  locations?: ToolCallLocation[]
   input?: unknown
   output?: unknown
   diff?: string | null
@@ -19,6 +26,18 @@ export interface ToolCallItem {
   updatedAt: number
   seq: number
 }
+
+export type PlanEntryStatus = 'pending' | 'in_progress' | 'completed' | 'failed' | 'skipped'
+
+export interface PlanEntry {
+  content: string
+  status: PlanEntryStatus
+  priority?: string | null
+}
+
+export type TurnSegment =
+  | { kind: 'text'; text: string }
+  | { kind: 'tool'; callId: string }
 
 export interface ChildAgentStep {
   seq: number
@@ -45,6 +64,7 @@ export interface ChatTurnItem {
   text: string
   thinking: string
   tools: ToolCallItem[]
+  segments?: TurnSegment[]
   childAgents: ChildAgentItem[]
   streaming?: boolean
 }

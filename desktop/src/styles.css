@@ -781,6 +781,7 @@ button.secondary:disabled {
    Left Worktree Sidebar (sits directly on --shell-frame)
    ===================================================================== */
 .wb-sidebar {
+  position: relative;
   height: 100%;
   background: var(--shell-frame);
   color: var(--worktree-sidebar-foreground);
@@ -788,6 +789,11 @@ button.secondary:disabled {
   flex-direction: column;
   overflow: hidden;
   padding: var(--space-1) var(--space-1-5) var(--space-2) var(--space-2);
+}
+
+.wb-sidebar > :not(.sanguo-sidebar-ornament) {
+  position: relative;
+  z-index: 1;
 }
 
 .sidebar-section {

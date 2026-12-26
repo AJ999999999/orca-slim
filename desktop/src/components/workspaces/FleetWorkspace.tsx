@@ -6,7 +6,7 @@ import { useLayoutStore } from '../../stores/layoutStore'
 import { BotHomeChatPanel } from '../bots/BotHomeChatPanel'
 import { BotScorecardPanel } from '../bots/BotScorecardPanel'
 import { PanelErrorBoundary } from '../workbench/PanelErrorBoundary'
-import { SANGUO_ASSETS, sanguoBotEmblem } from '../workbench/sanguoAssets'
+import { SanguoBotIcon, SanguoFleetIcon } from '../workbench/SanguoArt'
 
 export function FleetWorkspace() {
   const fleetSelection = useLayoutStore((s) => s.fleetSelection)
@@ -65,7 +65,7 @@ export function FleetWorkspace() {
               onClick={() => setFleetSelection(GROUP_CHAT_ID)}
             >
               {isSanguo ? (
-                <img src={SANGUO_ASSETS.fleet} alt="" className="sanguo-inline-emblem" />
+                <SanguoFleetIcon size={14} className="sanguo-vec-icon" />
               ) : (
                 <Users size={13} className="muted-icon" />
               )}
@@ -106,7 +106,7 @@ export function FleetWorkspace() {
                   >
                     <span className={`bot-status-dot ${dotClass}`} />
                     {isSanguo ? (
-                      <img src={sanguoBotEmblem(bot.bot_id)} alt="" className="sanguo-inline-emblem" />
+                      <SanguoBotIcon botId={bot.bot_id} size={14} />
                     ) : (
                       <Bot size={12} className="muted-icon" />
                     )}

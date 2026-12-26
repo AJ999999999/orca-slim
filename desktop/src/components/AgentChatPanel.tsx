@@ -29,7 +29,9 @@ import { EmptyState } from './ui/EmptyState'
 import { Popover } from './ui/Popover'
 import { MessageList } from './acp/MessageList'
 import { PromptComposer, type AcpImageAttachment } from './acp/PromptComposer'
+import { SessionProgressTray } from './acp/SessionProgressTray'
 import { BuildWorkerStrip } from './bots/BuildWorkerStrip'
+import { SanguoBuildIcon, SanguoChatFlanks } from './workbench/SanguoArt'
 import { SANGUO_ASSETS } from './workbench/sanguoAssets'
 
 const PERMISSION_MODES: { value: PermissionMode; label: string }[] = [
@@ -67,11 +69,13 @@ export function AgentChatPanel({ projectId, worktreeId }: Props) {
     discoveringAgent,
     discoveryErrorByAgent,
     turns,
+    plan,
     checkpoints,
     usage,
     compaction,
     busy,
     promptInFlight,
+    promptStartedAt,
     restoringCheckpointId,
     error,
     loadForWorktree,
@@ -95,11 +99,13 @@ export function AgentChatPanel({ projectId, worktreeId }: Props) {
       discoveringAgent: s.discoveringAgent,
       discoveryErrorByAgent: s.discoveryErrorByAgent,
       turns: s.turns,
+      plan: s.plan,
       checkpoints: s.checkpoints,
       usage: s.usage,
       compaction: s.compaction,
       busy: s.busy,
       promptInFlight: s.promptInFlight,
+      promptStartedAt: s.promptStartedAt,
       restoringCheckpointId: s.restoringCheckpointId,
       error: s.error,
       loadForWorktree: s.loadForWorktree,
@@ -396,6 +402,7 @@ export function AgentChatPanel({ projectId, worktreeId }: Props) {
   if (!projectId) {
     return (
       <div className="acp-panel">
+        {isSanguo && <SanguoChatFlanks />}
         <EmptyState
           icon={
             isSanguo ? (
@@ -416,11 +423,7 @@ export function AgentChatPanel({ projectId, worktreeId }: Props) {
               className="primary"
               onClick={() => void pickAndRegisterProject()}
             >
-              {isSanguo ? (
-                <img src={SANGUO_ASSETS.build} alt="" className="sanguo-inline-emblem" />
-              ) : (
-                <FolderOpen size={13} />
-              )}
+              {isSanguo ? <SanguoBuildIcon size={14} /> : <FolderOpen size={13} />}
               <span>{isSanguo ? '开营入阵 · Open Project' : 'Open Project Folder'}</span>
             </button>
           }
@@ -433,6 +436,7 @@ export function AgentChatPanel({ projectId, worktreeId }: Props) {
 
   return (
     <div className="acp-panel" data-testid="agent-chat-panel">
+      {isSanguo && <SanguoChatFlanks />}
       {error && (
         <div className="acp-error-banner">
           <span>{error}</span>
@@ -724,6 +728,15 @@ export function AgentChatPanel({ projectId, worktreeId }: Props) {
         }}
         onQuote={handleQuote}
         onOpenFileLine={handleOpenFileLine}
+      />
+
+      {/* Docked ACP Plan Checklist + Live Turn Working Progress Strip */}
+      <SessionProgressTray
+        plan={plan}
+        turns={turns}
+        promptInFlight={promptInFlight}
+        promptStartedAt={promptStartedAt}
+        onCancel={() => void cancelSession()}
       />
 
       {/* Streamlined Composer with Integrated Runtime, Model, Effort, Permission & Context Ring */}

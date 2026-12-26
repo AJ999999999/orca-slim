@@ -15,7 +15,7 @@ import { workItemEscapeHatch } from '../../rpc'
 import { useAcpModalStore } from '../../stores/acpModalStore'
 import { useAmbientStore } from '../../stores/ambientStore'
 import { useLayoutStore } from '../../stores/layoutStore'
-import { SANGUO_ASSETS } from '../workbench/sanguoAssets'
+import { SanguoSealApproveIcon } from '../workbench/SanguoArt'
 import { useReviewInboxStore } from '../../stores/reviewInboxStore'
 import type {
   ReviewDecision,
@@ -632,7 +632,7 @@ export function DecisionInboxPanel() {
                         }
                       >
                         {theme === 'sanguo' ? (
-                          <img src={SANGUO_ASSETS.sealApprove} alt="" className="sanguo-inline-emblem" />
+                          <SanguoSealApproveIcon size={13} />
                         ) : (
                           <Check size={13} />
                         )}

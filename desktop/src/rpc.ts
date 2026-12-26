@@ -335,6 +335,17 @@ export interface AcpSessionCapabilities {
   context_window_config_id?: string | null
 }
 
+export interface AcpToolLocation {
+  path: string
+  line?: number | null
+}
+
+export interface AcpPlanEntry {
+  content: string
+  status: string
+  priority?: string | null
+}
+
 export type AcpEvent =
   | {
       type: 'session_ready'
@@ -348,10 +359,16 @@ export type AcpEvent =
       call_id: string
       name: string
       status: string
+      kind?: string | null
       child_agent_id: string | null
+      locations?: AcpToolLocation[]
       input?: unknown
       output?: unknown
       diff?: string | null
+    }
+  | {
+      type: 'plan_update'
+      entries: AcpPlanEntry[]
     }
   | { type: 'usage_update'; usage: ContextUsage }
   | {

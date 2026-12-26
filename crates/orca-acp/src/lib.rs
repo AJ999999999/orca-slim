@@ -15,8 +15,8 @@ pub use profiles::{profile_for, AcpProviderProfile, InstructionsDelivery, Steeri
 pub use rewind::RewindCheckpointService;
 pub use transport::{
     discover_agent_capabilities, map_effort_to_supported, parse_session_capabilities,
-    AcpConfigChoice, AcpEvent, AcpImageAttachment, AcpLaunchOptions, AcpModelOption,
-    AcpSessionCapabilities, AcpTransportSession,
+    AcpConfigChoice, AcpEvent, AcpImageAttachment, AcpLaunchOptions, AcpModelOption, AcpPlanEntry,
+    AcpSessionCapabilities, AcpToolLocation, AcpTransportSession,
 };
 
 use thiserror::Error;

@@ -168,10 +168,56 @@ const CodeBlock = memo(function CodeBlock({ lang, code }: { lang: string; code: 
   )
 })
 
+export function normalizeMarkdownTables(text: string): string {
+  // Repair LLM-emitted stray solo `|` lines (e.g. `|\n| **row** | ...`) and accidental
+  // blank lines between consecutive GFM pipe-table rows so `marked` renders a real <table>.
+  const lines = text.replace(/\r\n/g, '\n').split('\n')
+  const merged: string[] = []
+  for (let i = 0; i < lines.length; i++) {
+    const trimmed = lines[i].trim()
+    // Handle a stray lone `|` line adjacent to pipe-table rows without adding an extra column
+    if (trimmed === '|') {
+      const prev = merged.length > 0 ? merged[merged.length - 1].trim() : ''
+      const next = i + 1 < lines.length ? lines[i + 1].trim() : ''
+      if (prev.startsWith('|')) {
+        if (!prev.endsWith('|')) {
+          merged[merged.length - 1] = `${merged[merged.length - 1].trimEnd()} |`
+        }
+        continue
+      }
+      if (next.startsWith('|')) {
+        continue
+      }
+    }
+    merged.push(lines[i])
+  }
+
+  // Collapse single blank lines separating two pipe-table rows (`| ... |\n\n| ... |`)
+  const out: string[] = []
+  for (let i = 0; i < merged.length; i++) {
+    const cur = merged[i]
+    if (
+      cur.trim() === '' &&
+      out.length > 0 &&
+      i + 1 < merged.length &&
+      out[out.length - 1].trimStart().startsWith('|') &&
+      merged[i + 1].trimStart().startsWith('|')
+    ) {
+      continue
+    }
+    out.push(cur)
+  }
+  return out.join('\n')
+}
+
 const MarkdownChunk = memo(function MarkdownChunk({ text }: { text: string }) {
   const cleanHtml = useMemo(() => {
-    const rawHtml = marked.parse(text, { async: false, gfm: true, breaks: true }) as string
-    return DOMPurify.sanitize(rawHtml)
+    const normalized = normalizeMarkdownTables(text)
+    const rawHtml = marked.parse(normalized, { async: false, gfm: true, breaks: true }) as string
+    const wrapped = rawHtml
+      .replace(/<table>/g, '<div class="acp-table-wrap"><table>')
+      .replace(/<\/table>/g, '</table></div>')
+    return DOMPurify.sanitize(wrapped)
   }, [text])
   return <div dangerouslySetInnerHTML={{ __html: cleanHtml }} />
 })

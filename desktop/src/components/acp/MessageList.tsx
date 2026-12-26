@@ -18,13 +18,14 @@ import {
   User,
   X,
 } from 'lucide-react'
-import type { ChatTurnItem } from '../../types/acp'
+import type { ChatTurnItem, ToolCallItem } from '../../types/acp'
 import { ChildAgentCard } from './ChildAgentCard'
 import { MarkdownView } from './MarkdownView'
-import { ToolCallCard } from './ToolCallCard'
+import { ToolActivityRun } from './ToolActivityRun'
 
 function ThinkingBlock({ text, streaming }: { text: string; streaming?: boolean }) {
-  const [open, setOpen] = useState(Boolean(streaming))
+  const [userToggled, setUserToggled] = useState<boolean | null>(null)
+  const open = userToggled !== null ? userToggled : Boolean(streaming)
   if (!text) return null
 
   return (
@@ -32,16 +33,64 @@ function ThinkingBlock({ text, streaming }: { text: string; streaming?: boolean 
       <button
         type="button"
         className="acp-thinking-toggle"
-        onClick={() => setOpen((v) => !v)}
+        onClick={() => setUserToggled(!open)}
         aria-expanded={open}
       >
         {open ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
         <Sparkles size={11} />
-        <span>Thinking ({text.length} chars)</span>
+        <span>
+          {streaming ? 'Thinking…' : 'Thought'} ({text.length.toLocaleString()} chars)
+        </span>
       </button>
       {open && <div className="acp-thinking-body">{text}</div>}
     </div>
   )
+}
+
+type RenderBlock =
+  | { kind: 'text'; key: string; text: string }
+  | { kind: 'tool_run'; key: string; tools: ToolCallItem[] }
+
+function buildTurnBlocks(turn: ChatTurnItem): RenderBlock[] {
+  if (!turn.segments || turn.segments.length === 0) {
+    const out: RenderBlock[] = []
+    if (turn.text) out.push({ kind: 'text', key: 'text-0', text: turn.text })
+    if (turn.tools.length > 0) out.push({ kind: 'tool_run', key: 'tools-0', tools: turn.tools })
+    return out
+  }
+
+  const toolsById = new Map(turn.tools.map((t) => [t.callId, t]))
+  const renderedToolIds = new Set<string>()
+  const blocks: RenderBlock[] = []
+  let pendingTools: ToolCallItem[] = []
+  let idx = 0
+
+  const flushTools = () => {
+    if (pendingTools.length > 0) {
+      blocks.push({ kind: 'tool_run', key: `run-${idx++}`, tools: pendingTools })
+      pendingTools = []
+    }
+  }
+
+  for (const seg of turn.segments) {
+    if (seg.kind === 'tool') {
+      const tool = toolsById.get(seg.callId)
+      if (tool && !renderedToolIds.has(tool.callId)) {
+        renderedToolIds.add(tool.callId)
+        pendingTools.push(tool)
+      }
+    } else if (seg.text) {
+      flushTools()
+      blocks.push({ kind: 'text', key: `text-${idx++}`, text: seg.text })
+    }
+  }
+  for (const tool of turn.tools) {
+    if (!renderedToolIds.has(tool.callId)) {
+      pendingTools.push(tool)
+    }
+  }
+  flushTools()
+  return blocks
 }
 
 const FILE_LINE_RE = /((?:[A-Za-z0-9_.-]+[\\/])+[A-Za-z0-9_.-]+\.[A-Za-z0-9]+):(\d+)/g
@@ -102,6 +151,7 @@ function renderHighlightedText(text: string, query: string) {
 
 interface TurnRowProps {
   turn: ChatTurnItem
+  isLatestTurn?: boolean
   agentKind?: string | null
   assistantLabel?: string
   findQuery: string
@@ -129,6 +179,7 @@ interface TurnRowProps {
 
 const TurnRow = memo(function TurnRow({
   turn,
+  isLatestTurn = false,
   agentKind,
   assistantLabel,
   findQuery,
@@ -356,7 +407,18 @@ const TurnRow = memo(function TurnRow({
       ) : isUser && turn.text ? (
         renderHighlightedText(turn.text, findQuery)
       ) : (
-        turn.text && <MarkdownView content={turn.text} />
+        buildTurnBlocks(turn).map((block) =>
+          block.kind === 'text' ? (
+            <MarkdownView key={block.key} content={block.text} />
+          ) : (
+            <ToolActivityRun
+              key={block.key}
+              tools={block.tools}
+              turnStreaming={Boolean(turn.streaming || isLatestTurn)}
+              onOpenFileLine={onOpenFileLine}
+            />
+          ),
+        )
       )}
 
       {artifactCard ? (
@@ -435,12 +497,12 @@ const TurnRow = memo(function TurnRow({
         </div>
       )}
 
-      {turn.tools.length > 0 && (
-        <div style={{ display: 'flex', flexDirection: 'column', gap: 'var(--space-1-5)' }}>
-          {turn.tools.map((tool) => (
-            <ToolCallCard key={tool.callId} tool={tool} />
-          ))}
-        </div>
+      {isUser && turn.tools.length > 0 && (
+        <ToolActivityRun
+          tools={turn.tools}
+          turnStreaming={turn.streaming}
+          onOpenFileLine={onOpenFileLine}
+        />
       )}
 
       {turn.childAgents.length > 0 && (
@@ -686,10 +748,11 @@ export function MessageList({
         tabIndex={-1}
       >
         <div className="acp-messages-inner">
-          {turns.map((turn) => (
+          {turns.map((turn, idx) => (
             <TurnRow
               key={turn.id}
               turn={turn}
+              isLatestTurn={idx === turns.length - 1}
               agentKind={agentKind}
               assistantLabel={assistantLabel}
               findQuery={findQuery}

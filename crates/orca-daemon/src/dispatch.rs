@@ -249,6 +249,9 @@ pub fn spawn_acp_event_pump(
                                 );
                             }
                         }
+                        AcpEvent::SessionExit { .. } => {
+                            state.active_sessions.lock().await.remove(&session_id);
+                        }
                         _ => {}
                     }
 
@@ -257,6 +260,177 @@ pub fn spawn_acp_event_pump(
             }
         }
     });
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn build_interactive_launch_options(
+    state: &Arc<DaemonState>,
+    session_id: &str,
+    project: &ProjectRecord,
+    worktree: &WorktreeRecord,
+    agent: AgentKind,
+    permission_mode: PermissionMode,
+    requested_model: Option<String>,
+    requested_effort: Option<String>,
+    requested_context_window: Option<u64>,
+    resume_native_id: Option<String>,
+) -> AcpLaunchOptions {
+    let wt_path = PathBuf::from(&worktree.path);
+    let resolved_cfg = resolve_project_config(None, None, None, Some(&project.config));
+
+    let mut blocks = vec![build_immutable_kernel(&project.name, &worktree.path)];
+    if let Some(ref instr_rel) = resolved_cfg.instructions_path {
+        if let Ok(content) =
+            open_contained_regular_file(&wt_path, Path::new(instr_rel), 32 * 1024)
+        {
+            blocks.push(PromptBlock {
+                id: "project.instructions".into(),
+                label: format!("Project Instructions ({instr_rel})"),
+                trust: TrustLevel::UntrustedRepo,
+                cache_tier: CacheTier::SessionStable,
+                max_bytes: Some(32 * 1024),
+                body: content,
+            });
+        }
+    }
+    let skill_idx = load_skill_index(&[wt_path.clone()], &resolved_cfg.disabled_skills);
+    if !skill_idx.rendered.is_empty() {
+        blocks.push(PromptBlock {
+            id: "project.skills".into(),
+            label: "Available Project Skills".into(),
+            trust: TrustLevel::UntrustedRepo,
+            cache_tier: CacheTier::SessionStable,
+            max_bytes: Some(12 * 1024),
+            body: skill_idx.rendered,
+        });
+    }
+    let instructions_text = compile_prompt_ir(&blocks);
+    let mcp_servers = resolve_mcp_servers_for_project(state, &project.id, None).await;
+
+    let orca_skills_dir = crate::work_engine::resolve_config_root().join("skills");
+    let interactive_skill_dirs = if orca_skills_dir.is_dir() {
+        vec![orca_skills_dir]
+    } else {
+        vec![]
+    };
+
+    AcpLaunchOptions {
+        session_id: session_id.to_string(),
+        agent,
+        cwd: wt_path,
+        additional_dirs: vec![],
+        skill_dirs: interactive_skill_dirs,
+        permission_mode,
+        model: requested_model,
+        effort: requested_effort,
+        context_window: requested_context_window,
+        instructions_text: Some(instructions_text),
+        resume_native_id,
+        project_env: resolved_cfg.env_vars,
+        mcp_servers,
+        require_pinned_model: false,
+        pool_role: None,
+        bot_role: None,
+        command_override: None,
+    }
+}
+
+/// Returns a live ACP transport for `session_id`, transparently reviving/resuming
+/// detached sessions (e.g. after daemon restart or child exit) from SQLite metadata.
+async fn ensure_live_session(
+    state: &Arc<DaemonState>,
+    session_id: &str,
+) -> Result<Arc<AcpTransportSession>, (i32, String)> {
+    if let Some(existing) = state.active_sessions.lock().await.get(session_id).cloned() {
+        if existing.is_alive() {
+            return Ok(existing);
+        }
+        state.active_sessions.lock().await.remove(session_id);
+    }
+
+    let mut rec = state
+        .core_db
+        .get_agent_session(session_id)
+        .map_err(internal)?
+        .ok_or_else(|| (-32004, format!("session not found: {session_id}")))?;
+
+    if rec.status == "closed" {
+        return Err((-32004, format!("session is closed: {session_id}")));
+    }
+
+    let project = state
+        .core_db
+        .get_project(&rec.project_id)
+        .map_err(internal)?
+        .ok_or_else(|| (-32004, format!("project not found: {}", rec.project_id)))?;
+    let worktree = state
+        .core_db
+        .get_worktree(&rec.worktree_id)
+        .map_err(internal)?
+        .ok_or_else(|| (-32004, format!("worktree not found: {}", rec.worktree_id)))?;
+
+    let context_window = rec.last_usage.as_ref().and_then(|u| u.context_window);
+    let base_opts = build_interactive_launch_options(
+        state,
+        session_id,
+        &project,
+        &worktree,
+        rec.agent_kind,
+        rec.permission_mode,
+        rec.model.clone(),
+        None,
+        context_window,
+        rec.native_session_id.clone(),
+    )
+    .await;
+
+    let (ev_tx, ev_rx) = mpsc::unbounded_channel();
+    let (acp, ev_tx, ev_rx) = match AcpTransportSession::start(base_opts.clone(), ev_tx.clone()).await {
+        Ok(sess) => (sess, ev_tx, ev_rx),
+        Err(_) if base_opts.resume_native_id.is_some() => {
+            // Native session expired or provider refused `session/resume`; revive cleanly via `session/new`.
+            let mut fresh_opts = base_opts;
+            fresh_opts.resume_native_id = None;
+            let (fresh_tx, fresh_rx) = mpsc::unbounded_channel();
+            let sess = AcpTransportSession::start(fresh_opts, fresh_tx.clone())
+                .await
+                .map_err(internal)?;
+            (sess, fresh_tx, fresh_rx)
+        }
+        Err(err) => return Err(internal(err)),
+    };
+
+    if rec.agent_kind == AgentKind::Antigravity {
+        if let Ok(Some(observer)) =
+            AgyBrainObserver::start_default(acp.native_session_id.clone(), ev_tx)
+        {
+            state
+                .brain_observers
+                .lock()
+                .await
+                .insert(session_id.to_string(), observer);
+        }
+    }
+
+    let caps = acp.capabilities();
+    if rec.agent_kind == AgentKind::Copilot {
+        auto_reconcile_copilot_models(state, &caps.models);
+    }
+    rec.native_session_id = Some(acp.native_session_id.clone());
+    if rec.model.is_none() {
+        rec.model = caps.current_model;
+    }
+    rec.status = "live".into();
+    rec.updated_at = Utc::now().timestamp_millis();
+    state.core_db.upsert_agent_session(&rec).map_err(internal)?;
+    state
+        .active_sessions
+        .lock()
+        .await
+        .insert(session_id.to_string(), Arc::clone(&acp));
+
+    spawn_acp_event_pump(Arc::clone(state), session_id.to_string(), ev_rx);
+    Ok(acp)
 }
 
 pub async fn handle_rpc(state: &Arc<DaemonState>, req: RpcRequest) -> RpcResponse {
@@ -894,73 +1068,27 @@ async fn dispatch_inner(
                 .map_err(internal)?
                 .ok_or_else(|| (-32004, format!("worktree not found: {worktree_id}")))?;
 
-            let wt_path = PathBuf::from(&worktree.path);
-            let resolved_cfg = resolve_project_config(None, None, None, Some(&project.config));
-
-            let mut blocks = vec![build_immutable_kernel(&project.name, &worktree.path)];
-            if let Some(ref instr_rel) = resolved_cfg.instructions_path {
-                if let Ok(content) =
-                    open_contained_regular_file(&wt_path, Path::new(instr_rel), 32 * 1024)
-                {
-                    blocks.push(PromptBlock {
-                        id: "project.instructions".into(),
-                        label: format!("Project Instructions ({instr_rel})"),
-                        trust: TrustLevel::UntrustedRepo,
-                        cache_tier: CacheTier::SessionStable,
-                        max_bytes: Some(32 * 1024),
-                        body: content,
-                    });
-                }
-            }
-            let skill_idx = load_skill_index(&[wt_path.clone()], &resolved_cfg.disabled_skills);
-            if !skill_idx.rendered.is_empty() {
-                blocks.push(PromptBlock {
-                    id: "project.skills".into(),
-                    label: "Available Project Skills".into(),
-                    trust: TrustLevel::UntrustedRepo,
-                    cache_tier: CacheTier::SessionStable,
-                    max_bytes: Some(12 * 1024),
-                    body: skill_idx.rendered,
-                });
-            }
-            let instructions_text = compile_prompt_ir(&blocks);
-            let mcp_servers = resolve_mcp_servers_for_project(state, &project.id, None).await;
-
             let session_id = Uuid::new_v4().to_string();
             let now = Utc::now().timestamp_millis();
             let (ev_tx, ev_rx) = mpsc::unbounded_channel();
 
-            let orca_skills_dir = crate::work_engine::resolve_config_root().join("skills");
-            let interactive_skill_dirs = if orca_skills_dir.is_dir() {
-                vec![orca_skills_dir]
-            } else {
-                vec![]
-            };
-
-            let acp = AcpTransportSession::start(
-                AcpLaunchOptions {
-                    session_id: session_id.clone(),
-                    agent,
-                    cwd: wt_path,
-                    additional_dirs: vec![],
-                    skill_dirs: interactive_skill_dirs,
-                    permission_mode,
-                    model: requested_model.clone(),
-                    effort: requested_effort,
-                    context_window: requested_context_window,
-                    instructions_text: Some(instructions_text),
-                    resume_native_id,
-                    project_env: resolved_cfg.env_vars,
-                    mcp_servers,
-                    require_pinned_model: false,
-                    pool_role: None,
-                    bot_role: None,
-                    command_override: None,
-                },
-                ev_tx.clone(),
+            let launch_opts = build_interactive_launch_options(
+                state,
+                &session_id,
+                &project,
+                &worktree,
+                agent,
+                permission_mode,
+                requested_model.clone(),
+                requested_effort,
+                requested_context_window,
+                resume_native_id,
             )
-            .await
-            .map_err(internal)?;
+            .await;
+
+            let acp = AcpTransportSession::start(launch_opts, ev_tx.clone())
+                .await
+                .map_err(internal)?;
 
             if agent == AgentKind::Antigravity {
                 if let Ok(Some(observer)) =
@@ -1057,6 +1185,9 @@ async fn dispatch_inner(
                 .get_agent_session(&session_id)
                 .map_err(internal)?
                 .ok_or_else(|| (-32004, format!("session not found: {session_id}")))?;
+            // Ensure or transparently revive the live ACP process BEFORE appending to journal
+            let acp = ensure_live_session(state, &session_id).await?;
+
             if let Some(wt) = state
                 .core_db
                 .get_worktree(&rec.worktree_id)
@@ -1087,13 +1218,6 @@ async fn dispatch_inner(
                 None,
             );
 
-            let acp = state
-                .active_sessions
-                .lock()
-                .await
-                .get(&session_id)
-                .cloned()
-                .ok_or_else(|| (-32004, format!("session not live: {session_id}")))?;
             let result = acp
                 .prompt_with_images(&text, &images)
                 .await
@@ -1182,14 +1306,9 @@ async fn dispatch_inner(
         }
         "session.cancel" => {
             let session_id = req_str(&params, "session_id")?;
-            let acp = state
-                .active_sessions
-                .lock()
-                .await
-                .get(&session_id)
-                .cloned()
-                .ok_or_else(|| (-32004, format!("session not live: {session_id}")))?;
-            acp.cancel().await.map_err(internal)?;
+            if let Some(acp) = state.active_sessions.lock().await.get(&session_id).cloned() {
+                acp.cancel().await.map_err(internal)?;
+            }
             state
                 .pending_prompts
                 .lock()
@@ -1205,13 +1324,7 @@ async fn dispatch_inner(
                 .cloned()
                 .ok_or_else(|| (-32602, "missing required parameter: value".into()))?;
 
-            let acp = state
-                .active_sessions
-                .lock()
-                .await
-                .get(&session_id)
-                .cloned()
-                .ok_or_else(|| (-32004, format!("session not live: {session_id}")))?;
+            let acp = ensure_live_session(state, &session_id).await?;
             let live_caps = acp.capabilities();
             let mut resolved_value = value.clone();
             let resolved_config_id = if matches!(

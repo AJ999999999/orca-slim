@@ -178,6 +178,119 @@ describe('sessionStore pure reducers', () => {
     assert.equal(normalizeToolStatus('error'), 'failed')
     assert.equal(normalizeToolStatus('running'), 'running')
   })
+
+  it('preserves descriptive tool names across titleless/generic deltas, tracks segments, and parses plan updates', () => {
+    const events = [
+      {
+        seq: 1,
+        session_id: 's-2',
+        epoch: 1,
+        turn_id: 't-1',
+        event_type: 'user.prompt',
+        payload: { text: 'Run prep script' },
+        created_at: 1000,
+      },
+      {
+        seq: 2,
+        session_id: 's-2',
+        epoch: 1,
+        turn_id: 't-1',
+        event_type: 'acp.event',
+        payload: {
+          type: 'plan_update',
+          entries: [
+            { content: 'Clean source files', status: 'completed' },
+            { content: 'Generate bibles', status: 'in_progress' },
+          ],
+        },
+        created_at: 1010,
+      },
+      {
+        seq: 3,
+        session_id: 's-2',
+        epoch: 1,
+        turn_id: 't-1',
+        event_type: 'acp.event',
+        payload: { type: 'text_delta', text: 'Starting prep.' },
+        created_at: 1020,
+      },
+      {
+        seq: 4,
+        session_id: 's-2',
+        epoch: 1,
+        turn_id: 't-1',
+        event_type: 'acp.event',
+        payload: {
+          type: 'tool_update',
+          call_id: 'tc-1',
+          name: 'python prepare_sources.py',
+          kind: 'execute',
+          status: 'in_progress',
+          child_agent_id: null,
+          locations: [{ path: 'world_models/prepare_sources.py', line: 12 }],
+        },
+        created_at: 1030,
+      },
+      {
+        seq: 5,
+        session_id: 's-2',
+        epoch: 1,
+        turn_id: 't-1',
+        event_type: 'acp.event',
+        payload: {
+          type: 'tool_update',
+          call_id: 'tc-1',
+          name: '',
+          status: 'failed',
+          child_agent_id: null,
+          output: 'AssertionError: line 12',
+        },
+        created_at: 2530,
+      },
+      {
+        seq: 6,
+        session_id: 's-2',
+        epoch: 1,
+        turn_id: 't-1',
+        event_type: 'acp.event',
+        payload: {
+          type: 'tool_update',
+          call_id: 'tc-1',
+          name: 'tool',
+          status: 'completed',
+          child_agent_id: null,
+        },
+        created_at: 3000,
+      },
+      {
+        seq: 7,
+        session_id: 's-2',
+        epoch: 1,
+        turn_id: 't-1',
+        event_type: 'acp.event',
+        payload: { type: 'text_delta', text: 'Done!' },
+        created_at: 3100,
+      },
+    ]
+
+    const view = reduceJournalToView(events)
+    assert.equal(view.plan.length, 2)
+    assert.equal(view.plan[0].status, 'completed')
+    assert.equal(view.plan[1].status, 'in_progress')
+
+    const assistant = view.turns[1]
+    assert.equal(assistant.tools.length, 1)
+    assert.equal(assistant.tools[0].name, 'python prepare_sources.py')
+    assert.equal(assistant.tools[0].kind, 'execute')
+    assert.equal(assistant.tools[0].status, 'completed')
+    assert.equal(assistant.tools[0].output, 'AssertionError: line 12')
+    assert.deepEqual(assistant.tools[0].locations, [{ path: 'world_models/prepare_sources.py', line: 12 }])
+    assert.deepEqual(assistant.segments, [
+      { kind: 'text', text: 'Starting prep.' },
+      { kind: 'tool', callId: 'tc-1' },
+      { kind: 'text', text: 'Done!' },
+    ])
+  })
 })
 
 describe('acpModalStore FIFO prompt queue', () => {

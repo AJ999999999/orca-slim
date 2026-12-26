@@ -17,8 +17,12 @@ import type {
   ChildAgentItem,
   CompactionViewState,
   HandoffCompileParams,
+  PlanEntry,
+  PlanEntryStatus,
   ToolCallItem,
+  ToolCallLocation,
   ToolCallStatus,
+  TurnSegment,
 } from '../types/acp'
 
 export function normalizeToolStatus(raw: string): ToolCallStatus {
@@ -33,6 +37,70 @@ export function normalizeToolStatus(raw: string): ToolCallStatus {
     return 'failed'
   }
   return 'running'
+}
+
+export function normalizePlanStatus(raw: string): PlanEntryStatus {
+  const s = raw.toLowerCase().trim()
+  if (s === 'completed' || s === 'done' || s === 'finished') return 'completed'
+  if (s === 'in_progress' || s === 'in-progress' || s === 'running' || s === 'active') {
+    return 'in_progress'
+  }
+  if (s === 'failed' || s === 'error') return 'failed'
+  if (s === 'skipped' || s === 'cancelled' || s === 'canceled') return 'skipped'
+  return 'pending'
+}
+
+function isGenericToolName(name: string): boolean {
+  const trimmed = name.trim().toLowerCase()
+  return trimmed.length === 0 || trimmed === 'tool' || trimmed === 'unknown'
+}
+
+function mergeToolName(prevName: string, nextName: string | undefined): string {
+  const cleaned = (nextName ?? '').trim()
+  if (!cleaned) return prevName || 'tool'
+  // Never overwrite a descriptive initial tool title with a generic fallback ("tool")
+  if (isGenericToolName(cleaned) && !isGenericToolName(prevName)) {
+    return prevName
+  }
+  return cleaned
+}
+
+function mergeToolLocations(
+  prev: ToolCallLocation[] | undefined,
+  next: ToolCallLocation[] | undefined,
+): ToolCallLocation[] | undefined {
+  if (!next || next.length === 0) return prev
+  const base = prev ? [...prev] : []
+  const seen = new Set(base.map((l) => `${l.path}:${l.line ?? ''}`))
+  for (const loc of next) {
+    if (!loc.path) continue
+    const key = `${loc.path}:${loc.line ?? ''}`
+    if (!seen.has(key)) {
+      seen.add(key)
+      base.push(loc)
+    }
+  }
+  return base.length > 0 ? base : undefined
+}
+
+function appendTextSegment(segments: TurnSegment[] | undefined, delta: string): TurnSegment[] {
+  if (!delta) return segments ?? []
+  const next = segments ? segments.slice() : []
+  const last = next[next.length - 1]
+  if (last && last.kind === 'text') {
+    next[next.length - 1] = { kind: 'text', text: last.text + delta }
+  } else {
+    next.push({ kind: 'text', text: delta })
+  }
+  return next
+}
+
+function appendToolSegment(segments: TurnSegment[] | undefined, callId: string): TurnSegment[] {
+  const next = segments ? segments.slice() : []
+  if (!next.some((s) => s.kind === 'tool' && s.callId === callId)) {
+    next.push({ kind: 'tool', callId })
+  }
+  return next
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -64,6 +132,7 @@ function ensureAssistantTurn(
     text: '',
     thinking: '',
     tools: [],
+    segments: [],
     childAgents: [],
     streaming: true,
   }
@@ -89,6 +158,7 @@ function updateLastAssistant(
 
 export interface ReducedSessionView {
   turns: ChatTurnItem[]
+  plan: PlanEntry[]
   usage: ContextUsage | null
   compaction: CompactionViewState
   lastSeq: number
@@ -116,6 +186,7 @@ export function applyAcpEventToView(
       const turns = updateLastAssistant(view.turns, epoch, turnId, timestamp, seq, (turn) => ({
         ...turn,
         text: turn.text + ev.text,
+        segments: appendTextSegment(turn.segments, ev.text),
         streaming: true,
       }))
       return { ...view, turns, lastSeq: nextSeq }
@@ -133,15 +204,17 @@ export function applyAcpEventToView(
     case 'tool_update': {
       const turns = updateLastAssistant(view.turns, epoch, turnId, timestamp, seq, (turn) => {
         const idx = turn.tools.findIndex((t) => t.callId === ev.call_id)
-        const normalized = normalizeToolStatus(ev.status)
+        const hasStatus = typeof ev.status === 'string' && ev.status.trim().length > 0
         if (idx >= 0) {
           const prev = turn.tools[idx]
           const merged: ToolCallItem = {
             ...prev,
-            name: ev.name || prev.name,
-            status: normalized,
-            rawStatus: ev.status,
+            name: mergeToolName(prev.name, ev.name),
+            kind: ev.kind || prev.kind,
+            status: hasStatus ? normalizeToolStatus(ev.status) : prev.status,
+            rawStatus: hasStatus ? ev.status : prev.rawStatus,
             childAgentId: ev.child_agent_id ?? prev.childAgentId,
+            locations: mergeToolLocations(prev.locations, ev.locations),
             input: ev.input !== undefined ? ev.input : prev.input,
             output: ev.output !== undefined ? ev.output : prev.output,
             diff: ev.diff !== undefined ? ev.diff : prev.diff,
@@ -150,14 +223,21 @@ export function applyAcpEventToView(
           }
           const tools = turn.tools.slice()
           tools[idx] = merged
-          return { ...turn, tools }
+          return {
+            ...turn,
+            tools,
+            segments: appendToolSegment(turn.segments, ev.call_id),
+          }
         }
+        const normalized = hasStatus ? normalizeToolStatus(ev.status) : 'running'
         const created: ToolCallItem = {
           callId: ev.call_id,
-          name: ev.name,
+          name: (ev.name ?? '').trim() || 'tool',
+          kind: ev.kind ?? null,
           status: normalized,
-          rawStatus: ev.status,
+          rawStatus: hasStatus ? ev.status : 'running',
           childAgentId: ev.child_agent_id ?? null,
+          locations: mergeToolLocations(undefined, ev.locations),
           input: ev.input,
           output: ev.output,
           diff: ev.diff ?? null,
@@ -165,9 +245,26 @@ export function applyAcpEventToView(
           updatedAt: timestamp,
           seq,
         }
-        return { ...turn, tools: [...turn.tools, created] }
+        return {
+          ...turn,
+          tools: [...turn.tools, created],
+          segments: appendToolSegment(turn.segments, ev.call_id),
+        }
       })
       return { ...view, turns, lastSeq: nextSeq }
+    }
+
+    case 'plan_update': {
+      const plan: PlanEntry[] = Array.isArray(ev.entries)
+        ? ev.entries
+            .filter((e) => e && typeof e.content === 'string' && e.content.trim().length > 0)
+            .map((e) => ({
+              content: e.content.trim(),
+              status: normalizePlanStatus(e.status || 'pending'),
+              priority: e.priority ?? null,
+            }))
+        : []
+      return { ...view, plan, lastSeq: nextSeq }
     }
 
     case 'child_session_event': {
@@ -257,6 +354,7 @@ export function reduceJournalToView(
 ): ReducedSessionView {
   let view: ReducedSessionView = {
     turns: [],
+    plan: [],
     usage: session?.last_usage ?? null,
     compaction: {
       phase: session?.compaction_deadline_at ? 'scheduled' : 'idle',
@@ -335,6 +433,7 @@ interface SessionState {
   sessions: AgentSessionRecord[]
   activeSessionId: string | null
   turns: ChatTurnItem[]
+  plan: PlanEntry[]
   checkpoints: RewindCheckpointRecord[]
   usage: ContextUsage | null
   compaction: CompactionViewState
@@ -342,6 +441,7 @@ interface SessionState {
   handoffPreview: string | null
   busy: boolean
   promptInFlight: boolean
+  promptStartedAt: number | null
   restoringCheckpointId: string | null
   error: string | null
   loadForWorktree: (worktreeId: string | null) => Promise<void>
@@ -409,6 +509,7 @@ export const useSessionStore = create<SessionState>((set, get) => ({
   discoveringAgent: null,
   discoveryErrorByAgent: {},
   turns: [],
+  plan: [],
   checkpoints: [],
   usage: null,
   compaction: DEFAULT_COMPACTION,
@@ -416,6 +517,7 @@ export const useSessionStore = create<SessionState>((set, get) => ({
   handoffPreview: null,
   busy: false,
   promptInFlight: false,
+  promptStartedAt: null,
   restoringCheckpointId: null,
   error: null,
 
@@ -434,11 +536,13 @@ export const useSessionStore = create<SessionState>((set, get) => ({
         sessions: [],
         activeSessionId: null,
         turns: [],
+        plan: [],
         checkpoints: [],
         usage: null,
         compaction: DEFAULT_COMPACTION,
         lastSeq: 0,
         promptInFlight: false,
+        promptStartedAt: null,
       })
       return
     }
@@ -456,6 +560,7 @@ export const useSessionStore = create<SessionState>((set, get) => ({
         get().detachSubscription()
         set({
           turns: [],
+          plan: [],
           checkpoints: [],
           usage: null,
           compaction: DEFAULT_COMPACTION,
@@ -496,6 +601,7 @@ export const useSessionStore = create<SessionState>((set, get) => ({
       const reduced = reduceJournalToView(events, session)
       set((s) => ({
         turns: reduced.turns,
+        plan: reduced.plan,
         checkpoints,
         usage: reduced.usage,
         compaction: reduced.compaction,
@@ -527,6 +633,7 @@ export const useSessionStore = create<SessionState>((set, get) => ({
 
     const currentView: ReducedSessionView = {
       turns: state.turns,
+      plan: state.plan,
       usage: state.usage,
       compaction: state.compaction,
       lastSeq: state.lastSeq,
@@ -563,11 +670,14 @@ export const useSessionStore = create<SessionState>((set, get) => ({
     set({
       sessions: nextSessions,
       turns: nextView.turns,
+      plan: nextView.plan,
       usage: nextView.usage,
       compaction: nextView.compaction,
       lastSeq: nextView.lastSeq,
       promptInFlight:
         notif.event.type === 'session_exit' ? false : state.promptInFlight,
+      promptStartedAt:
+        notif.event.type === 'session_exit' ? null : state.promptStartedAt,
     })
   },
 
@@ -674,6 +784,7 @@ export const useSessionStore = create<SessionState>((set, get) => ({
       } else if (!nextActive) {
         set({
           turns: [],
+          plan: [],
           checkpoints: [],
           usage: null,
           compaction: DEFAULT_COMPACTION,
@@ -715,6 +826,7 @@ export const useSessionStore = create<SessionState>((set, get) => ({
           optimisticUserTurn,
         ],
         promptInFlight: true,
+        promptStartedAt: Date.now(),
         error: null,
       }))
     } else {
@@ -742,6 +854,7 @@ export const useSessionStore = create<SessionState>((set, get) => ({
       if (sid === get().activeSessionId) {
         set((s) => ({
           promptInFlight: false,
+          promptStartedAt: null,
           turns: s.turns.map((t) => (t.streaming ? { ...t, streaming: false } : t)),
         }))
       }
@@ -755,6 +868,7 @@ export const useSessionStore = create<SessionState>((set, get) => ({
       await daemonRpc('session.cancel', { session_id: sid })
       set((s) => ({
         promptInFlight: false,
+        promptStartedAt: null,
         turns: s.turns.map((t) => (t.streaming ? { ...t, streaming: false } : t)),
       }))
     } catch (err) {

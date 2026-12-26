@@ -14,7 +14,7 @@ import {
 import { botApplyModelUpgrade, governanceMetrics, waveList } from '../../rpc'
 import { useBotScorecardStore } from '../../stores/botScorecardStore'
 import { useLayoutStore } from '../../stores/layoutStore'
-import { sanguoBotEmblem } from '../workbench/sanguoAssets'
+import { SanguoBotIcon } from '../workbench/SanguoArt'
 import type { GovernanceMetrics, WaveRecord } from '../../types/workbench'
 
 type ScorecardTab = 'bots' | 'apps' | 'campaigns'
@@ -234,13 +234,7 @@ export function BotScorecardPanel() {
                     <div key={bot.bot_id} className="scorecard-card">
                       <div className="scorecard-card-header">
                         <div className="row-tight">
-                          {isSanguo && (
-                            <img
-                              src={sanguoBotEmblem(bot.bot_id)}
-                              alt=""
-                              className="sanguo-inline-emblem"
-                            />
-                          )}
+                          {isSanguo && <SanguoBotIcon botId={bot.bot_id} size={15} />}
                           <span className="scorecard-card-title">{bot.display_name}</span>
                           <span className="badge badge-muted mono">{bot.bot_id}</span>
                         </div>

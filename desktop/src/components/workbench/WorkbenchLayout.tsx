@@ -133,7 +133,6 @@ export function WorkbenchLayout({
             {isCompactViewport ? (
               <div className="wb-workspace-slot" style={{ width: '100%' }}>
                 <div className="wb-workspace-card">
-                  {sanguoWarMap}
                   {buildInspectorOpen ? (
                     <div className="wb-right-pane">
                       <div className="right-pane-header">
@@ -229,7 +228,6 @@ export function WorkbenchLayout({
               <Panel id="workspace-card" minSize="42%" className="wb-panel">
                 <div className={`wb-workspace-slot ${sidebarOpen ? 'has-sidebar' : ''}`}>
                   <div className="wb-workspace-card">
-                    {sanguoWarMap}
                     <Group
                       key={innerLayoutId}
                       orientation="horizontal"
