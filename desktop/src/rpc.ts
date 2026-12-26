@@ -1105,6 +1105,22 @@ export interface PulseSkillItem {
   skill_file: string
 }
 
+export interface PulseGraduateItem {
+  id: string
+  title: string
+  helped_count: number
+  used_count: number
+}
+
+export interface LifecycleGcReport {
+  promoted: string[]
+  retired_falsified: string[]
+  retired_stale: string[]
+  retired_expired: string[]
+  skipped_manual_override: number
+  graduation_ready_count: number
+}
+
 export interface ExperiencePulseResponse {
   project_slug: string
   state_md: string | null
@@ -1112,6 +1128,7 @@ export interface ExperiencePulseResponse {
   pinned_count: number
   pending_candidates: PulseCandidateItem[]
   pending_skills: PulseSkillItem[]
+  graduation_candidates?: PulseGraduateItem[]
   copilot_mcp_synced: boolean
   vault_stats: VaultStats
   ledger_dir: string
@@ -1172,6 +1189,17 @@ export function memoryActivateSkill(
 
 export function memorySyncCopilotMcp(): Promise<CopilotMcpSyncReceipt> {
   return daemonRpc<CopilotMcpSyncReceipt>('memory.sync_copilot_mcp', {})
+}
+
+export function memoryLifecycleRun(): Promise<LifecycleGcReport> {
+  return daemonRpc<LifecycleGcReport>('memory.lifecycle_run', {})
+}
+
+export function memoryGraduate(
+  knowledgeId: string,
+  ruleRef?: string | null,
+): Promise<{ entry: Record<string, unknown>; rule_path: string }> {
+  return daemonRpc('memory.graduate', { knowledge_id: knowledgeId, rule_ref: ruleRef ?? null })
 }
 
 export function memoryStateGet(params: {

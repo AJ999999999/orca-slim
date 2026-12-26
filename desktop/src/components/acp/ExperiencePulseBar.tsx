@@ -16,11 +16,14 @@ import {
   memoryActivateSkill,
   memoryApproveSoulRule,
   memoryConsolidate,
+  memoryGraduate,
   memoryHarvest,
+  memoryLifecycleRun,
   memoryPulse,
   memorySyncCopilotMcp,
   type ExperiencePulseResponse,
   type PulseCandidateItem,
+  type PulseGraduateItem,
   type PulseSkillItem,
 } from '../../rpc'
 import { Popover } from '../ui/Popover'
@@ -28,6 +31,7 @@ import { Popover } from '../ui/Popover'
 export type PulseQueueEntry =
   | { type: 'candidate'; item: PulseCandidateItem }
   | { type: 'skill'; item: PulseSkillItem }
+  | { type: 'graduate'; item: PulseGraduateItem }
 
 export function useExperiencePulse(
   projectId: string | null,
@@ -71,6 +75,9 @@ export function useExperiencePulse(
     }
     for (const s of pulse.pending_skills) {
       items.push({ type: 'skill', item: s })
+    }
+    for (const g of pulse.graduation_candidates ?? []) {
+      items.push({ type: 'graduate', item: g })
     }
     return items
   }, [pulse])
@@ -169,6 +176,33 @@ export function useExperiencePulse(
     [refresh],
   )
 
+  const graduateRule = useCallback(
+    async (item: PulseGraduateItem) => {
+      setBusyAction(true)
+      try {
+        await memoryGraduate(item.id)
+        flashNotice('Graduated to deterministic rule stub and retired from prompt tokens')
+        await refresh()
+      } finally {
+        setBusyAction(false)
+      }
+    },
+    [refresh],
+  )
+
+  const runLifecycleGc = useCallback(async () => {
+    setBusyAction(true)
+    try {
+      const rep = await memoryLifecycleRun()
+      const retired =
+        rep.retired_stale.length + rep.retired_falsified.length + rep.retired_expired.length
+      flashNotice(`Lifecycle GC: +${rep.promoted.length} promoted · ${retired} retired`)
+      await refresh()
+    } finally {
+      setBusyAction(false)
+    }
+  }, [refresh])
+
   return {
     pulse,
     loading,
@@ -183,10 +217,12 @@ export function useExperiencePulse(
     refresh,
     runHarvestAndConsolidate,
     runSyncCopilotMcp,
+    runLifecycleGc,
     approveSoul,
     pinMemory,
     dismissMemory,
     activateSkill,
+    graduateRule,
   }
 }
 
@@ -205,6 +241,7 @@ export function MemoryHeaderPill({ controller }: HeaderPillProps) {
     refresh,
     runHarvestAndConsolidate,
     runSyncCopilotMcp,
+    runLifecycleGc,
   } = controller
 
   const activeCount = pulse?.active_count ?? 0
@@ -286,6 +323,16 @@ export function MemoryHeaderPill({ controller }: HeaderPillProps) {
               <Link2 size={11} />
               <span>{pulse?.copilot_mcp_synced ? 'CLI MCP Synced' : 'Sync CLI MCP'}</span>
             </button>
+
+            <button
+              type="button"
+              className="acp-btn acp-btn-ghost acp-btn-xs"
+              disabled={busyAction}
+              onClick={() => void runLifecycleGc()}
+              title="Run evidence-gated lifecycle GC (retire stale, falsified, or expired memories)"
+            >
+              <span>Run GC</span>
+            </button>
           </div>
         </div>
       </Popover>
@@ -311,6 +358,7 @@ export function ExperiencePulseBar({ controller }: BarProps) {
     pinMemory,
     dismissMemory,
     activateSkill,
+    graduateRule,
   } = controller
 
   if (dismissedBar || (!currentEntry && !statusNotice)) return null
@@ -328,11 +376,13 @@ export function ExperiencePulseBar({ controller }: BarProps) {
                 <span>
                   {currentEntry.type === 'skill'
                     ? 'Skill Draft'
-                    : currentEntry.item.is_soul_candidate
-                      ? 'Soul Rule'
-                      : currentEntry.item.conflict_with
-                        ? 'Conflict'
-                        : 'Memory'}
+                    : currentEntry.type === 'graduate'
+                      ? 'Graduate -> Rule'
+                      : currentEntry.item.is_soul_candidate
+                        ? 'Soul Rule'
+                        : currentEntry.item.conflict_with
+                          ? 'Conflict'
+                          : 'Memory'}
                 </span>
               </span>
               <span
@@ -340,10 +390,14 @@ export function ExperiencePulseBar({ controller }: BarProps) {
                 title={
                   currentEntry.type === 'skill'
                     ? currentEntry.item.description
-                    : `${currentEntry.item.title}\nQuote: "${currentEntry.item.quote}"`
+                    : currentEntry.type === 'graduate'
+                      ? `${currentEntry.item.title} (helped ${currentEntry.item.helped_count}x, used ${currentEntry.item.used_count}x)`
+                      : `${currentEntry.item.title}\nQuote: "${currentEntry.item.quote}"`
                 }
               >
-                {currentEntry.type === 'skill' ? currentEntry.item.name : currentEntry.item.title}
+                {currentEntry.type === 'skill'
+                  ? currentEntry.item.name
+                  : currentEntry.item.title}
               </span>
               {queue.length > 1 && <span className="acp-pulse-counter mono">{idxDisplay}</span>}
             </div>
@@ -359,6 +413,17 @@ export function ExperiencePulseBar({ controller }: BarProps) {
                 >
                   <Check size={11} />
                   <span>Activate to Copilot</span>
+                </button>
+              ) : currentEntry.type === 'graduate' ? (
+                <button
+                  type="button"
+                  className="acp-btn acp-btn-xs"
+                  disabled={busyAction}
+                  onClick={() => void graduateRule(currentEntry.item)}
+                  title="Graduate this frequently used prose rule into a deterministic rule stub and retire it from prompt tokens"
+                >
+                  <Check size={11} />
+                  <span>Graduate to Rule</span>
                 </button>
               ) : currentEntry.item.is_soul_candidate ? (
                 <>

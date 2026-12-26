@@ -1644,6 +1644,48 @@ impl CoreDb {
         Ok(rows)
     }
 
+    /// Returns `(knowledge_id, event)` citations recorded for an interactive session.
+    pub fn list_knowledge_citations_for_session(
+        &self,
+        session_id: &str,
+    ) -> StorageResult<Vec<(String, String)>> {
+        let conn = self.lock_conn();
+        let mut stmt = conn.prepare(
+            "SELECT knowledge_id, event FROM knowledge_citations
+             WHERE session_id = ?1 ORDER BY id ASC",
+        )?;
+        let rows = stmt
+            .query_map(params![session_id], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    /// Graduates a high-frequency prose knowledge entry into a deterministic hook/lint rule
+    /// (`superseded_by = rule_ref`) and retires it from prompt token injection.
+    pub fn graduate_knowledge_to_rule(
+        &self,
+        id: &str,
+        rule_ref: &str,
+        now_ms: i64,
+    ) -> StorageResult<KnowledgeEntryRecord> {
+        self.assert_active()?;
+        let conn = self.lock_conn();
+        let sql_get = format!("SELECT {KNOWLEDGE_COLS} FROM knowledge_entries WHERE id = ?1");
+        let changed = conn.execute(
+            "UPDATE knowledge_entries
+               SET status = 'retired',
+                   superseded_by = ?2,
+                   manual_override = 1,
+                   updated_at = ?3
+             WHERE id = ?1",
+            params![id, rule_ref, now_ms],
+        )?;
+        if changed == 0 {
+            return Err(StorageError::NotFound(format!("knowledge_entry {id}")));
+        }
+        Ok(conn.query_row(&sql_get, params![id], map_knowledge_row)?)
+    }
+
     pub fn insert_waiver(
         &self,
         id: &str,

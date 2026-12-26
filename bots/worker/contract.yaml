@@ -8,8 +8,7 @@ envelope:
 escalation_targets:
   - lead
 autonomy_policy:
-  min_clean_streak: 20
   eligible_tiers:
-    - tier_b
-    - tier_c
+    - B
+    - C
   max_diff_lines: 300

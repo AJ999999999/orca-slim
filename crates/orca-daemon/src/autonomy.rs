@@ -105,7 +105,13 @@ pub fn evaluate(db: &CoreDb, registry: &BotRegistry, now_ms: i64) -> StorageResu
                     .flatten()
                     .map(|card| card.app_tier)
                     .unwrap_or_else(|| "C".into());
-                if !contract.autonomy_policy.eligible_tiers.iter().any(|t| t == &tier) {
+                let norm_card = normalize_tier_label(&tier);
+                if !contract
+                    .autonomy_policy
+                    .eligible_tiers
+                    .iter()
+                    .any(|t| normalize_tier_label(t) == norm_card)
+                {
                     continue;
                 }
             }
@@ -149,6 +155,15 @@ pub fn resolve_writer_permission(
         Ok(true) => PermissionMode::Auto,
         _ => PermissionMode::Ask,
     }
+}
+
+fn normalize_tier_label(raw: &str) -> String {
+    let trimmed = raw.trim().to_ascii_uppercase();
+    trimmed
+        .strip_prefix("TIER_")
+        .or_else(|| trimmed.strip_prefix("TIER-"))
+        .unwrap_or(&trimmed)
+        .to_string()
 }
 
 fn legacy_permission(bot: Option<&orca_context::BotDefinition>) -> PermissionMode {

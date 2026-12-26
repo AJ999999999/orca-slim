@@ -205,7 +205,7 @@ pub fn consolidate_harvested_signals(
             .cloned()
             .unwrap_or_else(|| first.project_id.clone());
 
-        // Handle Workflow clusters -> Skill Proposal drafts
+        // Handle Workflow clusters -> Richer Skill Proposal drafts (enriched with project scar-tissue pitfalls)
         if first.kind == "workflow" {
             let meta: Value = serde_json::from_str(&first.metadata_json).unwrap_or(Value::Null);
             let wf_sig = meta
@@ -216,6 +216,29 @@ pub fn consolidate_harvested_signals(
                 let skill_id = project_slug(&format!("{proj_display}-{wf_sig}"));
                 let proposal_dir = ledger_dir.join("proposals").join("skills").join(&skill_id);
                 let proposal_file = proposal_dir.join("SKILL.md");
+
+                // Pull verified project scar-tissue pitfalls into the drafted skill
+                let proj_slug = project_slug(&proj_display);
+                let pitfalls: Vec<String> = core_db
+                    .list_knowledge_entries(Some("app"), Some(&proj_slug), Some("active"), 8)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .take(4)
+                    .map(|e| {
+                        let q = e
+                            .material_facts
+                            .first()
+                            .map(|f| format!(" (evidence: \"{}\")", one_line(&f.quote, 90)))
+                            .unwrap_or_default();
+                        format!("- {}{q}", one_line(&e.title, 140))
+                    })
+                    .collect();
+                let pitfalls_block = if pitfalls.is_empty() {
+                    "- Stop and re-check tool arguments immediately if the same command fails twice.\n".to_string()
+                } else {
+                    format!("{}\n", pitfalls.join("\n"))
+                };
+
                 let skill_md = format!(
                     "---\n\
 name: {skill_id}\n\
@@ -227,10 +250,13 @@ failure_boundary: Verify every artifact path on disk before claiming completion;
 > Auto-drafted from {seen_sessions} real sessions (`{}`). Review and click **Activate to Copilot** to install into `~/.copilot/skills/{skill_id}/SKILL.md`.\n\n\
 ## Observed Pattern\n\
 - {}\n\n\
-## Checklist\n\
+## Known Pitfalls & Verified Fixes ({proj_display})\n\
+{pitfalls_block}\n\
+## Execution & Verification Checklist\n\
 1. Declare target output file path(s) upfront before spawning subagents or long loops.\n\
-2. Verify modified artifacts exist on disk with non-zero size after final edit.\n\
-3. Summarize exact file paths and verification output on completion.\n",
+2. Checkpoint intermediate outputs to disk so rate limits or stalls never lose progress.\n\
+3. Verify modified artifacts exist on disk with non-zero byte size after final edit.\n\
+4. Summarize exact file paths and verification output on completion.\n",
                     first.evidence_ref,
                     one_line(&first.quote, 220)
                 );

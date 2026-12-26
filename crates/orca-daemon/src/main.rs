@@ -173,6 +173,8 @@ async fn main() -> Result<()> {
 
     // Start low-priority incremental harvester across ~/.copilot/session-state & journal_events.
     trajectory_harvester::spawn_harvester_loop(Arc::clone(&state));
+    // Start daily evidence-gated memory lifecycle GC (stale/falsified/expired auto-retirement).
+    memory_lifecycle::spawn_lifecycle_gc_loop(Arc::clone(&state));
 
     let res = server::run_rpc_server(Arc::clone(&state)).await;
     state.acp_pool.shutdown().await;

@@ -2390,9 +2390,17 @@ async fn dispatch_inner(
                 Ok(json!({ "closed": was_live, "deleted": deleted }))
             } else {
                 if let Ok(Some(mut rec)) = state.core_db.get_agent_session(&session_id) {
+                    let now_ms = Utc::now().timestamp_millis();
                     rec.status = "closed".into();
-                    rec.updated_at = Utc::now().timestamp_millis();
+                    rec.updated_at = now_ms;
                     let _ = state.core_db.upsert_agent_session(&rec);
+                    let _ = crate::memory_lifecycle::attribute_session_outcomes(
+                        &state.core_db,
+                        &session_id,
+                        &rec.project_id,
+                        false,
+                        now_ms,
+                    );
                 }
                 let harvest_state = Arc::clone(state);
                 tokio::spawn(async move {
@@ -2479,6 +2487,15 @@ async fn dispatch_inner(
                     {
                         continue;
                     }
+                    let _ = state.core_db.record_knowledge_event(
+                        &entry.id,
+                        None,
+                        None,
+                        "used",
+                        Some("mcp_search"),
+                        slug_filter.as_deref(),
+                        now_ms,
+                    );
                     results.push(json!({
                         "id": entry.id,
                         "scope": entry.scope,
@@ -2569,6 +2586,43 @@ async fn dispatch_inner(
             .map_err(|e| (-32000, e))?;
             Ok(serde_json::to_value(receipt).map_err(internal)?)
         }
+        "memory.lifecycle_run" => {
+            let now_ms = Utc::now().timestamp_millis();
+            let st = Arc::clone(state);
+            let report = tokio::task::spawn_blocking(move || {
+                crate::memory_lifecycle::evaluate_and_sync_fts(&st.core_db, &st.index_db, now_ms)
+            })
+            .await
+            .map_err(internal)?
+            .map_err(internal)?;
+            Ok(serde_json::to_value(report).map_err(internal)?)
+        }
+        "memory.graduate" => {
+            let knowledge_id = req_str(&params, "knowledge_id")?;
+            let rule_ref = params
+                .get("rule_ref")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned);
+            let now_ms = Utc::now().timestamp_millis();
+            let st = Arc::clone(state);
+            let (entry, rule_path) = tokio::task::spawn_blocking(move || {
+                crate::memory_lifecycle::graduate_entry_to_rule(
+                    &st.core_db,
+                    &st.index_db,
+                    &st.ledger_dir,
+                    &knowledge_id,
+                    rule_ref.as_deref(),
+                    now_ms,
+                )
+            })
+            .await
+            .map_err(internal)?
+            .map_err(|e| (-32000, e))?;
+            Ok(json!({
+                "entry": entry,
+                "rule_path": rule_path,
+            }))
+        }
         "memory.pulse" => {
             let project_id = params.get("project_id").and_then(Value::as_str);
             let project_name = params.get("project_name").and_then(Value::as_str);
@@ -2655,6 +2709,20 @@ async fn dispatch_inner(
                     })
                 })
                 .collect();
+            let graduation_candidates: Vec<Value> =
+                crate::memory_lifecycle::list_graduation_candidates(&state.core_db)
+                    .into_iter()
+                    .filter(|e| in_scope(e))
+                    .take(6)
+                    .map(|e| {
+                        json!({
+                            "id": e.id,
+                            "title": e.title,
+                            "helped_count": e.helped_count,
+                            "used_count": e.used_count,
+                        })
+                    })
+                    .collect();
             let vault_stats = state.index_db.vault_stats().unwrap_or_default();
             let copilot_mcp_synced = crate::copilot_brain::is_orca_memory_mcp_synced();
 
@@ -2665,6 +2733,7 @@ async fn dispatch_inner(
                 "pinned_count": pinned_count,
                 "pending_candidates": pending_candidates,
                 "pending_skills": pending_skills,
+                "graduation_candidates": graduation_candidates,
                 "copilot_mcp_synced": copilot_mcp_synced,
                 "vault_stats": vault_stats,
                 "ledger_dir": state.ledger_dir.display().to_string(),
