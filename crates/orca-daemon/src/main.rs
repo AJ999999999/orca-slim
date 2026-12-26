@@ -16,9 +16,11 @@ mod scheduler_loop;
 mod server;
 mod solver;
 mod stc;
+mod trajectory_harvester;
 mod watchers;
 mod work_engine;
 mod work_executor;
+mod working_state;
 
 use anyhow::Result;
 use clap::Parser;
@@ -84,6 +86,9 @@ async fn main() -> Result<()> {
     )
     .into_bytes();
     let ledger_dir = ledger::resolve_ledger_dir();
+    if let Err(err) = ledger::ensure_ledger_bootstrapped(&ledger_dir) {
+        tracing::warn!("ledger bootstrap skipped for {}: {err}", ledger_dir.display());
+    }
 
     let state = Arc::new(DaemonState {
         endpoint,
@@ -163,6 +168,9 @@ async fn main() -> Result<()> {
         index_db_path,
         Arc::clone(&state.self_writes),
     );
+
+    // Start low-priority incremental harvester across ~/.copilot/session-state & journal_events.
+    trajectory_harvester::spawn_harvester_loop(Arc::clone(&state));
 
     let res = server::run_rpc_server(Arc::clone(&state)).await;
     state.acp_pool.shutdown().await;

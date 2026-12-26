@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react'
-import { BookOpen, Database, Loader2, Search, Sparkles } from 'lucide-react'
+import { BookOpen, Database, Loader2, RefreshCw, Search, Sparkles } from 'lucide-react'
 import { useVaultStore } from '../stores/vaultStore'
-import type { InsightRecord } from '../rpc'
+import { memoryHarvest, type HarvestReport, type InsightRecord } from '../rpc'
 
 interface Props {
   activeProjectId: string | null
@@ -38,8 +38,27 @@ export function VaultInsightsPanel({ activeProjectId }: Props) {
   const [scoped, setScoped] = useState(true)
   const [note, setNote] = useState('')
   const [kindFilter, setKindFilter] = useState<InsightRecord['kind'] | 'all'>('all')
+  const [harvesting, setHarvesting] = useState(false)
+  const [harvestSummary, setHarvestSummary] = useState<string | null>(null)
 
   const projectFilter = scoped ? activeProjectId : null
+
+  const runHarvest = async () => {
+    setHarvesting(true)
+    setHarvestSummary(null)
+    try {
+      const rep: HarvestReport = await memoryHarvest()
+      setHarvestSummary(
+        `${rep.vault_stats.sessions} sessions · ${rep.vault_stats.messages} msgs · ${rep.vault_stats.signals} signals`,
+      )
+      void queryInsights(query, projectFilter)
+      if (query.trim()) {
+        void searchVault(query, projectFilter, null)
+      }
+    } finally {
+      setHarvesting(false)
+    }
+  }
 
   useEffect(() => {
     if (activeProjectId) {
@@ -67,11 +86,24 @@ export function VaultInsightsPanel({ activeProjectId }: Props) {
             <Database size={13} />
             AI Vault FTS5 Search
           </span>
-          {totalInSnapshot > 0 && (
-            <span className="badge badge-muted">
-              {hits.length} / {totalInSnapshot}
-            </span>
-          )}
+          <span className="row-tight">
+            {harvestSummary && <span className="badge badge-muted mono">{harvestSummary}</span>}
+            {totalInSnapshot > 0 && (
+              <span className="badge badge-muted">
+                {hits.length} / {totalInSnapshot}
+              </span>
+            )}
+            <button
+              type="button"
+              className="secondary"
+              disabled={harvesting}
+              onClick={() => void runHarvest()}
+              title="Index all Copilot CLI & Orca sessions into Vault FTS5 and refresh STATE.md"
+            >
+              {harvesting ? <Loader2 size={12} className="spin" /> : <RefreshCw size={12} />}
+              <span>Harvest</span>
+            </button>
+          </span>
         </div>
 
         <form

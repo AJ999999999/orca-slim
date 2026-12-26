@@ -42,14 +42,48 @@ pub fn resolve_ledger_dir() -> PathBuf {
             return PathBuf::from(dir);
         }
     }
-    if cfg!(windows) {
+    let legacy = if cfg!(windows) {
         PathBuf::from("C:/WorkSpace/wiki/ledger")
     } else {
         std::env::var_os("HOME")
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("."))
             .join("wiki/ledger")
+    };
+    if legacy.is_dir() {
+        return legacy;
     }
+    crate::work_engine::resolve_data_root().join("memory")
+}
+
+/// Ensures the local human-owned memory ledger directory and standard subdirectories exist
+/// without overwriting any existing Markdown files. Returns `true` if newly initialized.
+pub fn ensure_ledger_bootstrapped(ledger_dir: &Path) -> Result<bool, String> {
+    let newly_created = !ledger_dir.is_dir();
+    for rel in ["", "decisions", "stacks", "apps", "projects", "proposals/skills"] {
+        let dir = if rel.is_empty() {
+            ledger_dir.to_path_buf()
+        } else {
+            ledger_dir.join(rel)
+        };
+        std::fs::create_dir_all(&dir)
+            .map_err(|e| format!("create ledger dir {} failed: {e}", dir.display()))?;
+    }
+    let lessons = ledger_dir.join("lessons.md");
+    if !lessons.exists() {
+        write_atomic(
+            &lessons,
+            "# Lessons\n\n<!-- Durable lessons, scar tissue, and pinned invariants. Format: - <rule> (seen: N, last: YYYY-MM-DD, verified: <ref>) -->\n",
+        )?;
+    }
+    let proposals = ledger_dir.join("proposals.md");
+    if !proposals.exists() {
+        write_atomic(
+            &proposals,
+            "# Proposals\n\n<!-- Staged STC & experience-harvester candidates awaiting review. -->\n",
+        )?;
+    }
+    Ok(newly_created)
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {

@@ -1045,6 +1045,46 @@ export function joinPath(base: string, ...segments: string[]): string {
   return out
 }
 
+export interface VaultStats {
+  sessions: number
+  messages: number
+  signals: number
+  unconsolidated_signals: number
+  insights: number
+}
+
+export interface HarvestReport {
+  sessions_scanned: number
+  sessions_skipped_unchanged: number
+  sessions_skipped_noise: number
+  vault_messages_indexed: number
+  signals_extracted: number
+  skill_events_recorded: number
+  state_cards_updated: number
+  ledger_dir: string
+  vault_stats: VaultStats
+}
+
+export interface ProjectWorkingStateResponse {
+  project_slug: string
+  state_md: string | null
+  state_card: Record<string, unknown> | null
+  active_knowledge_count: number
+  vault_stats: VaultStats
+  ledger_dir: string
+}
+
+export function memoryHarvest(): Promise<HarvestReport> {
+  return daemonRpc<HarvestReport>('memory.harvest', {})
+}
+
+export function memoryStateGet(params: {
+  project_id?: string | null
+  project_name?: string | null
+}): Promise<ProjectWorkingStateResponse> {
+  return daemonRpc<ProjectWorkingStateResponse>('memory.state_get', params)
+}
+
 export function toRepoRelativePath(repoRoot: string, fullPath: string): string {
   const normRoot = repoRoot.replace(/[\\/]+$/, '').replace(/\\/g, '/')
   const normFull = fullPath.replace(/\\/g, '/')

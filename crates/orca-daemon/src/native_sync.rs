@@ -678,7 +678,34 @@ fn truncate_json_value(val: &Value, max_bytes: usize) -> Value {
     Value::String(truncate_str(&serialized, max_bytes))
 }
 
-fn strip_orca_kernel_prefix(content: &str) -> String {
+pub(crate) const ORCA_TURN_MEMORY_START: &str = "\n\n<!-- orca-memory-context:start -->\n";
+pub(crate) const ORCA_TURN_MEMORY_END: &str = "\n<!-- orca-memory-context:end -->";
+
+fn strip_turn_memory_envelope(content: &str) -> String {
+    let mut s = content.to_string();
+    while let Some(start) = s.find("<!-- orca-memory-context:start -->") {
+        if let Some(end_rel) = s[start..].find("<!-- orca-memory-context:end -->") {
+            let end = start + end_rel + "<!-- orca-memory-context:end -->".len();
+            let prefix = s[..start].trim_end();
+            let suffix = s[end..].trim_start();
+            s = if suffix.is_empty() {
+                prefix.to_string()
+            } else if prefix.is_empty() {
+                suffix.to_string()
+            } else {
+                format!("{prefix}\n{suffix}")
+            };
+        } else {
+            s = s[..start].trim_end().to_string();
+            break;
+        }
+    }
+    s
+}
+
+pub(crate) fn strip_orca_kernel_prefix(content: &str) -> String {
+    let without_mem = strip_turn_memory_envelope(content);
+    let content = without_mem.as_str();
     if !content.starts_with("## Orca Workspace Context") {
         return content.to_string();
     }

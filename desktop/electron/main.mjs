@@ -86,6 +86,14 @@ function spawnDaemonProcess() {
     if (!env.ORCA_CONFIG_ROOT && fs.existsSync(configRoot)) env.ORCA_CONFIG_ROOT = configRoot
     const evalsRoot = path.join(configRoot, 'evals')
     if (!env.ORCA_EVALS_ROOT && fs.existsSync(evalsRoot)) env.ORCA_EVALS_ROOT = evalsRoot
+  } else {
+    const repoRoot = path.resolve(__dirname, '../..')
+    if (!env.ORCA_CONFIG_ROOT && fs.existsSync(path.join(repoRoot, 'bots'))) {
+      env.ORCA_CONFIG_ROOT = repoRoot
+    }
+    if (!env.ORCA_EVALS_ROOT && fs.existsSync(path.join(repoRoot, 'evals'))) {
+      env.ORCA_EVALS_ROOT = path.join(repoRoot, 'evals')
+    }
   }
   daemonProc = spawn(findDaemonBinary(), args, { stdio: 'ignore', windowsHide: true, env })
   daemonProc.once('exit', () => { daemonProc = null })

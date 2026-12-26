@@ -64,6 +64,8 @@ pub async fn run_compaction_tick(state: &Arc<DaemonState>, now_ms: i64) {
         emit_compaction_state(state, &session_id, rec.context_epoch, "running", None);
 
         let maybe_acp = state.active_sessions.lock().await.get(&session_id).cloned();
+        let preserve_instr =
+            crate::working_state::build_compaction_preserve_instructions(state, &session_id);
         let phase = match maybe_acp {
             None => {
                 rec.compaction_deadline_at = None;
@@ -71,7 +73,7 @@ pub async fn run_compaction_tick(state: &Arc<DaemonState>, now_ms: i64) {
                 let _ = state.core_db.upsert_agent_session(&rec);
                 "skipped"
             }
-            Some(acp) => match acp.compact(None).await {
+            Some(acp) => match acp.compact(preserve_instr.as_deref()).await {
                 Ok(_) => {
                     rec.context_epoch += 1;
                     rec.compaction_deadline_at = None;

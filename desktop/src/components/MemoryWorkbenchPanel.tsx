@@ -19,6 +19,7 @@ import {
   knowledgeRetire,
   ledgerExportPhase1,
   ledgerSync,
+  memoryHarvest,
   watchdogListRuns,
 } from '../rpc'
 import { useAmbientStore } from '../stores/ambientStore'
@@ -204,6 +205,24 @@ export function MemoryWorkbenchPanel({ section = 'rules' }: Props) {
     }
   }
 
+  const harvestSessions = async () => {
+    setBusy(true)
+    setError(null)
+    setNotice(null)
+    try {
+      const report = await memoryHarvest()
+      setNotice(
+        `Harvested ${report.sessions_scanned} sessions (+${report.vault_messages_indexed} Vault msgs, +${report.signals_extracted} signals, ${report.state_cards_updated} STATE.md updated; total ${report.vault_stats.messages} indexed)`,
+      )
+      await refresh()
+      void useAmbientStore.getState().refreshLightCounts()
+    } catch (err) {
+      setError(errText(err))
+    } finally {
+      setBusy(false)
+    }
+  }
+
   const exportPhase1 = async () => {
     setBusy(true)
     setError(null)
@@ -254,6 +273,15 @@ export function MemoryWorkbenchPanel({ section = 'rules' }: Props) {
               <span className="badge badge-muted mono">{filteredEntries.length}</span>
             </div>
             <div className="row-tight">
+              <button
+                type="button"
+                className="secondary"
+                onClick={() => void harvestSessions()}
+                disabled={busy}
+                title="Incrementally index Copilot CLI & Orca sessions into Vault FTS5, signals, and STATE.md"
+              >
+                Harvest sessions
+              </button>
               <button type="button" className="secondary" onClick={() => void syncLedger()} disabled={busy}>
                 Sync ledger
               </button>
@@ -309,6 +337,15 @@ export function MemoryWorkbenchPanel({ section = 'rules' }: Props) {
               <span className="badge badge-muted mono">{runs.length} runs</span>
             </div>
             <div className="row-tight">
+              <button
+                type="button"
+                className="secondary"
+                onClick={() => void harvestSessions()}
+                disabled={busy}
+                title="Incrementally index Copilot CLI & Orca sessions into Vault FTS5, signals, and STATE.md"
+              >
+                Harvest sessions
+              </button>
               <button type="button" className="secondary" onClick={() => void syncLedger()} disabled={busy}>
                 Sync ledger
               </button>

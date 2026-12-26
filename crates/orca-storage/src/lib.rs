@@ -19,7 +19,8 @@ pub use governance::{
     WaiverRecord, WatchdogRunRecord, WorkdayBriefingRecord, DEFAULT_WAIVER_TTL_MS,
 };
 pub use index_db::{
-    IndexDb, InsightRecord, KnowledgeFtsHit, SkillFtsHit, SynapticTagRecord, VaultHit, VaultPage,
+    HarvestedSignalRecord, HarvesterCheckpoint, IndexDb, InsightRecord, KnowledgeFtsHit,
+    PendingVaultMessage, SkillFtsHit, SynapticTagRecord, VaultHit, VaultPage, VaultStats,
     SYNAPTIC_TAG_TTL_MS,
 };
 pub use skills::{SkillHealthAlert, SkillRecord, UpsertSkillInput};

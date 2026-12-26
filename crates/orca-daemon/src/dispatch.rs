@@ -361,6 +361,34 @@ async fn build_interactive_launch_options(
             body: skill_idx.rendered,
         });
     }
+    // SessionStable: inject pinned/trusted_kernel invariants (budget-capped <= 1.6 KB)
+    let now_ms = Utc::now().timestamp_millis();
+    if let Some(pinned_body) = build_interactive_pinned_invariants(state, project, now_ms) {
+        blocks.push(PromptBlock {
+            id: "memory.pinned".into(),
+            label: "Pinned Workspace Invariants".into(),
+            trust: TrustLevel::TrustedKernel,
+            cache_tier: CacheTier::SessionStable,
+            max_bytes: Some(1_600),
+            body: pinned_body,
+        });
+    }
+    // SessionStable: inject active project Working State capsule (STATE.md, <= 1.4 KB)
+    if let Some(state_capsule) = crate::working_state::read_project_state_capsule(
+        &state.ledger_dir,
+        &project.name,
+        Some(&project.id),
+        &state.core_db,
+    ) {
+        blocks.push(PromptBlock {
+            id: "memory.working_state".into(),
+            label: "Active Project Working State (STATE.md)".into(),
+            trust: TrustLevel::UntrustedTranscript,
+            cache_tier: CacheTier::SessionStable,
+            max_bytes: Some(crate::working_state::STATE_CAPSULE_MAX_BYTES),
+            body: state_capsule,
+        });
+    }
     let instructions_text = compile_prompt_ir(&blocks);
     let mcp_servers = resolve_mcp_servers_for_project(state, &project.id, None).await;
 
@@ -1395,8 +1423,25 @@ async fn dispatch_inner(
                 None
             };
 
+            let wire_prompt = if let Ok(Some(project)) = state.core_db.get_project(&rec.project_id) {
+                let now_ms = Utc::now().timestamp_millis();
+                if let Some(suffix) = build_interactive_turn_memory_suffix(
+                    state,
+                    &project,
+                    &session_id,
+                    &text,
+                    now_ms,
+                ) {
+                    format!("{text}{suffix}")
+                } else {
+                    text.clone()
+                }
+            } else {
+                text.clone()
+            };
+
             let result = acp
-                .prompt_with_images(&text, &images)
+                .prompt_with_images(&wire_prompt, &images)
                 .await
                 .map_err(internal)?;
 
@@ -1646,9 +1691,16 @@ async fn dispatch_inner(
 
             emit_compaction_state(state, &session_id, rec.context_epoch, "running", None);
 
+            let preserve_fallback = if instructions.is_none() {
+                crate::working_state::build_compaction_preserve_instructions(state, &session_id)
+            } else {
+                None
+            };
+            let effective_instructions = instructions.or(preserve_fallback.as_deref());
+
             let acp_result =
                 if let Some(acp) = state.active_sessions.lock().await.get(&session_id).cloned() {
-                    Some(acp.compact(instructions).await.map_err(internal)?)
+                    Some(acp.compact(effective_instructions).await.map_err(internal)?)
                 } else {
                     None
                 };
@@ -2334,6 +2386,13 @@ async fn dispatch_inner(
                     rec.updated_at = Utc::now().timestamp_millis();
                     let _ = state.core_db.upsert_agent_session(&rec);
                 }
+                let harvest_state = Arc::clone(state);
+                tokio::spawn(async move {
+                    let _ = tokio::task::spawn_blocking(move || {
+                        let _ = crate::trajectory_harvester::harvest_all_sessions(&harvest_state);
+                    })
+                    .await;
+                });
                 Ok(json!({ "closed": was_live, "deleted": false }))
             }
         }
@@ -2354,6 +2413,63 @@ async fn dispatch_inner(
                 .delete_agent_session(&session_id)
                 .map_err(internal)?;
             Ok(json!({ "deleted": deleted }))
+        }
+        "memory.harvest" => {
+            let harvest_state = Arc::clone(state);
+            let report = tokio::task::spawn_blocking(move || {
+                crate::trajectory_harvester::harvest_all_sessions(&harvest_state)
+            })
+            .await
+            .map_err(internal)?;
+            Ok(serde_json::to_value(report).map_err(internal)?)
+        }
+        "memory.state_get" => {
+            let project_id = params.get("project_id").and_then(Value::as_str);
+            let project_name = params.get("project_name").and_then(Value::as_str);
+            let resolved_proj = match project_id {
+                Some(pid) => state.core_db.get_project(pid).map_err(internal)?,
+                None => None,
+            };
+            let name = resolved_proj
+                .as_ref()
+                .map(|p| p.name.as_str())
+                .or(project_name)
+                .unwrap_or("workspace");
+            let pid = resolved_proj.as_ref().map(|p| p.id.as_str()).or(project_id);
+            let slug = crate::working_state::project_slug(name);
+            let state_md = crate::working_state::read_project_state_capsule(
+                &state.ledger_dir,
+                name,
+                pid,
+                &state.core_db,
+            );
+            let state_card = match pid {
+                Some(id) => state.core_db.get_project_state_card(id).ok().flatten(),
+                None => None,
+            };
+            let active_knowledge_count = state
+                .core_db
+                .list_knowledge_entries(None, None, Some("active"), 500)
+                .map(|rows| {
+                    rows.into_iter()
+                        .filter(|e| {
+                            e.scope == "global"
+                                || e.scope_id
+                                    .as_deref()
+                                    .is_some_and(|sid| sid.eq_ignore_ascii_case(name) || pid == Some(sid))
+                        })
+                        .count()
+                })
+                .unwrap_or(0);
+            let vault_stats = state.index_db.vault_stats().unwrap_or_default();
+            Ok(json!({
+                "project_slug": slug,
+                "state_md": state_md,
+                "state_card": state_card,
+                "active_knowledge_count": active_knowledge_count,
+                "vault_stats": vault_stats,
+                "ledger_dir": state.ledger_dir.display().to_string(),
+            }))
         }
         "context.compile_handoff" => {
             let pkt: StructuredHandoffPacket =
@@ -2442,6 +2558,133 @@ fn req_str(params: &Value, key: &str) -> Result<String, (i32, String)> {
         .and_then(Value::as_str)
         .map(ToOwned::to_owned)
         .ok_or_else(|| (-32602, format!("missing required string parameter: {key}")))
+}
+
+fn interactive_entry_in_scope(
+    scope: &str,
+    scope_id: Option<&str>,
+    project: &ProjectRecord,
+) -> bool {
+    match scope {
+        "global" => true,
+        "app" => scope_id.is_some_and(|sid| {
+            sid.eq_ignore_ascii_case(&project.id)
+                || sid.eq_ignore_ascii_case(&project.name)
+                || sid.eq_ignore_ascii_case(&crate::working_state::project_slug(&project.name))
+        }),
+        _ => false,
+    }
+}
+
+fn build_interactive_pinned_invariants(
+    state: &DaemonState,
+    project: &ProjectRecord,
+    now_ms: i64,
+) -> Option<String> {
+    let entries = state
+        .core_db
+        .list_knowledge_entries(None, None, Some("active"), 100)
+        .ok()?;
+    let mut lines = Vec::new();
+    let mut total_bytes = 0usize;
+    for entry in entries {
+        if entry.trust_tier != "trusted_kernel" {
+            continue;
+        }
+        if entry.expires_at.is_some_and(|exp| exp <= now_ms) {
+            continue;
+        }
+        if !interactive_entry_in_scope(&entry.scope, entry.scope_id.as_deref(), project) {
+            continue;
+        }
+        let line = crate::work_executor::render_knowledge_entry_line(&entry);
+        if total_bytes + line.len() > 1_500 && !lines.is_empty() {
+            break;
+        }
+        total_bytes += line.len() + 1;
+        lines.push(line);
+        if lines.len() >= 6 {
+            break;
+        }
+    }
+    if lines.is_empty() {
+        None
+    } else {
+        Some(lines.join("\n"))
+    }
+}
+
+/// Retrieves Top-3 relevant skeleton knowledge entries for the current interactive Chat prompt
+/// as a TurnDelta suffix (preserving prompt-cache prefix stability on all earlier turns).
+fn build_interactive_turn_memory_suffix(
+    state: &DaemonState,
+    project: &ProjectRecord,
+    session_id: &str,
+    user_prompt: &str,
+    now_ms: i64,
+) -> Option<String> {
+    if user_prompt.trim().len() < 4 {
+        return None;
+    }
+    let query = format!("{} {}", user_prompt, project.name);
+    let context = format!(
+        "{} app_id={} project={}",
+        query, project.id, project.name
+    );
+    let hits = state
+        .index_db
+        .search_knowledge_fts_terms(&query, true, 12)
+        .ok()?;
+    let mut lines = Vec::new();
+    let mut total_bytes = 0usize;
+    for hit in hits {
+        if lines.len() >= 3 {
+            break;
+        }
+        if !interactive_entry_in_scope(&hit.scope, hit.scope_id.as_deref(), project) {
+            continue;
+        }
+        let Ok(Some(entry)) = state.core_db.get_knowledge_entry(&hit.id) else {
+            continue;
+        };
+        if entry.status != "active" || entry.trust_tier == "trusted_kernel" {
+            continue;
+        }
+        if entry.expires_at.is_some_and(|exp| exp <= now_ms) {
+            continue;
+        }
+        if entry
+            .narrowing_clauses
+            .iter()
+            .any(|clause| clause.matches_context(&context))
+        {
+            continue;
+        }
+        let line = crate::work_executor::render_knowledge_entry_line(&entry);
+        if total_bytes + line.len() > 1_150 && !lines.is_empty() {
+            break;
+        }
+        total_bytes += line.len() + 1;
+        lines.push(line);
+        let _ = state.core_db.record_knowledge_event(
+            &entry.id,
+            None,
+            Some(session_id),
+            "impressed",
+            None,
+            Some(&project.id),
+            now_ms,
+        );
+    }
+    if lines.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "{}[Relevant Project Memory — Advisory]\n{}{}",
+        crate::native_sync::ORCA_TURN_MEMORY_START,
+        lines.join("\n"),
+        crate::native_sync::ORCA_TURN_MEMORY_END,
+    ))
 }
 
 fn internal(err: impl std::fmt::Display) -> (i32, String) {

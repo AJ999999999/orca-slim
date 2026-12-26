@@ -53,6 +53,11 @@ pub fn resolve_config_root() -> PathBuf {
         if cwd.join("bots").is_dir() {
             return cwd;
         }
+        if let Some(parent) = cwd.parent() {
+            if parent.join("bots").is_dir() {
+                return parent.to_path_buf();
+            }
+        }
     }
     data
 }

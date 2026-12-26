@@ -146,6 +146,14 @@ pub fn record_workflow_signature(
     Some(tag)
 }
 
+pub(crate) fn maybe_promote_synaptic_tag(
+    state: &Arc<DaemonState>,
+    tag: &SynapticTagRecord,
+    now_ms: i64,
+) {
+    maybe_promote_tag(state, tag, now_ms);
+}
+
 fn maybe_promote_tag(state: &Arc<DaemonState>, tag: &SynapticTagRecord, now_ms: i64) {
     if tag.promoted_at.is_some() {
         return;
@@ -154,7 +162,9 @@ fn maybe_promote_tag(state: &Arc<DaemonState>, tag: &SynapticTagRecord, now_ms: 
         return;
     };
     if !state.ledger_dir.is_dir() {
-        return;
+        if crate::ledger::ensure_ledger_bootstrapped(&state.ledger_dir).is_err() {
+            return;
+        }
     }
     let line = format!(
         "[stc:{}] {} (gate: {}, seen: {}, app: {})",

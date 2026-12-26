@@ -93,6 +93,31 @@ CREATE TABLE IF NOT EXISTS ephemeral_cache (
   expires_at INTEGER NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS harvester_checkpoints (
+  source_key TEXT PRIMARY KEY,
+  byte_offset INTEGER NOT NULL DEFAULT 0,
+  messages_indexed INTEGER NOT NULL DEFAULT 0,
+  signals_found INTEGER NOT NULL DEFAULT 0,
+  updated_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS harvested_signals (
+  id TEXT PRIMARY KEY,
+  source_session_id TEXT NOT NULL,
+  project_id TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  summary TEXT NOT NULL,
+  quote TEXT NOT NULL,
+  evidence_ref TEXT NOT NULL,
+  metadata_json TEXT NOT NULL DEFAULT '{}',
+  consolidated_at INTEGER,
+  created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_harvested_signals_project
+  ON harvested_signals(project_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_harvested_signals_unconsolidated
+  ON harvested_signals(consolidated_at, created_at DESC);
+
 CREATE TABLE IF NOT EXISTS knowledge_index (
   id TEXT PRIMARY KEY,
   scope TEXT NOT NULL,
@@ -192,6 +217,45 @@ pub struct KnowledgeFtsHit {
     pub title: String,
     pub body: String,
     pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HarvesterCheckpoint {
+    pub source_key: String,
+    pub byte_offset: u64,
+    pub messages_indexed: i64,
+    pub signals_found: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HarvestedSignalRecord {
+    pub id: String,
+    pub source_session_id: String,
+    pub project_id: String,
+    pub kind: String,
+    pub summary: String,
+    pub quote: String,
+    pub evidence_ref: String,
+    pub metadata_json: String,
+    pub consolidated_at: Option<i64>,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone)]
+pub struct PendingVaultMessage {
+    pub role: String,
+    pub content: String,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct VaultStats {
+    pub sessions: i64,
+    pub messages: i64,
+    pub signals: i64,
+    pub unconsolidated_signals: i64,
+    pub insights: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -384,6 +448,219 @@ impl IndexDb {
             }
         }
         Ok(())
+    }
+
+    pub fn batch_index_vault_messages(
+        &self,
+        session_id: &str,
+        project_id: &str,
+        worktree_id: &str,
+        agent_kind: &str,
+        title: Option<&str>,
+        messages: &[PendingVaultMessage],
+    ) -> StorageResult<usize> {
+        if messages.is_empty() {
+            return Ok(0);
+        }
+        let updated_at = messages
+            .iter()
+            .map(|m| m.created_at)
+            .max()
+            .unwrap_or(0);
+        let mut conn = self.conn.lock().expect("index db lock poisoned");
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "INSERT INTO vault_sessions (session_id, project_id, worktree_id, agent_kind, title, project_rev, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, 1, ?6)
+             ON CONFLICT(session_id) DO UPDATE SET
+               project_id = excluded.project_id,
+               worktree_id = excluded.worktree_id,
+               title = COALESCE(excluded.title, vault_sessions.title),
+               project_rev = vault_sessions.project_rev + 1,
+               updated_at = MAX(vault_sessions.updated_at, excluded.updated_at)",
+            params![session_id, project_id, worktree_id, agent_kind, title, updated_at],
+        )?;
+        let mut inserted = 0usize;
+        {
+            let mut stmt = tx.prepare_cached(
+                "INSERT INTO vault_messages (session_id, project_id, role, content, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+            )?;
+            for msg in messages {
+                if msg.content.trim().is_empty() {
+                    continue;
+                }
+                stmt.execute(params![
+                    session_id,
+                    project_id,
+                    msg.role,
+                    msg.content,
+                    msg.created_at
+                ])?;
+                inserted += 1;
+            }
+        }
+        tx.commit()?;
+        Ok(inserted)
+    }
+
+    pub fn get_harvester_checkpoint(
+        &self,
+        source_key: &str,
+    ) -> StorageResult<Option<HarvesterCheckpoint>> {
+        let conn = self.conn.lock().expect("index db lock poisoned");
+        let row = conn
+            .query_row(
+                "SELECT source_key, byte_offset, messages_indexed, signals_found, updated_at
+                 FROM harvester_checkpoints WHERE source_key = ?1",
+                params![source_key],
+                |r| {
+                    Ok(HarvesterCheckpoint {
+                        source_key: r.get(0)?,
+                        byte_offset: r.get::<_, i64>(1)?.max(0) as u64,
+                        messages_indexed: r.get(2)?,
+                        signals_found: r.get(3)?,
+                        updated_at: r.get(4)?,
+                    })
+                },
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    pub fn upsert_harvester_checkpoint(
+        &self,
+        source_key: &str,
+        byte_offset: u64,
+        delta_messages: i64,
+        delta_signals: i64,
+        updated_at: i64,
+    ) -> StorageResult<()> {
+        let mut conn = self.conn.lock().expect("index db lock poisoned");
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "INSERT INTO harvester_checkpoints
+               (source_key, byte_offset, messages_indexed, signals_found, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(source_key) DO UPDATE SET
+               byte_offset = excluded.byte_offset,
+               messages_indexed = harvester_checkpoints.messages_indexed + excluded.messages_indexed,
+               signals_found = harvester_checkpoints.signals_found + excluded.signals_found,
+               updated_at = excluded.updated_at",
+            params![
+                source_key,
+                byte_offset as i64,
+                delta_messages,
+                delta_signals,
+                updated_at
+            ],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn insert_harvested_signals_batch(
+        &self,
+        signals: &[HarvestedSignalRecord],
+    ) -> StorageResult<usize> {
+        if signals.is_empty() {
+            return Ok(0);
+        }
+        let mut conn = self.conn.lock().expect("index db lock poisoned");
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut inserted = 0usize;
+        {
+            let mut stmt = tx.prepare_cached(
+                "INSERT OR IGNORE INTO harvested_signals
+                   (id, source_session_id, project_id, kind, summary, quote, evidence_ref, metadata_json, consolidated_at, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            )?;
+            for s in signals {
+                let n = stmt.execute(params![
+                    s.id,
+                    s.source_session_id,
+                    s.project_id,
+                    s.kind,
+                    s.summary,
+                    s.quote,
+                    s.evidence_ref,
+                    s.metadata_json,
+                    s.consolidated_at,
+                    s.created_at
+                ])?;
+                inserted += n;
+            }
+        }
+        tx.commit()?;
+        Ok(inserted)
+    }
+
+    pub fn list_harvested_signals(
+        &self,
+        project_id: Option<&str>,
+        unconsolidated_only: bool,
+        limit: usize,
+    ) -> StorageResult<Vec<HarvestedSignalRecord>> {
+        let conn = self.conn.lock().expect("index db lock poisoned");
+        let lim = limit.clamp(1, 500) as i64;
+        let mut sql = String::from(
+            "SELECT id, source_session_id, project_id, kind, summary, quote, evidence_ref, metadata_json, consolidated_at, created_at
+             FROM harvested_signals WHERE 1=1",
+        );
+        if project_id.is_some() {
+            sql.push_str(" AND project_id = ?1");
+        }
+        if unconsolidated_only {
+            sql.push_str(" AND consolidated_at IS NULL");
+        }
+        sql.push_str(" ORDER BY created_at DESC LIMIT ");
+        sql.push_str(&lim.to_string());
+        let mut stmt = conn.prepare(&sql)?;
+        let map_row = |r: &rusqlite::Row<'_>| {
+            Ok(HarvestedSignalRecord {
+                id: r.get(0)?,
+                source_session_id: r.get(1)?,
+                project_id: r.get(2)?,
+                kind: r.get(3)?,
+                summary: r.get(4)?,
+                quote: r.get(5)?,
+                evidence_ref: r.get(6)?,
+                metadata_json: r.get(7)?,
+                consolidated_at: r.get(8)?,
+                created_at: r.get(9)?,
+            })
+        };
+        let mut out = Vec::new();
+        if let Some(pid) = project_id {
+            for r in stmt.query_map(params![pid], map_row)? {
+                out.push(r?);
+            }
+        } else {
+            for r in stmt.query_map([], map_row)? {
+                out.push(r?);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn vault_stats(&self) -> StorageResult<VaultStats> {
+        let conn = self.conn.lock().expect("index db lock poisoned");
+        let sessions: i64 = conn.query_row("SELECT COUNT(*) FROM vault_sessions", [], |r| r.get(0))?;
+        let messages: i64 = conn.query_row("SELECT COUNT(*) FROM vault_messages", [], |r| r.get(0))?;
+        let signals: i64 = conn.query_row("SELECT COUNT(*) FROM harvested_signals", [], |r| r.get(0))?;
+        let unconsolidated_signals: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM harvested_signals WHERE consolidated_at IS NULL",
+            [],
+            |r| r.get(0),
+        )?;
+        let insights: i64 = conn.query_row("SELECT COUNT(*) FROM insights_decisions", [], |r| r.get(0))?;
+        Ok(VaultStats {
+            sessions,
+            messages,
+            signals,
+            unconsolidated_signals,
+            insights,
+        })
     }
 
     pub fn index_message(
