@@ -1,6 +1,6 @@
 # Orca Slim Evolution Plan v2 (Canonical Merged — Plan B: Ledger-First)
 
-> **Status:** Final Canonical Architecture & Rollout Plan  
+> **Status:** Historical Design Baseline (Dec 21, 2026) — Core runtime, dual-mode Copilot sync, 3-role org model, and the 3-phase Experience Compiler are now documented in [`ARCHITECTURE.md`](./ARCHITECTURE.md), [`EXPERIENCE-COMPILER.md`](./EXPERIENCE-COMPILER.md), and [`DUAL-MODE-COPILOT.md`](./DUAL-MODE-COPILOT.md).  
 > **Baseline:** `orca-slim` `main` at **`a05f39e`** (Phase 1 governance storage committed) + Phase 1.5 pack (`orca-copilot-phase15-pack-fixed.zip`, 20/20 tests green with `-W error`)  
 > **Supersedes:** `implementation_plan.md` (v1), English draft `implementation_plan_v2.md`, and Chinese draft `orca_slim_evolution_plan_v2_ledger_first.md`
 
