@@ -1835,6 +1835,152 @@
   flex-direction: column;
   gap: var(--space-1);
   font-size: var(--text-xs);
+  min-width: 0;
+}
+
+.v2-field-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+}
+
+.v2-expand-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  height: var(--control-h-xs);
+  padding-inline: var(--space-1-5);
+  border: var(--stroke-thin) solid var(--border);
+  border-radius: var(--radius-xs);
+  background: var(--secondary);
+  color: var(--muted-foreground);
+  font-size: var(--text-2xs);
+  cursor: pointer;
+}
+
+.v2-expand-btn:hover {
+  color: var(--foreground);
+}
+
+.v2-doc-textarea {
+  min-height: calc(var(--space-12) * 3);
+}
+
+.v2-multiselect {
+  position: relative;
+  min-width: 0;
+}
+
+.v2-multiselect-trigger {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  width: 100%;
+  height: var(--control-h-md);
+  padding-inline: var(--space-2-5);
+  border: var(--stroke-thin) solid var(--input);
+  border-radius: var(--radius-sm);
+  background: var(--background);
+  color: var(--foreground);
+  font-size: var(--text-xs);
+  text-align: left;
+  cursor: pointer;
+}
+
+.v2-multiselect-trigger:focus,
+.v2-multiselect-trigger[aria-expanded='true'] {
+  outline: var(--stroke-thick) solid var(--ring);
+  outline-offset: 0;
+}
+
+.v2-multiselect-summary {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+
+.v2-multiselect-placeholder {
+  color: var(--muted-foreground);
+}
+
+.v2-multiselect-menu {
+  position: absolute;
+  top: calc(100% + var(--space-1));
+  left: 0;
+  right: 0;
+  z-index: var(--z-modal);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  padding: var(--space-2);
+  background: var(--popover);
+  color: var(--popover-foreground);
+  border: var(--stroke-thin) solid var(--floating-border);
+  border-radius: var(--radius-md);
+  box-shadow: var(--shadow-md);
+}
+
+.v2-multiselect-search {
+  width: 100%;
+  flex-shrink: 0;
+}
+
+.v2-multiselect-list {
+  max-height: calc(var(--space-12) * 5);
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-0-5);
+}
+
+.v2-multiselect-group {
+  padding: var(--space-1) var(--space-2);
+  color: var(--muted-foreground);
+  font-size: var(--text-2xs);
+  font-weight: 600;
+  text-transform: uppercase;
+}
+
+.v2-multiselect-option {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-height: var(--control-h-sm);
+  padding: var(--space-1) var(--space-2);
+  border-radius: var(--radius-sm);
+  font-size: var(--text-xs);
+  cursor: pointer;
+}
+
+.v2-multiselect-option:hover {
+  background: var(--secondary);
+}
+
+.v2-multiselect-empty {
+  padding: var(--space-2);
+  color: var(--muted-foreground);
+  font-size: var(--text-xs);
+}
+
+.v2-doc-modal {
+  height: 82vh;
+  max-width: 900px;
+}
+
+.v2-doc-modal-body {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  padding: var(--space-3) var(--space-4);
+}
+
+.v2-doc-modal-textarea {
+  flex: 1;
+  min-height: 0;
+  font-size: var(--text-sm);
 }
 
 .v2-mobile-back {
