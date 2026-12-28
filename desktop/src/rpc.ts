@@ -1240,16 +1240,25 @@ export const v2DashboardGet = () =>
 export const v2FirstMateDispatch = (params: {
   prompt: string
   project_id: string
+  worktree_id?: string
   dispatch_mode: import('./types/v2').V2DispatchMode
   difficulty?: import('./types/v2').V2Difficulty
   model_override?: string
   campaign_id?: string
+  images?: Array<{ data: string; mime_type: string }>
 }) =>
   daemonRpc<{
     run: Record<string, unknown>
-    card: Record<string, unknown>
+    session_id?: string
+    worktree_id?: string
+    project_id?: string
+    project_name?: string
     route: Record<string, unknown>
+    status?: string
   }>('v2.first_mate.dispatch', params)
+
+export const v2RunsList = (params: { campaign_id?: string; project_id?: string } = {}) =>
+  daemonRpc<{ runs: Record<string, unknown>[] }>('v2.runs.list', params)
 
 export const v2CardsList = (params: { folder?: string; flagged_only?: boolean } = {}) =>
   daemonRpc<{ cards: Record<string, unknown>[] }>('v2.cards.list', params)

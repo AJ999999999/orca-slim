@@ -11,7 +11,6 @@ import {
   TerminalSquare,
   X,
 } from 'lucide-react'
-import { useLayoutStore } from '../../stores/layoutStore'
 import { isApproveBlocked, useV2Store } from '../../stores/v2Store'
 import type { V2CardRecord, V2DetailTab } from '../../types/v2'
 
@@ -33,7 +32,7 @@ export function ProofCardView({ card, onMobileBack }: Props) {
   const setDetailTab = useV2Store((s) => s.setDetailTab)
   const performCardAction = useV2Store((s) => s.performCardAction)
   const replyToCard = useV2Store((s) => s.replyToCard)
-  const setActiveWorkspace = useLayoutStore((s) => s.setActiveWorkspace)
+  const openSessionInLiveChat = useV2Store((s) => s.openSessionInLiveChat)
 
   const [replyDraft, setReplyDraft] = useState('')
   const [rawTraceOpen, setRawTraceOpen] = useState(false)
@@ -248,6 +247,8 @@ export function ProofCardView({ card, onMobileBack }: Props) {
                 srcDoc={card.review_html}
                 style={{ width: '100%', minHeight: 260, border: 'var(--stroke-thin) solid var(--border)', borderRadius: 'var(--radius-md)' }}
               />
+            ) : card.assistant_summary ? (
+              <pre className="v2-diff-pre">{card.assistant_summary}</pre>
             ) : (
               <div style={{ fontSize: 'var(--text-xs)', color: 'var(--muted-foreground)' }}>
                 Structured card contract active. Raw AI markdown is intentionally suppressed here.
@@ -346,8 +347,8 @@ export function ProofCardView({ card, onMobileBack }: Props) {
         <button
           type="button"
           className="v2-btn v2-btn-sm"
-          onClick={() => setActiveWorkspace('build')}
-          title="Switch to Live Chat / Terminal escape hatch"
+          onClick={() => void openSessionInLiveChat(card.project_id, card.worktree_id ?? null, card.session_id ?? null)}
+          title="Open this card's exact Copilot worker session in Live Chat"
         >
           <TerminalSquare size={12} />
           <span>Live Chat</span>

@@ -728,6 +728,61 @@
   display: none;
 }
 
+.v2-attachment-strip {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-1-5);
+}
+
+.v2-attach-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1-5);
+  height: var(--control-h-sm);
+  max-width: 220px;
+  padding-inline: var(--space-2);
+  border: var(--stroke-thin) solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--secondary);
+  font-size: var(--text-2xs);
+}
+
+.v2-attach-thumb {
+  width: 18px;
+  height: 18px;
+  object-fit: cover;
+  border-radius: var(--radius-xs);
+  flex-shrink: 0;
+}
+
+.v2-attach-rm {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: var(--space-0);
+  border: none;
+  background: transparent;
+  color: var(--muted-foreground);
+  cursor: pointer;
+}
+
+.v2-attach-rm:hover {
+  color: var(--foreground);
+}
+
+.v2-inline-error {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  padding: var(--space-2) var(--space-3);
+  border: var(--stroke-thin) solid var(--destructive);
+  border-radius: var(--radius-md);
+  background: var(--red-soft);
+  color: var(--destructive);
+  font-size: var(--text-xs);
+}
+
 .topbar-add-project-btn {
   flex-shrink: 0;
 }

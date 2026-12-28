@@ -260,7 +260,7 @@ export function MailboxWorkspace() {
                   }}
                 >
                   <div className="v2-card-row-top">
-                    <span className="truncate">{c.project_id} · {c.summary.header.executor_model}</span>
+                    <span className="truncate">{c.project_name ?? c.project_id} · {c.summary.header.executor_model}</span>
                     {c.is_flagged && <Star size={11} fill="currentColor" />}
                   </div>
                   <div className="v2-card-row-title">

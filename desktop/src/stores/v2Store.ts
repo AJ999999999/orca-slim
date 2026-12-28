@@ -7,11 +7,16 @@ import {
   v2CampaignPauseNode,
   v2CampaignSteer,
   v2CardsAction,
+  v2CardsList,
   v2CardsReply,
   v2DashboardGet,
   v2FirstMateDispatch,
   v2ModelsCatalog,
+  v2RunsList,
 } from '../rpc'
+import { useLayoutStore } from './layoutStore'
+import { useSessionStore } from './sessionStore'
+import { useWorkspaceStore } from './workspaceStore'
 import type {
   V2BotManifest,
   V2CardRecord,
@@ -23,10 +28,38 @@ import type {
   V2LiveModelCatalog,
   V2MailboxFolder,
   V2MorningHealth,
+  V2RunRecord,
 } from '../types/v2'
+
+let runPollTimer: number | null = null
 
 function hasElectronBridge(): boolean {
   return typeof window !== 'undefined' && Boolean((window as unknown as { orca?: unknown }).orca)
+}
+
+function mapDaemonRun(raw: Record<string, unknown>): V2RunRecord | null {
+  try {
+    const id = String(raw.id ?? '')
+    if (!id) return null
+    const handoff = typeof raw.handoff_json === 'string' ? JSON.parse(raw.handoff_json) : {}
+    return {
+      id,
+      project_id: String(raw.project_id ?? ''),
+      project_name: String(handoff?.project_name ?? raw.project_id ?? 'project'),
+      worktree_id: typeof handoff?.worktree_id === 'string' ? handoff.worktree_id : null,
+      session_id: typeof raw.copilot_session_id === 'string' ? raw.copilot_session_id : (typeof handoff?.session_id === 'string' ? handoff.session_id : null),
+      goal: String(handoff?.goal ?? id),
+      dispatch_mode: String(raw.mode ?? 'linear'),
+      difficulty: String(raw.difficulty ?? 'medium') as V2Difficulty,
+      model: String(raw.model ?? 'auto'),
+      kripke: String(raw.kripke ?? 'ungrounded') as V2RunRecord['kripke'],
+      lifecycle: String(raw.lifecycle ?? 'staged') as V2RunRecord['lifecycle'],
+      created_at: String(raw.created_at ?? new Date().toISOString()),
+      sealed_at: typeof raw.sealed_at === 'string' ? raw.sealed_at : null,
+    }
+  } catch {
+    return null
+  }
 }
 
 function mapDaemonCard(raw: Record<string, unknown>): V2CardRecord | null {
@@ -41,13 +74,17 @@ function mapDaemonCard(raw: Record<string, unknown>): V2CardRecord | null {
       id,
       campaign_id: typeof raw.campaign_id === 'string' ? raw.campaign_id : null,
       project_id: String(raw.project_id ?? 'default'),
+      project_name: typeof payloadRaw?.project_name === 'string' ? payloadRaw.project_name : undefined,
       run_id: typeof raw.run_id === 'string' ? raw.run_id : null,
+      session_id: typeof payloadRaw?.session_id === 'string' ? payloadRaw.session_id : null,
+      worktree_id: typeof payloadRaw?.worktree_id === 'string' ? payloadRaw.worktree_id : null,
       mailbox_folder: (String(raw.mailbox_folder ?? 'inbox') as V2CardRecord['mailbox_folder']),
       card_type: String(raw.card_type ?? 'review_verdict') as V2CardRecord['card_type'],
       severity: String(raw.severity ?? 'gray') as V2CardRecord['severity'],
       title: String(raw.title ?? summary?.header?.title ?? id),
       summary,
       diff_preview: typeof payloadRaw?.diff_preview === 'string' ? payloadRaw.diff_preview : '',
+      assistant_summary: typeof payloadRaw?.assistant_summary === 'string' ? payloadRaw.assistant_summary : undefined,
       living_handoff: makeHandoff(`ws:${id}`, String(raw.title ?? id), [], [], [], 'Inspect', 1),
       replies: Array.isArray(payloadRaw?.replies) ? payloadRaw.replies : [],
       is_read: Boolean(raw.is_read),
@@ -602,11 +639,14 @@ const SEED_BOTS: V2BotManifest[] = [
 
 interface V2State {
   cards: V2CardRecord[]
+  runs: V2RunRecord[]
   dagNodes: V2DagNode[]
   bots: V2BotManifest[]
   health: V2MorningHealth
   modelCatalog: V2LiveModelCatalog | null
   modelsLoading: boolean
+  dispatching: boolean
+  dispatchError: string | null
   selectedFolder: V2MailboxFolder
   selectedCampaignId: string | null
   selectedProjectId: string | null
@@ -633,7 +673,17 @@ interface V2State {
   setDispatchProject: (p: string) => void
   setSelectedBotId: (id: string) => void
 
-  dispatchFirstMate: (prompt: string) => V2CardRecord | null
+  dispatchFirstMate: (
+    prompt: string,
+    opts?: {
+      projectId?: string | null
+      projectName?: string
+      worktreeId?: string | null
+      images?: Array<{ data: string; mime_type: string }>
+    },
+  ) => Promise<V2RunRecord | V2CardRecord | null>
+  openSessionInLiveChat: (projectId: string | null, worktreeId: string | null, sessionId: string | null) => Promise<void>
+  clearDispatchError: () => void
   performCardAction: (id: string, action: 'approve' | 'approve_as_precedent' | 'reject' | 'flag' | 'remind_later' | 'ask_second_model', remindAt?: string) => boolean
   replyToCard: (id: string, text: string) => void
   pauseDagNode: (id: string) => void
@@ -654,22 +704,25 @@ function isApproveBlocked(card: V2CardRecord): boolean {
 }
 
 export const useV2Store = create<V2State>((set, get) => ({
-  cards: SEED_CARDS,
-  dagNodes: SEED_DAG,
+  cards: hasElectronBridge() ? [] : SEED_CARDS,
+  runs: [],
+  dagNodes: hasElectronBridge() ? [] : SEED_DAG,
   bots: SEED_BOTS,
   health: {
     daemon_ok: true,
     expired_waivers: 0,
-    sleep_pending: 1,
+    sleep_pending: hasElectronBridge() ? 0 : 1,
     orphan_worktrees: 0,
   },
   modelCatalog: null,
   modelsLoading: false,
+  dispatching: false,
+  dispatchError: null,
   selectedFolder: 'inbox',
   selectedCampaignId: null,
   selectedProjectId: null,
   mailboxSubView: 'cards',
-  selectedCardId: SEED_CARDS[0].id,
+  selectedCardId: hasElectronBridge() ? null : SEED_CARDS[0].id,
   selectedDagNodeId: null,
   detailTab: 'summary',
   searchQuery: '',
@@ -695,11 +748,69 @@ export const useV2Store = create<V2State>((set, get) => ({
   setDispatchProject: (dispatchProject) => set({ dispatchProject }),
   setSelectedBotId: (selectedBotId) => set({ selectedBotId }),
 
-  dispatchFirstMate: (rawPrompt) => {
+  clearDispatchError: () => set({ dispatchError: null }),
+
+  dispatchFirstMate: async (rawPrompt, opts) => {
     const prompt = rawPrompt.trim()
-    if (!prompt) return null
+    const images = opts?.images ?? []
+    if (!prompt && images.length === 0) return null
     const { dispatchDifficulty, dispatchMode, dispatchProject, modelCatalog } = get()
+    const targetProjectId = opts?.projectId ?? dispatchProject
     const liveRoute = modelCatalog?.routes?.[dispatchDifficulty]
+
+    if (hasElectronBridge()) {
+      set({ dispatching: true, dispatchError: null })
+      try {
+        const res = await v2FirstMateDispatch({
+          prompt,
+          project_id: targetProjectId,
+          worktree_id: opts?.worktreeId ?? undefined,
+          dispatch_mode: dispatchMode,
+          difficulty: dispatchDifficulty,
+          images: images.length > 0 ? images : undefined,
+        })
+        const mappedRun = mapDaemonRun(res.run) ?? {
+          id: String(res.run?.id ?? `run-${Date.now()}`),
+          project_id: res.project_id ?? targetProjectId,
+          project_name: res.project_name ?? opts?.projectName ?? targetProjectId,
+          worktree_id: res.worktree_id ?? opts?.worktreeId ?? null,
+          session_id: res.session_id ?? null,
+          goal: prompt || '(image attachment)',
+          dispatch_mode: dispatchMode,
+          difficulty: dispatchDifficulty,
+          model: liveRoute?.executor_id ?? 'auto',
+          kripke: 'ungrounded',
+          lifecycle: 'staged',
+          created_at: new Date().toISOString(),
+          sealed_at: null,
+        }
+        set((s) => ({
+          runs: [mappedRun, ...s.runs.filter((r) => r.id !== mappedRun.id)],
+          dispatching: false,
+          dispatchError: null,
+        }))
+        // Poll daemon while any worker run is active so completed Proof Cards appear automatically.
+        if (typeof window !== 'undefined' && runPollTimer === null) {
+          runPollTimer = window.setInterval(() => {
+            void get().refreshFromDaemon().then(() => {
+              const stillRunning = get().runs.some((r) => r.lifecycle === 'staged')
+              if (!stillRunning && runPollTimer !== null) {
+                window.clearInterval(runPollTimer)
+                runPollTimer = null
+              }
+            })
+          }, 3000)
+        }
+        return mappedRun
+      } catch (err) {
+        set({
+          dispatching: false,
+          dispatchError: err instanceof Error ? err.message : String(err),
+        })
+        return null
+      }
+    }
+
     const executor = liveRoute?.executor_id ?? `auto:${dispatchDifficulty}`
     const reviewer = liveRoute?.reviewer_id ?? 'auto:orthogonal'
     const now = new Date().toISOString()
@@ -707,27 +818,28 @@ export const useV2Store = create<V2State>((set, get) => ({
     const card: V2CardRecord = {
       id,
       campaign_id: dispatchMode === 'campaign_pilot' ? 'camp-blazor' : null,
-      project_id: dispatchProject,
+      project_id: targetProjectId,
+      project_name: opts?.projectName ?? targetProjectId,
       run_id: `run-${Date.now()}`,
       mailbox_folder: 'inbox',
       card_type: dispatchMode === 'campaign_pilot' ? 'pilot_review' : dispatchMode === 'tournament' ? 'tournament' : 'review_verdict',
       severity: dispatchMode === 'campaign_pilot' ? 'blue' : dispatchMode === 'tournament' ? 'purple' : 'green',
-      title: prompt.slice(0, 72),
+      title: (prompt || 'Attached image task').slice(0, 72),
       summary: {
         mailbox_folder: 'inbox',
         card_type: dispatchMode === 'campaign_pilot' ? 'pilot_review' : dispatchMode === 'tournament' ? 'tournament' : 'review_verdict',
         severity: dispatchMode === 'campaign_pilot' ? 'blue' : dispatchMode === 'tournament' ? 'purple' : 'green',
         header: {
-          title: prompt.slice(0, 72),
-          breadcrumb: `${dispatchProject} > First Mate > ${dispatchMode}`,
+          title: (prompt || 'Attached image task').slice(0, 72),
+          breadcrumb: `${opts?.projectName ?? targetProjectId} > First Mate > ${dispatchMode}`,
           executor_model: executor,
           reviewer_model: reviewer,
           difficulty: dispatchDifficulty,
         },
         ten_second_box: {
           done: `Dispatched (${dispatchMode}) to ${liveRoute?.executor_name ?? executor}.`,
-          proof: `Orthogonal reviewer locked: ${liveRoute?.reviewer_name ?? reviewer} (pending run).`,
-          unproven: ['Awaiting execution & verify.ps1 --check'],
+          proof: `Orthogonal reviewer locked: ${liveRoute?.reviewer_name ?? reviewer} (preview).`,
+          unproven: ['Standalone preview mode (run inside Electron to execute Copilot)'],
           silent_decisions: [],
         },
         gates: {
@@ -751,25 +863,27 @@ export const useV2Store = create<V2State>((set, get) => ({
       updated_at: now,
     }
     set((s) => ({ cards: [card, ...s.cards], selectedCardId: id, selectedFolder: 'inbox', mailboxSubView: 'cards' }))
-    if (hasElectronBridge()) {
-      void v2FirstMateDispatch({
-        prompt,
-        project_id: dispatchProject,
-        dispatch_mode: dispatchMode,
-        difficulty: dispatchDifficulty,
-      })
-        .then((res) => {
-          const mapped = mapDaemonCard(res.card)
-          if (mapped) {
-            set((s) => ({
-              cards: s.cards.map((c) => (c.id === id ? mapped : c)),
-              selectedCardId: s.selectedCardId === id ? mapped.id : s.selectedCardId,
-            }))
-          }
-        })
-        .catch(() => {})
-    }
     return card
+  },
+
+  openSessionInLiveChat: async (projectId, worktreeId, sessionId) => {
+    if (hasElectronBridge()) {
+      const ws = useWorkspaceStore.getState()
+      if (projectId && projectId !== ws.activeProjectId) {
+        await ws.selectProject(projectId)
+      }
+      if (worktreeId) {
+        useWorkspaceStore.getState().selectWorktree(worktreeId)
+      }
+      const targetWt = worktreeId ?? useWorkspaceStore.getState().activeWorktreeId
+      if (targetWt) {
+        await useSessionStore.getState().loadForWorktree(targetWt)
+      }
+      if (sessionId) {
+        await useSessionStore.getState().selectSession(sessionId)
+      }
+    }
+    useLayoutStore.getState().setActiveWorkspace('build')
   },
 
   performCardAction: (id, action, remindAt) => {
@@ -927,22 +1041,35 @@ export const useV2Store = create<V2State>((set, get) => ({
     if (!hasElectronBridge()) return
     void get().refreshModelCatalog(false)
     try {
-      const [botsRes, dashRes] = await Promise.all([v2BotsList(), v2DashboardGet()])
+      const [botsRes, dashRes, cardsRes, runsRes] = await Promise.all([
+        v2BotsList(),
+        v2DashboardGet(),
+        v2CardsList(),
+        v2RunsList(),
+      ])
       set((s) => {
         const nextBots = Array.isArray(botsRes.bots) && botsRes.bots.length > 0 ? botsRes.bots : s.bots
         const nextHealth: V2MorningHealth = {
           daemon_ok: Boolean(dashRes.health?.daemon_ok),
           expired_waivers: s.health.expired_waivers,
-          sleep_pending: Number(dashRes.health?.sleep_pending ?? s.health.sleep_pending),
+          sleep_pending: Number(dashRes.health?.sleep_pending ?? 0),
           orphan_worktrees: s.health.orphan_worktrees,
         }
-        const mappedCards = Array.isArray(dashRes.urgent_cards)
-          ? dashRes.urgent_cards.map(mapDaemonCard).filter((c): c is V2CardRecord => Boolean(c))
+        const mappedCards = Array.isArray(cardsRes.cards)
+          ? cardsRes.cards.map(mapDaemonCard).filter((c): c is V2CardRecord => Boolean(c))
+          : []
+        const mappedRuns = Array.isArray(runsRes.runs)
+          ? runsRes.runs.map(mapDaemonRun).filter((r): r is V2RunRecord => Boolean(r))
           : []
         return {
           bots: nextBots,
           health: nextHealth,
-          cards: mappedCards.length > 0 ? mappedCards : s.cards,
+          cards: mappedCards,
+          runs: mappedRuns,
+          selectedCardId:
+            s.selectedCardId && mappedCards.some((c) => c.id === s.selectedCardId)
+              ? s.selectedCardId
+              : (mappedCards[0]?.id ?? null),
         }
       })
     } catch {

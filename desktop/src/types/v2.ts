@@ -94,13 +94,17 @@ export interface V2CardRecord {
   id: string
   campaign_id: string | null
   project_id: string
+  project_name?: string
   run_id: string | null
+  session_id?: string | null
+  worktree_id?: string | null
   mailbox_folder: Exclude<V2MailboxFolder, 'flagged' | 'reminders'>
   card_type: V2CardType
   severity: V2CardSeverity
   title: string
   summary: V2CardSummary
   diff_preview: string
+  assistant_summary?: string
   review_html?: string
   living_handoff: V2LivingHandoff
   replies: V2CardReply[]
@@ -110,6 +114,22 @@ export interface V2CardRecord {
   status: 'inbox' | 'approved' | 'rejected' | 'archived'
   created_at: string
   updated_at: string
+}
+
+export interface V2RunRecord {
+  id: string
+  project_id: string
+  project_name: string
+  worktree_id: string | null
+  session_id: string | null
+  goal: string
+  dispatch_mode: string
+  difficulty: V2Difficulty
+  model: string
+  kripke: 'true' | 'false' | 'ungrounded'
+  lifecycle: 'staged' | 'sealed' | 'discarded'
+  created_at: string
+  sealed_at: string | null
 }
 
 export interface V2LivingHandoff {

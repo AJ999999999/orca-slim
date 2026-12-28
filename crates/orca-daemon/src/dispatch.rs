@@ -631,6 +631,12 @@ async fn dispatch_inner(
     if let Some(mcp_res) = try_handle_mcp(state, method, params.clone()).await {
         return mcp_res;
     }
+    if method == "v2.first_mate.dispatch" {
+        return handle_v2_first_mate_dispatch_live(state, &params).await;
+    }
+    if method == "v2.cards.reply" {
+        return handle_v2_cards_reply_live(state, &params).await;
+    }
     if let Some(v2_res) = crate::v2_rpc::try_handle_v2_rpc(&state.v2, method, &params).await {
         return v2_res.map_err(internal);
     }
@@ -3076,4 +3082,602 @@ fn build_interactive_turn_memory_suffix(
 
 fn internal(err: impl std::fmt::Display) -> (i32, String) {
     (-32000, err.to_string())
+}
+
+fn validate_prompt_images(params: &Value) -> Result<Vec<AcpImageAttachment>, (i32, String)> {
+    let images: Vec<AcpImageAttachment> = match params.get("images") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(v) => serde_json::from_value(v.clone())
+            .map_err(|e| (-32602, format!("invalid images array: {e}")))?,
+    };
+    if images.len() > 6 {
+        return Err((-32602, "at most 6 image attachments per prompt".into()));
+    }
+    for img in &images {
+        if !img.mime_type.to_ascii_lowercase().starts_with("image/") {
+            return Err((
+                -32602,
+                format!("unsupported image mime_type: {}", img.mime_type),
+            ));
+        }
+        if img.data.is_empty() || img.data.len() > 11_000_000 {
+            return Err((-32602, "image attachment exceeds 8 MiB limit or is empty".into()));
+        }
+    }
+    Ok(images)
+}
+
+fn summarize_first_line(text: &str, max_chars: usize, fallback: &str) -> String {
+    let line = text
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or(fallback);
+    if line.chars().count() <= max_chars {
+        line.to_string()
+    } else {
+        let mut s: String = line.chars().take(max_chars.saturating_sub(1)).collect();
+        s.push('…');
+        s
+    }
+}
+
+async fn handle_v2_first_mate_dispatch_live(
+    state: &Arc<DaemonState>,
+    params: &Value,
+) -> Result<Value, (i32, String)> {
+    let prompt = params
+        .get("prompt")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let images = validate_prompt_images(params)?;
+    if prompt.is_empty() && images.is_empty() {
+        return Err((-32602, "prompt or image attachment is required".into()));
+    }
+
+    let req_project_id = params
+        .get("project_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let project = match req_project_id {
+        Some(pid) => match state.core_db.get_project(pid).map_err(internal)? {
+            Some(p) => p,
+            None => state
+                .core_db
+                .list_projects()
+                .map_err(internal)?
+                .into_iter()
+                .find(|p| p.name.eq_ignore_ascii_case(pid))
+                .ok_or_else(|| (-32004, format!("project not found: {pid}. Click + Add Project first.")))?,
+        },
+        None => state
+            .core_db
+            .list_projects()
+            .map_err(internal)?
+            .into_iter()
+            .next()
+            .ok_or_else(|| (-32004, "No project registered yet. Click + Add Project first.".into()))?,
+    };
+
+    let req_wt_id = params
+        .get("worktree_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let worktree = match req_wt_id {
+        Some(wid) => state
+            .core_db
+            .get_worktree(wid)
+            .map_err(internal)?
+            .ok_or_else(|| (-32004, format!("worktree not found: {wid}")))?,
+        None => {
+            let wts = state
+                .core_db
+                .list_worktrees(Some(&project.id))
+                .map_err(internal)?;
+            wts.iter()
+                .find(|w| w.archived_at.is_none())
+                .cloned()
+                .or_else(|| wts.into_iter().next())
+                .ok_or_else(|| {
+                    (
+                        -32004,
+                        format!("Project '{}' has no worktree yet.", project.name),
+                    )
+                })?
+        }
+    };
+
+    let dispatch_mode = params
+        .get("dispatch_mode")
+        .and_then(Value::as_str)
+        .unwrap_or("direct")
+        .to_string();
+    let difficulty = params
+        .get("difficulty")
+        .and_then(Value::as_str)
+        .map(crate::run::Difficulty::from_str_lossy);
+    let model_override = params
+        .get("model_override")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    // Ensure live Copilot catalog is populated if cached or discoverable.
+    let now_ms = Utc::now().timestamp_millis();
+    if state.v2.live_catalog.lock().await.is_none() {
+        let cached_pairs: Vec<(String, String)> = state
+            .index_db
+            .get_cache("agent_models:copilot", now_ms)
+            .ok()
+            .flatten()
+            .and_then(|v| {
+                v.get("models").and_then(Value::as_array).map(|arr| {
+                    arr.iter()
+                        .filter_map(|m| {
+                            let id = m.get("id").and_then(Value::as_str)?;
+                            let name = m.get("name").and_then(Value::as_str).unwrap_or(id);
+                            Some((id.to_string(), name.to_string()))
+                        })
+                        .collect()
+                })
+            })
+            .unwrap_or_default();
+        if !cached_pairs.is_empty() {
+            let _ = state.v2.update_live_catalog(&cached_pairs, "copilot").await;
+        } else if let Ok(caps) = discover_agent_capabilities(AgentKind::Copilot, None).await {
+            auto_reconcile_copilot_models(state, &caps.models);
+            let pairs: Vec<(String, String)> = caps
+                .models
+                .iter()
+                .map(|m| (m.id.clone(), m.name.clone()))
+                .collect();
+            let _ = state.v2.update_live_catalog(&pairs, "copilot").await;
+        }
+    }
+
+    let mut route = crate::run::resolve_execution_model(
+        &state.v2.routing,
+        difficulty,
+        model_override,
+        &prompt,
+        2,
+    );
+    let mut executor_label = route.executor_model.clone();
+    let mut reviewer_label = route.reviewer_model.clone();
+    if model_override.is_none() {
+        if let Some(cat) = state.v2.live_catalog.lock().await.as_ref() {
+            if let Some(live) = cat.routes.get(route.difficulty.as_str()) {
+                route.executor_model = live.executor_id.clone();
+                route.executor_family = live.executor_family;
+                route.reviewer_model = live.reviewer_id.clone();
+                route.reviewer_family = live.reviewer_family;
+                executor_label = live.executor_name.clone();
+                reviewer_label = live.reviewer_name.clone();
+            }
+        }
+    }
+
+    // Start a real Copilot ACP worker session bound to this dispatch.
+    let session_id = Uuid::new_v4().to_string();
+    let (ev_tx, ev_rx) = mpsc::unbounded_channel();
+    let launch_opts = build_interactive_launch_options(
+        state,
+        &session_id,
+        &project,
+        &worktree,
+        AgentKind::Copilot,
+        PermissionMode::Auto,
+        Some(route.executor_model.clone()),
+        None,
+        None,
+        None,
+    )
+    .await;
+
+    let acp = AcpTransportSession::start(launch_opts, ev_tx)
+        .await
+        .map_err(internal)?;
+
+    let initial_caps = acp.capabilities();
+    let actual_model = initial_caps
+        .current_model
+        .clone()
+        .unwrap_or_else(|| route.executor_model.clone());
+    let actual_family = crate::run::infer_model_family(&actual_model);
+    let rec = AgentSessionRecord {
+        id: session_id.clone(),
+        project_id: project.id.clone(),
+        worktree_id: worktree.id.clone(),
+        agent_kind: AgentKind::Copilot,
+        native_session_id: Some(acp.native_session_id.clone()),
+        model: Some(actual_model.clone()),
+        permission_mode: PermissionMode::Auto,
+        context_epoch: 1,
+        compaction_deadline_at: None,
+        last_usage: initial_caps.current_context_window.map(|cw| {
+            orca_protocol::ContextUsage {
+                context_window: Some(cw),
+                ..Default::default()
+            }
+        }),
+        status: "live".into(),
+        created_at: now_ms,
+        updated_at: now_ms,
+    };
+    state.core_db.upsert_agent_session(&rec).map_err(internal)?;
+    let acp_native_id = acp.native_session_id.clone();
+    state
+        .active_sessions
+        .lock()
+        .await
+        .insert(session_id.clone(), Arc::clone(&acp));
+    crate::native_sync::record_acp_watermark(&session_id, &acp_native_id);
+    crate::native_sync::start_watching_native_session(
+        Arc::clone(state),
+        session_id.clone(),
+        acp_native_id.clone(),
+    );
+    spawn_acp_event_pump(Arc::clone(state), session_id.clone(), ev_rx);
+
+    let now_rfc = Utc::now().to_rfc3339();
+    let run_id = format!("run-{}", &Uuid::new_v4().simple().to_string()[..8]);
+    let group_id = format!("grp-{}", &Uuid::new_v4().simple().to_string()[..8]);
+    let campaign_id = if dispatch_mode == "campaign_pilot" {
+        Some(format!("camp-{}", &Uuid::new_v4().simple().to_string()[..6]))
+    } else {
+        params
+            .get("campaign_id")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+    };
+    let mode_str = match dispatch_mode.as_str() {
+        "tournament" => "tournament",
+        "campaign_pilot" => "review",
+        _ => "linear",
+    };
+    let initial_handoff = json!({
+        "version": 1,
+        "workstream_id": format!("ws:chat:{run_id}"),
+        "project_name": project.name,
+        "session_id": session_id,
+        "worktree_id": worktree.id,
+        "goal": prompt,
+        "completed": [],
+        "in_progress": ["Running Copilot worker…"],
+        "blockers": [],
+        "open_questions": [],
+        "next_step": "Wait for worker completion or watch in Live Chat"
+    });
+    let run = crate::store::RunRow {
+        id: run_id.clone(),
+        campaign_id: campaign_id.clone(),
+        project_id: project.id.clone(),
+        bot_id: Some("lead".into()),
+        parent_id: None,
+        group_id,
+        workstream_id: format!("ws:chat:{run_id}"),
+        depends_json: "[]".into(),
+        is_critical_path: 1,
+        mode: mode_str.into(),
+        role: "worker".into(),
+        entry_point: "chat".into(),
+        difficulty: route.difficulty.as_str().into(),
+        model: Some(actual_model.clone()),
+        model_family: Some(actual_family.as_str().into()),
+        copilot_session_id: Some(session_id.clone()),
+        skill: None,
+        worktree_path: Some(worktree.path.clone()),
+        precedent_id: None,
+        lifecycle: "staged".into(),
+        kripke: "ungrounded".into(),
+        friction_score: 0.0,
+        handoff_json: initial_handoff.to_string(),
+        milestones_json: "[]".into(),
+        unchecked_paths_json: "[]".into(),
+        created_at: now_rfc.clone(),
+        sealed_at: None,
+    };
+    state.v2.store.upsert_run(&run).map_err(internal)?;
+
+    // Execute the worker prompt in the background; emit the real Mailbox Proof Card when finished.
+    let bg_state = Arc::clone(state);
+    let bg_run = run.clone();
+    let bg_project = project.clone();
+    let bg_worktree = worktree.clone();
+    let bg_session_id = session_id.clone();
+    let bg_native_id = acp_native_id;
+    let bg_prompt = prompt.clone();
+    let bg_dispatch_mode = dispatch_mode.clone();
+    let bg_reviewer_model = route.reviewer_model.clone();
+    let bg_executor_label = executor_label.clone();
+    let bg_reviewer_label = reviewer_label.clone();
+    let bg_actual_model = actual_model.clone();
+
+    tokio::spawn(async move {
+        let turn_id = Uuid::new_v4().to_string();
+        let _ = RewindCheckpointService::capture(
+            &bg_state.core_db,
+            &bg_session_id,
+            &bg_worktree.id,
+            Path::new(&bg_worktree.path),
+            &turn_id,
+        );
+        {
+            let mut comp = bg_state.compaction.lock().await;
+            comp.on_turn_start(&bg_session_id, &turn_id);
+        }
+        let _ = bg_state.core_db.append_journal_event(
+            &bg_session_id,
+            1,
+            Some(&turn_id),
+            "user.prompt",
+            &json!({ "text": bg_prompt, "image_count": images.len() }),
+            None,
+        );
+        let guard = crate::native_sync::begin_acp_turn(&bg_session_id, Some(bg_native_id));
+        let wire_prompt = {
+            let now = Utc::now().timestamp_millis();
+            if let Some(suffix) = build_interactive_turn_memory_suffix(
+                &bg_state,
+                &bg_project,
+                &bg_session_id,
+                &bg_prompt,
+                now,
+            ) {
+                format!("{bg_prompt}{suffix}")
+            } else {
+                bg_prompt.clone()
+            }
+        };
+        let prompt_res = acp.prompt_with_images(&wire_prompt, &images).await;
+        drop(guard);
+        {
+            let mut comp = bg_state.compaction.lock().await;
+            comp.on_turn_end(&bg_session_id, &turn_id);
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        let _ = bg_state.core_db.compact_session_deltas(&bg_session_id);
+
+        // Extract real assistant text and compressed milestones from journal events.
+        let mut assistant_text = String::new();
+        let mut comp = crate::run::MilestoneCompressor::new();
+        if let Ok(events) = bg_state.core_db.list_journal_events(&bg_session_id, 0) {
+            for ev in events {
+                if ev.event_type != "acp.event" {
+                    continue;
+                }
+                let ty = ev.payload.get("type").and_then(Value::as_str).unwrap_or("");
+                match ty {
+                    "text_delta" | "message" => {
+                        if let Some(t) = ev.payload.get("text").and_then(Value::as_str) {
+                            assistant_text.push_str(t);
+                        }
+                    }
+                    "tool_update" => {
+                        let name = ev.payload.get("name").and_then(Value::as_str).unwrap_or("tool");
+                        let status = ev.payload.get("status").and_then(Value::as_str).unwrap_or("");
+                        let lower = name.to_ascii_lowercase();
+                        if lower.contains("read") || lower.contains("view") || lower.contains("grep") || lower.contains("glob") || lower.contains("search") {
+                            comp.push(crate::run::RawToolEvent::ReadExplore {
+                                tool: name.to_string(),
+                                target: name.to_string(),
+                                duration_ms: 0,
+                            });
+                        } else if lower.contains("edit") || lower.contains("write") || lower.contains("patch") || lower.contains("create") {
+                            comp.push(crate::run::RawToolEvent::FileEdit {
+                                path: name.to_string(),
+                                lines_added: 0,
+                                lines_removed: 0,
+                            });
+                        } else if status.eq_ignore_ascii_case("failed") || status.eq_ignore_ascii_case("error") {
+                            comp.push(crate::run::RawToolEvent::CommandFailure {
+                                command: name.to_string(),
+                                error_summary: status.to_string(),
+                            });
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let milestones = comp.to_compressed_cards();
+        let wt_path = Path::new(&bg_worktree.path);
+        let raw_diff = orca_workspace::git_ops::run_git(wt_path, &["diff", "--no-color"])
+            .unwrap_or_default();
+        let diff_preview = truncate_utf8_bytes(&raw_diff, MAX_LIVE_TOOL_DIFF_BYTES);
+        let status_out = orca_workspace::git_ops::run_git(wt_path, &["status", "--short"])
+            .unwrap_or_default();
+        let changed_files: Vec<String> = status_out
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .map(str::to_string)
+            .collect();
+        let matzinger = crate::gate::analyze_matzinger_diff(&raw_diff, true, false);
+
+        let (kripke, severity, done_line, unproven) = match &prompt_res {
+            Err(err) => (
+                "false",
+                "red",
+                summarize_first_line(&format!("Worker error: {err}"), 120, "Worker failed"),
+                vec![summarize_first_line(&err.to_string(), 100, "error")],
+            ),
+            Ok(_) if !matzinger.danger_flags.is_empty() => (
+                "ungrounded",
+                "red",
+                summarize_first_line(&assistant_text, 120, "Flagged by Matzinger danger detector"),
+                vec!["Inspect danger flags before approving".to_string()],
+            ),
+            Ok(_) => (
+                "true",
+                if bg_dispatch_mode == "campaign_pilot" {
+                    "blue"
+                } else if bg_dispatch_mode == "tournament" {
+                    "purple"
+                } else {
+                    "green"
+                },
+                summarize_first_line(&assistant_text, 120, "Worker completed turn"),
+                if changed_files.is_empty() {
+                    vec!["No local git diff detected — review assistant response".to_string()]
+                } else {
+                    vec![]
+                },
+            ),
+        };
+
+        let sealed_at = Utc::now().to_rfc3339();
+        let mut final_run = bg_run.clone();
+        final_run.lifecycle = "sealed".into();
+        final_run.kripke = kripke.into();
+        final_run.milestones_json = serde_json::to_string(&milestones).unwrap_or_else(|_| "[]".into());
+        final_run.sealed_at = Some(sealed_at.clone());
+        final_run.handoff_json = json!({
+            "version": 2,
+            "workstream_id": bg_run.workstream_id,
+            "project_name": bg_project.name,
+            "session_id": bg_session_id,
+            "worktree_id": bg_worktree.id,
+            "goal": bg_prompt,
+            "completed": [done_line.clone()],
+            "in_progress": [],
+            "blockers": matzinger.danger_flags,
+            "open_questions": [],
+            "next_step": "Review Proof Card in Mailbox"
+        })
+        .to_string();
+        let _ = bg_state.v2.store.upsert_run(&final_run);
+
+        let card_type = if bg_dispatch_mode == "campaign_pilot" {
+            "pilot_review"
+        } else if bg_dispatch_mode == "tournament" {
+            "tournament"
+        } else if kripke != "true" {
+            "guard_ask"
+        } else {
+            "review_verdict"
+        };
+        let summary = crate::store::CardSummary {
+            mailbox_folder: "inbox".into(),
+            card_type: card_type.into(),
+            severity: severity.into(),
+            header: crate::store::CardHeader {
+                title: summarize_first_line(&bg_prompt, 72, "First Mate task"),
+                breadcrumb: format!("{} > First Mate > {}", bg_project.name, bg_dispatch_mode),
+                executor_model: bg_actual_model.clone(),
+                reviewer_model: Some(bg_reviewer_model.clone()),
+                difficulty: bg_run.difficulty.clone(),
+            },
+            ten_second_box: crate::store::TenSecondBox {
+                done: done_line,
+                proof: format!(
+                    "{bg_executor_label} · {} milestone(s) · {} changed file(s) · Reviewer: {bg_reviewer_label}",
+                    milestones.len(),
+                    changed_files.len()
+                ),
+                unproven,
+                silent_decisions: vec![],
+            },
+            gates: crate::store::CardGates {
+                kripke: kripke.into(),
+                danger_flags: matzinger.danger_flags.clone(),
+                unchecked_paths: vec![],
+                can_quick_approve: kripke == "true" && matzinger.danger_flags.is_empty(),
+            },
+            compressed_milestones: milestones,
+            attachments: crate::store::CardAttachments {
+                review_html_path: None,
+                diff_ref: None,
+                tournament_gems: vec![],
+                second_opinion: None,
+            },
+            actions: if kripke == "true" {
+                vec!["approve".into(), "reject".into(), "ask_second_model".into(), "remind_later".into()]
+            } else {
+                vec!["reject".into(), "ask_second_model".into(), "remind_later".into()]
+            },
+        }
+        .normalize();
+
+        let card = crate::store::CardRow {
+            id: format!("card-{}", bg_run.id),
+            campaign_id: bg_run.campaign_id.clone(),
+            project_id: bg_project.id.clone(),
+            run_id: Some(bg_run.id.clone()),
+            mailbox_folder: "inbox".into(),
+            card_type: card_type.into(),
+            severity: severity.into(),
+            title: summary.header.title.clone(),
+            summary_json: serde_json::to_string(&summary).unwrap_or_else(|_| "{}".into()),
+            payload_json: json!({
+                "session_id": bg_session_id,
+                "worktree_id": bg_worktree.id,
+                "project_id": bg_project.id,
+                "project_name": bg_project.name,
+                "diff_preview": diff_preview,
+                "assistant_summary": truncate_utf8_bytes(&assistant_text, 16_384),
+                "changed_files": changed_files,
+                "replies": []
+            })
+            .to_string(),
+            kripke: kripke.into(),
+            danger_flags_json: serde_json::to_string(&matzinger.danger_flags)
+                .unwrap_or_else(|_| "[]".into()),
+            action_hash: None,
+            is_read: 0,
+            is_flagged: 0,
+            remind_at: None,
+            status: "inbox".into(),
+            created_at: sealed_at.clone(),
+            updated_at: sealed_at,
+        };
+        let _ = bg_state.v2.store.upsert_card(&card);
+    });
+
+    Ok(json!({
+        "run": run,
+        "session_id": session_id,
+        "worktree_id": worktree.id,
+        "project_id": project.id,
+        "project_name": project.name,
+        "route": route,
+        "status": "running",
+    }))
+}
+
+async fn handle_v2_cards_reply_live(
+    state: &Arc<DaemonState>,
+    params: &Value,
+) -> Result<Value, (i32, String)> {
+    let reply_text = params
+        .get("text")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let res = crate::v2_rpc::try_handle_v2_rpc(&state.v2, "v2.cards.reply", params)
+        .await
+        .ok_or_else(|| (-32601, "v2.cards.reply unavailable".into()))?
+        .map_err(internal)?;
+
+    if !reply_text.is_empty() {
+        if let Some(session_id) = res
+            .get("payload")
+            .and_then(|p| p.get("session_id"))
+            .and_then(Value::as_str)
+            .map(str::to_string)
+        {
+            let bg_state = Arc::clone(state);
+            tokio::spawn(async move {
+                if let Ok(acp) = ensure_live_session(&bg_state, &session_id).await {
+                    let _ = acp.prompt_with_images(&reply_text, &[]).await;
+                }
+            });
+        }
+    }
+    Ok(res)
 }
