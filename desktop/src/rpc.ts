@@ -1285,3 +1285,6 @@ export const v2BotsToggle = (id: string, enabled: boolean) =>
 
 export const v2BotsSave = (bot: import('./types/v2').V2BotManifest) =>
   daemonRpc<{ bot: import('./types/v2').V2BotManifest }>('v2.bots.save', { bot })
+
+export const v2ModelsCatalog = (force = false) =>
+  daemonRpc<import('./types/v2').V2LiveModelCatalog>('v2.models.catalog', { force })

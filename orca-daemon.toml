@@ -1,16 +1,22 @@
 # orca-slim v2 deterministic routing & runtime configuration
+# Selectors use `auto:*` so newly released Copilot models (e.g. gpt-6.1-sol -> gpt-6.3)
+# are auto-detected and auto-upgraded without editing this file.
 
 [routing]
-easy = "claude-haiku-4.5"
-medium = "claude-sonnet-4.5"
-difficult = "claude-opus-4.5"
+easy = "auto:easy"
+medium = "auto:medium"
+difficult = "auto:difficult"
+auto_upgrade_latest = true
 
 [orthogonal_review]
-anthropic = "gpt-5-codex"
-anthropic_difficult = "gpt-5"
-openai = "claude-sonnet-4.5"
-openai_difficult = "claude-opus-4.5"
-google = "claude-sonnet-4.5"
+anthropic = "openai,google,deepseek,minimax,kimi"
+openai = "anthropic,google,deepseek,minimax,kimi"
+google = "anthropic,openai,deepseek,minimax,kimi"
+deepseek = "minimax,kimi,openai,anthropic,google"
+minimax = "deepseek,kimi,openai,anthropic,google"
+kimi = "deepseek,minimax,openai,anthropic,google"
+hunyuan = "deepseek,minimax,openai,anthropic,google"
+local = "openai,anthropic,deepseek,minimax"
 
 [scheduler]
 max_concurrent_worktrees = 4

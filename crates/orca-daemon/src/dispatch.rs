@@ -2329,6 +2329,49 @@ async fn dispatch_inner(
                 .map_err(internal)?;
             Ok(serde_json::to_value(cps).map_err(internal)?)
         }
+        "v2.models.catalog" => {
+            let force = params.get("force").and_then(Value::as_bool).unwrap_or(false);
+            let cache_key = "agent_models:copilot";
+            let now = Utc::now().timestamp_millis();
+            let raw_models: Vec<(String, String)> = if !force {
+                if let Ok(Some(cached)) = state.index_db.get_cache(cache_key, now) {
+                    cached
+                        .get("models")
+                        .and_then(Value::as_array)
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|m| {
+                                    let id = m.get("id").and_then(Value::as_str)?;
+                                    let name = m.get("name").and_then(Value::as_str).unwrap_or(id);
+                                    Some((id.to_string(), name.to_string()))
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default()
+                } else {
+                    Vec::new()
+                }
+            } else {
+                Vec::new()
+            };
+            let models_pair = if !raw_models.is_empty() {
+                raw_models
+            } else {
+                let caps = discover_agent_capabilities(AgentKind::Copilot, None)
+                    .await
+                    .map_err(internal)?;
+                auto_reconcile_copilot_models(state, &caps.models);
+                if let Ok(val) = serde_json::to_value(&caps) {
+                    let _ = state.index_db.set_cache(cache_key, &val, now + 5 * 60 * 1000);
+                }
+                caps.models
+                    .into_iter()
+                    .map(|m| (m.id, m.name))
+                    .collect()
+            };
+            let catalog = state.v2.update_live_catalog(&models_pair, "copilot").await;
+            serde_json::to_value(&catalog).map_err(internal)
+        }
         "agent.discover_models" => {
             let agent_str = req_str(&params, "agent")?;
             let agent = AgentKind::from_db(&agent_str).ok_or_else(|| {
@@ -2343,6 +2386,24 @@ async fn dispatch_inner(
 
             if !force {
                 if let Ok(Some(cached)) = state.index_db.get_cache(&cache_key, now) {
+                    if agent == AgentKind::Copilot {
+                        let pairs: Vec<(String, String)> = cached
+                            .get("models")
+                            .and_then(Value::as_array)
+                            .map(|arr| {
+                                arr.iter()
+                                    .filter_map(|m| {
+                                        let id = m.get("id").and_then(Value::as_str)?;
+                                        let name = m.get("name").and_then(Value::as_str).unwrap_or(id);
+                                        Some((id.to_string(), name.to_string()))
+                                    })
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        if !pairs.is_empty() {
+                            let _ = state.v2.update_live_catalog(&pairs, "copilot").await;
+                        }
+                    }
                     return Ok(cached);
                 }
             }
@@ -2352,6 +2413,12 @@ async fn dispatch_inner(
                 .map_err(internal)?;
             if agent == AgentKind::Copilot {
                 auto_reconcile_copilot_models(state, &caps.models);
+                let pairs: Vec<(String, String)> = caps
+                    .models
+                    .iter()
+                    .map(|m| (m.id.clone(), m.name.clone()))
+                    .collect();
+                let _ = state.v2.update_live_catalog(&pairs, "copilot").await;
             }
             let val = serde_json::to_value(&caps).map_err(internal)?;
             // Cache for 5 minutes (bypassable via force: true).

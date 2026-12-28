@@ -5,6 +5,7 @@ import {
   FileCode2,
   FolderGit2,
   FolderOpen,
+  FolderPlus,
   GitBranch,
   GitCompare,
   PanelLeft,
@@ -134,122 +135,134 @@ export function Topbar() {
           </button>
         </div>
 
-        {activeWorkspace !== 'build' ? (
+        {activeWorkspace !== 'build' && (
           <span className="topbar-crumb">
             <span className="topbar-crumb-sep">/</span>
             <span className="topbar-project">{WORKSPACE_LABELS[activeWorkspace]}</span>
           </span>
-        ) : (
-          <div className="topbar-switcher-wrap">
+        )}
+
+        <div className="topbar-switcher-wrap">
+          <button
+            type="button"
+            className={`topbar-context-pill ${switcherOpen ? 'active' : ''}`}
+            onClick={() => setSwitcherOpen((v) => !v)}
+            title={activeWorktree?.path || activeProject?.root_path || 'Switch project or worktree'}
+          >
+            {activeProject ? (
+              <>
+                <span className="topbar-project">{activeProject.name}</span>
+                {activeWorkspace === 'build' && branchLabel && (
+                  <>
+                    <span className="topbar-crumb-sep">/</span>
+                    <span className="topbar-branch mono">{branchLabel}</span>
+                  </>
+                )}
+              </>
+            ) : (
+              <span className="muted-text">Open project…</span>
+            )}
+            <ChevronDown size={11} className="muted-icon" />
+          </button>
+
+          <button
+            type="button"
+            className="topbar-toggle topbar-add-project-btn"
+            onClick={() => void pickAndRegisterProject()}
+            title={`Add Project Folder (${modKey}O)`}
+            aria-label="Add project folder"
+            data-testid="topbar-add-project"
+          >
+            <FolderPlus size={13} />
+            <span className="topbar-add-project-label">Add Project</span>
+          </button>
+
+          {activeWorkspace === 'build' && dirtyCount > 0 && (
             <button
               type="button"
-              className={`topbar-context-pill ${switcherOpen ? 'active' : ''}`}
-              onClick={() => setSwitcherOpen((v) => !v)}
-              title={activeWorktree?.path || activeProject?.root_path || 'Switch project or worktree'}
+              className="badge badge-amber mono topbar-dirty-btn"
+              title={`${dirtyCount} uncommitted changes — open Diff`}
+              onClick={() => openBuildInspector('diff')}
             >
-              {activeProject ? (
-                <>
-                  <span className="topbar-project">{activeProject.name}</span>
-                  {branchLabel && (
-                    <>
-                      <span className="topbar-crumb-sep">/</span>
-                      <span className="topbar-branch mono">{branchLabel}</span>
-                    </>
-                  )}
-                </>
-              ) : (
-                <span className="muted-text">Open project…</span>
-              )}
-              <ChevronDown size={11} className="muted-icon" />
+              {dirtyCount}
             </button>
+          )}
 
-            {dirtyCount > 0 && (
-              <button
-                type="button"
-                className="badge badge-amber mono topbar-dirty-btn"
-                title={`${dirtyCount} uncommitted changes — open Diff`}
-                onClick={() => openBuildInspector('diff')}
-              >
-                {dirtyCount}
-              </button>
-            )}
+          <Popover
+            open={switcherOpen}
+            onClose={() => setSwitcherOpen(false)}
+            align="left"
+            side="bottom"
+            width={290}
+          >
+            <div className="switcher-section">
+              <div className="switcher-label">Projects</div>
+              {projects.length === 0 ? (
+                <div className="muted-xs" style={{ padding: 'var(--space-1) var(--space-1-5)' }}>
+                  No projects yet.
+                </div>
+              ) : (
+                projects.map((p) => (
+                  <button
+                    key={p.id}
+                    type="button"
+                    className={`switcher-row ${p.id === activeProjectId ? 'active' : ''}`}
+                    onClick={() => {
+                      void selectProject(p.id)
+                      setSwitcherOpen(false)
+                    }}
+                  >
+                    <FolderGit2 size={12} className="muted-icon" />
+                    <span className="truncate">{p.name}</span>
+                  </button>
+                ))
+              )}
+            </div>
 
-            <Popover
-              open={switcherOpen}
-              onClose={() => setSwitcherOpen(false)}
-              align="left"
-              side="bottom"
-              width={290}
-            >
+            {worktrees.length > 0 && (
               <div className="switcher-section">
-                <div className="switcher-label">Projects</div>
-                {projects.length === 0 ? (
-                  <div className="muted-xs" style={{ padding: 'var(--space-1) var(--space-1-5)' }}>
-                    No projects yet.
-                  </div>
-                ) : (
-                  projects.map((p) => (
+                <div className="switcher-label">Worktrees</div>
+                {worktrees.map((w) => {
+                  const label = w.branch || w.path.split(/[\\/]/).pop() || w.id
+                  const sum = gitSummaries[w.id]
+                  return (
                     <button
-                      key={p.id}
+                      key={w.id}
                       type="button"
-                      className={`switcher-row ${p.id === activeProjectId ? 'active' : ''}`}
+                      className={`switcher-row ${w.id === activeWorktreeId ? 'active' : ''}`}
                       onClick={() => {
-                        void selectProject(p.id)
+                        selectWorktree(w.id)
                         setSwitcherOpen(false)
                       }}
                     >
-                      <FolderGit2 size={12} className="muted-icon" />
-                      <span className="truncate">{p.name}</span>
+                      <GitBranch size={12} className="muted-icon" />
+                      <span className="truncate mono" style={{ flex: 1 }}>
+                        {label}
+                      </span>
+                      {sum && sum.dirtyCount > 0 && (
+                        <span className="badge badge-amber mono">{sum.dirtyCount}</span>
+                      )}
                     </button>
-                  ))
-                )}
+                  )
+                })}
               </div>
+            )}
 
-              {worktrees.length > 0 && (
-                <div className="switcher-section">
-                  <div className="switcher-label">Worktrees</div>
-                  {worktrees.map((w) => {
-                    const label = w.branch || w.path.split(/[\\/]/).pop() || w.id
-                    const sum = gitSummaries[w.id]
-                    return (
-                      <button
-                        key={w.id}
-                        type="button"
-                        className={`switcher-row ${w.id === activeWorktreeId ? 'active' : ''}`}
-                        onClick={() => {
-                          selectWorktree(w.id)
-                          setSwitcherOpen(false)
-                        }}
-                      >
-                        <GitBranch size={12} className="muted-icon" />
-                        <span className="truncate mono" style={{ flex: 1 }}>
-                          {label}
-                        </span>
-                        {sum && sum.dirtyCount > 0 && (
-                          <span className="badge badge-amber mono">{sum.dirtyCount}</span>
-                        )}
-                      </button>
-                    )
-                  })}
-                </div>
-              )}
-
-              <div className="switcher-footer">
-                <button
-                  type="button"
-                  className="switcher-row"
-                  onClick={() => {
-                    setSwitcherOpen(false)
-                    void pickAndRegisterProject()
-                  }}
-                >
-                  <FolderOpen size={12} className="muted-icon" />
-                  <span>Open Project Folder…</span>
-                </button>
-              </div>
-            </Popover>
-          </div>
-        )}
+            <div className="switcher-footer">
+              <button
+                type="button"
+                className="switcher-row"
+                onClick={() => {
+                  setSwitcherOpen(false)
+                  void pickAndRegisterProject()
+                }}
+              >
+                <FolderOpen size={12} className="muted-icon" />
+                <span>Open Project Folder…</span>
+              </button>
+            </div>
+          </Popover>
+        </div>
       </div>
 
       <div className="topbar-center">

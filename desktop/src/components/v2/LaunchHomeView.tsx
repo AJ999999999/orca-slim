@@ -1,7 +1,8 @@
 import { useState } from 'react'
-import { ArrowRight, Compass, Mic, Play, Sparkles, TerminalSquare } from 'lucide-react'
+import { ArrowRight, Compass, FolderPlus, Mic, Play, RefreshCw, Sparkles, TerminalSquare } from 'lucide-react'
 import { useLayoutStore } from '../../stores/layoutStore'
 import { useV2Store } from '../../stores/v2Store'
+import { useWorkspaceStore } from '../../stores/workspaceStore'
 import type { V2Difficulty, V2DispatchMode } from '../../types/v2'
 
 const DISPATCH_MODES: Array<{ id: V2DispatchMode; label: string }> = [
@@ -17,15 +18,29 @@ export function LaunchHomeView() {
   const health = useV2Store((s) => s.health)
   const dispatchMode = useV2Store((s) => s.dispatchMode)
   const dispatchDifficulty = useV2Store((s) => s.dispatchDifficulty)
-  const dispatchProject = useV2Store((s) => s.dispatchProject)
+  const modelCatalog = useV2Store((s) => s.modelCatalog)
+  const modelsLoading = useV2Store((s) => s.modelsLoading)
   const setDispatchMode = useV2Store((s) => s.setDispatchMode)
   const setDispatchDifficulty = useV2Store((s) => s.setDispatchDifficulty)
   const setDispatchProject = useV2Store((s) => s.setDispatchProject)
+  const refreshModelCatalog = useV2Store((s) => s.refreshModelCatalog)
   const dispatchFirstMate = useV2Store((s) => s.dispatchFirstMate)
   const selectCard = useV2Store((s) => s.selectCard)
   const setSelectedFolder = useV2Store((s) => s.setSelectedFolder)
   const setActiveWorkspace = useLayoutStore((s) => s.setActiveWorkspace)
   const setTerminalDockOpen = useLayoutStore((s) => s.setTerminalDockOpen)
+
+  const projects = useWorkspaceStore((s) => s.projects)
+  const activeProjectId = useWorkspaceStore((s) => s.activeProjectId)
+  const selectProject = useWorkspaceStore((s) => s.selectProject)
+  const pickAndRegisterProject = useWorkspaceStore((s) => s.pickAndRegisterProject)
+
+  const tierLabel = (tier: V2Difficulty, fallback: string) => {
+    const r = modelCatalog?.routes?.[tier]
+    const cap = tier === 'easy' ? 'Easy' : tier === 'difficult' ? 'Difficult' : 'Medium'
+    if (r) return `${cap}: ${r.executor_name} → ${r.reviewer_name} Review`
+    return fallback
+  }
 
   const urgentCards = cards
     .filter((c) => c.status === 'inbox' && (c.severity === 'red' || c.severity === 'yellow' || c.severity === 'blue' || c.severity === 'purple'))
@@ -41,6 +56,7 @@ export function LaunchHomeView() {
       setActiveWorkspace('build')
       return
     }
+    if (activeProjectId) setDispatchProject(activeProjectId)
     const created = dispatchFirstMate(prompt)
     if (created) {
       setPrompt('')
@@ -115,13 +131,34 @@ export function LaunchHomeView() {
               <select
                 aria-label="Project"
                 className="v2-select"
-                value={dispatchProject}
-                onChange={(e) => setDispatchProject(e.target.value)}
+                value={activeProjectId ?? projects[0]?.id ?? ''}
+                onChange={(e) => {
+                  const id = e.target.value
+                  if (!id) return
+                  void selectProject(id)
+                  setDispatchProject(id)
+                }}
               >
-                <option value="portal-web">portal-web</option>
-                <option value="orca-slim">orca-slim</option>
-                <option value="copilot">copilot</option>
+                {projects.length === 0 ? (
+                  <option value="">No project registered…</option>
+                ) : (
+                  projects.map((p) => (
+                    <option key={p.id} value={p.id}>
+                      {p.name}
+                    </option>
+                  ))
+                )}
               </select>
+
+              <button
+                type="button"
+                className="v2-btn"
+                title="Add / register a local project folder"
+                onClick={() => void pickAndRegisterProject()}
+              >
+                <FolderPlus size={14} />
+                <span>Add Project</span>
+              </button>
 
               <select
                 aria-label="Difficulty and cross-family review"
@@ -129,10 +166,21 @@ export function LaunchHomeView() {
                 value={dispatchDifficulty}
                 onChange={(e) => setDispatchDifficulty(e.target.value as V2Difficulty)}
               >
-                <option value="easy">Easy: Haiku → GPT-5 Review</option>
-                <option value="medium">Medium: Sonnet → GPT-5 Review</option>
-                <option value="difficult">Difficult: Opus → GPT-5 Review</option>
+                <option value="easy">{tierLabel('easy', 'Easy: Auto (Fast → Cross-Family Review)')}</option>
+                <option value="medium">{tierLabel('medium', 'Medium: Auto (Balanced → Cross-Family Review)')}</option>
+                <option value="difficult">{tierLabel('difficult', 'Difficult: Auto (Flagship → Cross-Family Review)')}</option>
               </select>
+
+              <button
+                type="button"
+                className="v2-btn"
+                disabled={modelsLoading}
+                title="Re-detect live Copilot models & auto-update tier mapping"
+                aria-label="Refresh Copilot models"
+                onClick={() => void refreshModelCatalog(true)}
+              >
+                <RefreshCw size={13} />
+              </button>
 
               <button type="button" className="v2-btn" title="Voice dictation" aria-label="Voice dictation">
                 <Mic size={14} />

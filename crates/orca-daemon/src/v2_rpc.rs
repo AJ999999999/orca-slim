@@ -3,8 +3,8 @@ use crate::clerk::{
     DeterministicClerkBackend,
 };
 use crate::run::{
-    resolve_execution_model, BotManifest, BotRegistry, DagNode, DagNodeStatus, DagScheduler,
-    Difficulty, RoutingConfig,
+    resolve_execution_model, resolve_live_catalog, BotManifest, BotRegistry, DagNode,
+    DagNodeStatus, DagScheduler, Difficulty, LiveModelCatalog, RoutingConfig,
 };
 use crate::store::{
     rebuild_db, CardAttachments, CardGates, CardHeader, CardRow, CardSummary, KripkeState,
@@ -24,6 +24,7 @@ pub struct V2Runtime {
     pub dag: Mutex<DagScheduler>,
     pub clerk: ClerkQueue,
     pub ledger_lessons_path: PathBuf,
+    pub live_catalog: Mutex<Option<LiveModelCatalog>>,
 }
 
 impl V2Runtime {
@@ -44,7 +45,18 @@ impl V2Runtime {
             dag: Mutex::new(dag),
             clerk,
             ledger_lessons_path,
+            live_catalog: Mutex::new(None),
         })
+    }
+
+    pub async fn update_live_catalog(
+        &self,
+        raw_models: &[(String, String)],
+        source: &str,
+    ) -> LiveModelCatalog {
+        let catalog = resolve_live_catalog(&self.routing, raw_models, source);
+        *self.live_catalog.lock().await = Some(catalog.clone());
+        catalog
     }
 }
 
@@ -58,7 +70,7 @@ pub async fn try_handle_v2_rpc(
         "v2.first_mate.dispatch" => handle_first_mate_dispatch(v2, params).await,
         "v2.cards.list" => handle_cards_list(v2, params),
         "v2.cards.get" => handle_cards_get(v2, params),
-        "v2.cards.action" => handle_cards_action(v2, params),
+        "v2.cards.action" => handle_cards_action(v2, params).await,
         "v2.cards.reply" => handle_cards_reply(v2, params).await,
         "v2.campaign.dag" => handle_campaign_dag(v2, params).await,
         "v2.campaign.pause_node" => handle_campaign_pause_node(v2, params).await,
@@ -121,7 +133,17 @@ async fn handle_first_mate_dispatch(v2: &V2Runtime, params: &Value) -> Result<Va
         .and_then(Value::as_str)
         .map(Difficulty::from_str_lossy);
     let model_override = params.get("model_override").and_then(Value::as_str);
-    let route = resolve_execution_model(&v2.routing, difficulty, model_override, prompt, 2);
+    let mut route = resolve_execution_model(&v2.routing, difficulty, model_override, prompt, 2);
+    if model_override.is_none() {
+        if let Some(cat) = v2.live_catalog.lock().await.as_ref() {
+            if let Some(live) = cat.routes.get(route.difficulty.as_str()) {
+                route.executor_model = live.executor_id.clone();
+                route.executor_family = live.executor_family;
+                route.reviewer_model = live.reviewer_id.clone();
+                route.reviewer_family = live.reviewer_family;
+            }
+        }
+    }
 
     let now = Utc::now().to_rfc3339();
     let run_id = format!("run-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]);
@@ -258,7 +280,7 @@ fn handle_cards_get(v2: &V2Runtime, params: &Value) -> Result<Value> {
     Ok(json!({ "card": card }))
 }
 
-fn handle_cards_action(v2: &V2Runtime, params: &Value) -> Result<Value> {
+async fn handle_cards_action(v2: &V2Runtime, params: &Value) -> Result<Value> {
     let id = params.get("id").and_then(Value::as_str).ok_or_else(|| anyhow!("id required"))?;
     let action = params.get("action").and_then(Value::as_str).ok_or_else(|| anyhow!("action required"))?;
     let card = v2.store.get_card(id)?.ok_or_else(|| anyhow!("card '{id}' not found"))?;
@@ -347,11 +369,19 @@ fn handle_cards_action(v2: &V2Runtime, params: &Value) -> Result<Value> {
         "ask_second_model" => {
             let mut summary: CardSummary = serde_json::from_str(&card.summary_json)?;
             let exec_fam = crate::run::infer_model_family(&summary.header.executor_model);
-            let (rev_model, rev_fam) = crate::run::select_orthogonal_reviewer(
-                &v2.routing,
-                exec_fam,
-                crate::run::Difficulty::from_str_lossy(&summary.header.difficulty),
-            );
+            let diff = crate::run::Difficulty::from_str_lossy(&summary.header.difficulty);
+            let (rev_model, rev_fam) = {
+                let guard = v2.live_catalog.lock().await;
+                if let Some(live) = guard.as_ref().and_then(|c| c.routes.get(diff.as_str())) {
+                    if live.reviewer_family != exec_fam {
+                        (live.reviewer_id.clone(), live.reviewer_family)
+                    } else {
+                        crate::run::select_orthogonal_reviewer(&v2.routing, exec_fam, diff)
+                    }
+                } else {
+                    crate::run::select_orthogonal_reviewer(&v2.routing, exec_fam, diff)
+                }
+            };
             summary.attachments.second_opinion = Some(json!({
                 "reviewer_model": rev_model,
                 "reviewer_family": rev_fam.as_str(),

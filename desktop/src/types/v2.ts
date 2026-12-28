@@ -165,3 +165,30 @@ export interface V2MorningHealth {
   sleep_pending: number
   orphan_worktrees: number
 }
+
+export interface V2LiveModelEntry {
+  id: string
+  name: string
+  family: string
+  version: [number, number, number]
+  is_auto: boolean
+  is_paid: boolean
+  is_regional: boolean
+}
+
+export interface V2ResolvedTierRoute {
+  difficulty: V2Difficulty
+  executor_id: string
+  executor_name: string
+  executor_family: string
+  reviewer_id: string
+  reviewer_name: string
+  reviewer_family: string
+}
+
+export interface V2LiveModelCatalog {
+  source: string
+  models: V2LiveModelEntry[]
+  routes: Record<string, V2ResolvedTierRoute>
+  updated_at: string
+}

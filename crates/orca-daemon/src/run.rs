@@ -32,12 +32,16 @@ impl Difficulty {
     }
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[serde(rename_all = "snake_case")]
 pub enum ModelFamily {
     Anthropic,
     OpenAi,
     Google,
+    DeepSeek,
+    MiniMax,
+    Kimi,
+    Hunyuan,
     Local,
 }
 
@@ -47,7 +51,24 @@ impl ModelFamily {
             Self::Anthropic => "anthropic",
             Self::OpenAi => "openai",
             Self::Google => "google",
+            Self::DeepSeek => "deepseek",
+            Self::MiniMax => "minimax",
+            Self::Kimi => "kimi",
+            Self::Hunyuan => "hunyuan",
             Self::Local => "local",
+        }
+    }
+
+    pub fn from_str_lossy(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "anthropic" | "claude" => Self::Anthropic,
+            "openai" | "gpt" | "codex" => Self::OpenAi,
+            "google" | "gemini" => Self::Google,
+            "deepseek" => Self::DeepSeek,
+            "minimax" => Self::MiniMax,
+            "kimi" => Self::Kimi,
+            "hunyuan" | "hy" => Self::Hunyuan,
+            _ => Self::Local,
         }
     }
 }
@@ -57,7 +78,322 @@ pub fn infer_model_family(model: &str) -> ModelFamily {
         "anthropic" => ModelFamily::Anthropic,
         "openai" => ModelFamily::OpenAi,
         "google" => ModelFamily::Google,
+        "deepseek" => ModelFamily::DeepSeek,
+        "minimax" => ModelFamily::MiniMax,
+        "kimi" => ModelFamily::Kimi,
+        "hunyuan" => ModelFamily::Hunyuan,
         _ => ModelFamily::Local,
+    }
+}
+
+/// Extract `(major, minor, patch)` version tuple from any provider/Copilot model ID.
+/// Examples:
+/// - `gpt-6.1-sol` -> `(6, 1, 0)`
+/// - `gpt-6.3` -> `(6, 3, 0)`
+/// - `claude-sonnet-4.6` -> `(4, 6, 0)`
+/// - `claude-opus-5` -> `(5, 0, 0)`
+/// - `magpie/workbuddy-ai/deepseek-v4.1-flash` -> `(4, 1, 0)`
+/// - `magpie/workbuddy-ai/hy4.1-flash` -> `(4, 1, 0)`
+pub fn parse_semver_tuple(model_id: &str) -> (u32, u32, u32) {
+    let slug = model_id.rsplit('/').next().unwrap_or(model_id).to_ascii_lowercase();
+    let bytes = slug.as_bytes();
+    let mut best = (0u32, 0u32, 0u32);
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_digit() {
+            // Skip digits immediately attached to a 4-digit year-like number or hex-like run.
+            let mut nums = Vec::new();
+            let mut cur = i;
+            while cur < bytes.len() && nums.len() < 3 {
+                let start = cur;
+                while cur < bytes.len() && bytes[cur].is_ascii_digit() {
+                    cur += 1;
+                }
+                if start == cur {
+                    break;
+                }
+                if let Ok(n) = slug[start..cur].parse::<u32>() {
+                    nums.push(n);
+                }
+                if cur + 1 < bytes.len() && bytes[cur] == b'.' && bytes[cur + 1].is_ascii_digit() {
+                    cur += 1;
+                } else {
+                    break;
+                }
+            }
+            if !nums.is_empty() && nums[0] < 100 {
+                let cand = (
+                    nums[0],
+                    nums.get(1).copied().unwrap_or(0),
+                    nums.get(2).copied().unwrap_or(0),
+                );
+                if cand > best {
+                    best = cand;
+                }
+            }
+            i = cur.max(i + 1);
+            continue;
+        }
+        i += 1;
+    }
+    best
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LiveModelEntry {
+    pub id: String,
+    pub name: String,
+    pub family: ModelFamily,
+    pub version: (u32, u32, u32),
+    pub is_auto: bool,
+    pub is_paid: bool,
+    pub is_regional: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ResolvedTierRoute {
+    pub difficulty: Difficulty,
+    pub executor_id: String,
+    pub executor_name: String,
+    pub executor_family: ModelFamily,
+    pub reviewer_id: String,
+    pub reviewer_name: String,
+    pub reviewer_family: ModelFamily,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LiveModelCatalog {
+    pub source: String,
+    pub models: Vec<LiveModelEntry>,
+    pub routes: BTreeMap<String, ResolvedTierRoute>,
+    pub updated_at: String,
+}
+
+fn is_auto_model_id(id: &str) -> bool {
+    let lower = id.trim().to_ascii_lowercase();
+    lower == "auto" || lower.ends_with("/auto")
+}
+
+fn is_paid_model_id(id: &str) -> bool {
+    id.to_ascii_lowercase()
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|t| t == "paid")
+}
+
+fn is_regional_model_id(id: &str) -> bool {
+    id.to_ascii_lowercase()
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|t| matches!(t, "sg" | "eu" | "us" | "cn"))
+}
+
+fn is_fast_tier_model(entry: &LiveModelEntry) -> bool {
+    let lower = entry.id.to_ascii_lowercase();
+    lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|tok| matches!(tok, "haiku" | "flash" | "mini" | "nano" | "fast"))
+}
+
+fn variant_bonus(entry: &LiveModelEntry) -> u8 {
+    let lower = entry.id.to_ascii_lowercase();
+    if lower.contains("sol") || lower.contains("codex") || lower.contains("pro") {
+        2
+    } else if lower.contains("opus") || lower.contains("sonnet") || lower.contains("minimax") {
+        1
+    } else {
+        0
+    }
+}
+
+fn pick_best<'a>(candidates: &[&'a LiveModelEntry]) -> Option<&'a LiveModelEntry> {
+    candidates.iter().copied().max_by_key(|e| {
+        (
+            !e.is_paid,
+            !e.is_regional,
+            e.version,
+            variant_bonus(e),
+            std::cmp::Reverse(e.id.len()),
+        )
+    })
+}
+
+fn compact_display_name(entry: &LiveModelEntry) -> String {
+    let base = entry.name.split('·').next().unwrap_or(&entry.name).trim();
+    if !base.is_empty() && base.len() <= 32 {
+        return base.to_string();
+    }
+    entry.id.rsplit('/').next().unwrap_or(&entry.id).to_string()
+}
+
+fn reviewer_preferences<'a>(cfg: &'a RoutingConfig, exec_family: ModelFamily) -> Vec<ModelFamily> {
+    if let Some(list) = cfg.review_preferences.get(exec_family.as_str()) {
+        if !list.is_empty() {
+            return list
+                .iter()
+                .map(|s| ModelFamily::from_str_lossy(s))
+                .filter(|f| *f != exec_family)
+                .collect();
+        }
+    }
+    let defaults: &[ModelFamily] = match exec_family {
+        ModelFamily::Anthropic => &[ModelFamily::OpenAi, ModelFamily::Google, ModelFamily::DeepSeek, ModelFamily::MiniMax, ModelFamily::Kimi],
+        ModelFamily::OpenAi => &[ModelFamily::Anthropic, ModelFamily::Google, ModelFamily::DeepSeek, ModelFamily::MiniMax, ModelFamily::Kimi],
+        ModelFamily::Google => &[ModelFamily::Anthropic, ModelFamily::OpenAi, ModelFamily::DeepSeek, ModelFamily::MiniMax, ModelFamily::Kimi],
+        ModelFamily::MiniMax => &[ModelFamily::DeepSeek, ModelFamily::Kimi, ModelFamily::OpenAi, ModelFamily::Anthropic, ModelFamily::Google],
+        ModelFamily::DeepSeek => &[ModelFamily::MiniMax, ModelFamily::Kimi, ModelFamily::OpenAi, ModelFamily::Anthropic, ModelFamily::Google],
+        ModelFamily::Kimi | ModelFamily::Hunyuan => &[ModelFamily::DeepSeek, ModelFamily::MiniMax, ModelFamily::OpenAi, ModelFamily::Anthropic, ModelFamily::Google],
+        ModelFamily::Local => &[ModelFamily::OpenAi, ModelFamily::Anthropic, ModelFamily::DeepSeek, ModelFamily::MiniMax],
+    };
+    defaults.iter().copied().filter(|f| *f != exec_family).collect()
+}
+
+fn pick_tier_executor<'a>(
+    cfg: &RoutingConfig,
+    concrete: &[&'a LiveModelEntry],
+    tier: Difficulty,
+) -> Option<&'a LiveModelEntry> {
+    if concrete.is_empty() {
+        return None;
+    }
+    let selector = match tier {
+        Difficulty::Easy => cfg.easy_model.trim(),
+        Difficulty::Medium => cfg.medium_model.trim(),
+        Difficulty::Difficult => cfg.difficult_model.trim(),
+    };
+    // Explicit selector (`auto:*` is resolved dynamically below).
+    if !selector.is_empty() && !selector.starts_with("auto") {
+        if let Some((fam_s, sub)) = selector.split_once(':') {
+            let fam = ModelFamily::from_str_lossy(fam_s);
+            let sub_lower = sub.to_ascii_lowercase();
+            let filtered: Vec<&LiveModelEntry> = concrete
+                .iter()
+                .copied()
+                .filter(|e| {
+                    e.family == fam
+                        && (sub_lower == "latest" || e.id.to_ascii_lowercase().contains(&sub_lower))
+                })
+                .collect();
+            if let Some(best) = pick_best(&filtered) {
+                return Some(best);
+            }
+        } else if !cfg.auto_upgrade_latest {
+            if let Some(exact) = concrete.iter().copied().find(|e| e.id == selector) {
+                return Some(exact);
+            }
+        } else {
+            // Auto-upgrade pinned model ID to highest-version same-family model.
+            let fam = infer_model_family(selector);
+            let same_fam: Vec<&LiveModelEntry> = concrete.iter().copied().filter(|e| e.family == fam).collect();
+            if let Some(best) = pick_best(&same_fam) {
+                return Some(best);
+            }
+        }
+    }
+
+    // Dynamic Anthropic-first tier detection when Anthropic models exist in the live catalog.
+    let anthropic: Vec<&LiveModelEntry> = concrete
+        .iter()
+        .copied()
+        .filter(|e| e.family == ModelFamily::Anthropic)
+        .collect();
+    if !anthropic.is_empty() {
+        let keyword = match tier {
+            Difficulty::Easy => "haiku",
+            Difficulty::Medium => "sonnet",
+            Difficulty::Difficult => "opus",
+        };
+        let tier_hits: Vec<&LiveModelEntry> = anthropic
+            .iter()
+            .copied()
+            .filter(|e| e.id.to_ascii_lowercase().contains(keyword))
+            .collect();
+        if let Some(best) = pick_best(&tier_hits) {
+            return Some(best);
+        }
+        if let Some(best) = pick_best(&anthropic) {
+            return Some(best);
+        }
+    }
+
+    // Generic fallback for any live catalog (e.g. Magpie/WorkBuddy/OpenAI/Gemini).
+    match tier {
+        Difficulty::Easy => {
+            let fast: Vec<&LiveModelEntry> = concrete.iter().copied().filter(|e| is_fast_tier_model(e)).collect();
+            pick_best(&fast).or_else(|| pick_best(concrete))
+        }
+        Difficulty::Medium => {
+            let balanced: Vec<&LiveModelEntry> = concrete.iter().copied().filter(|e| !is_fast_tier_model(e)).collect();
+            pick_best(&balanced).or_else(|| pick_best(concrete))
+        }
+        Difficulty::Difficult => {
+            let flagship: Vec<&LiveModelEntry> = concrete.iter().copied().filter(|e| !is_fast_tier_model(e)).collect();
+            pick_best(&flagship).or_else(|| pick_best(concrete))
+        }
+    }
+}
+
+/// Build a live, version-aware catalog and Easy/Medium/Difficult orthogonal route table
+/// directly from Copilot's advertised model list.
+pub fn resolve_live_catalog(
+    cfg: &RoutingConfig,
+    raw_models: &[(String, String)],
+    source: &str,
+) -> LiveModelCatalog {
+    let models: Vec<LiveModelEntry> = raw_models
+        .iter()
+        .map(|(id, name)| LiveModelEntry {
+            id: id.clone(),
+            name: if name.trim().is_empty() { id.clone() } else { name.clone() },
+            family: infer_model_family(id),
+            version: parse_semver_tuple(id),
+            is_auto: is_auto_model_id(id),
+            is_paid: is_paid_model_id(id),
+            is_regional: is_regional_model_id(id),
+        })
+        .collect();
+    let concrete: Vec<&LiveModelEntry> = models.iter().filter(|m| !m.is_auto).collect();
+    let mut routes = BTreeMap::new();
+
+    for tier in [Difficulty::Easy, Difficulty::Medium, Difficulty::Difficult] {
+        let Some(exec) = pick_tier_executor(cfg, &concrete, tier) else {
+            continue;
+        };
+        let prefs = reviewer_preferences(cfg, exec.family);
+        let mut reviewer: Option<&LiveModelEntry> = None;
+        for fam in prefs {
+            let pool: Vec<&LiveModelEntry> = concrete.iter().copied().filter(|e| e.family == fam).collect();
+            if let Some(best) = pick_best(&pool) {
+                reviewer = Some(best);
+                break;
+            }
+        }
+        if reviewer.is_none() {
+            let other: Vec<&LiveModelEntry> = concrete
+                .iter()
+                .copied()
+                .filter(|e| e.family != exec.family && e.id != exec.id)
+                .collect();
+            reviewer = pick_best(&other);
+        }
+        let rev = reviewer.unwrap_or(exec);
+        routes.insert(
+            tier.as_str().to_string(),
+            ResolvedTierRoute {
+                difficulty: tier,
+                executor_id: exec.id.clone(),
+                executor_name: compact_display_name(exec),
+                executor_family: exec.family,
+                reviewer_id: rev.id.clone(),
+                reviewer_name: compact_display_name(rev),
+                reviewer_family: rev.family,
+            },
+        );
+    }
+
+    LiveModelCatalog {
+        source: source.to_string(),
+        models,
+        routes,
+        updated_at: Utc::now().to_rfc3339(),
     }
 }
 
@@ -66,6 +402,8 @@ pub struct RoutingConfig {
     pub easy_model: String,
     pub medium_model: String,
     pub difficult_model: String,
+    pub auto_upgrade_latest: bool,
+    pub review_preferences: BTreeMap<String, Vec<String>>,
     pub reviewer_for_anthropic: String,
     pub reviewer_for_anthropic_difficult: String,
     pub reviewer_for_openai: String,
@@ -79,11 +417,13 @@ pub struct RoutingConfig {
 impl Default for RoutingConfig {
     fn default() -> Self {
         Self {
-            easy_model: "claude-haiku-4.5".into(),
-            medium_model: "claude-sonnet-4.5".into(),
-            difficult_model: "claude-opus-4.5".into(),
-            reviewer_for_anthropic: "gpt-5-codex".into(),
-            reviewer_for_anthropic_difficult: "gpt-5".into(),
+            easy_model: "auto:easy".into(),
+            medium_model: "auto:medium".into(),
+            difficult_model: "auto:difficult".into(),
+            auto_upgrade_latest: true,
+            review_preferences: BTreeMap::new(),
+            reviewer_for_anthropic: "gpt-6.1-sol".into(),
+            reviewer_for_anthropic_difficult: "gpt-6.1-sol".into(),
             reviewer_for_openai: "claude-sonnet-4.5".into(),
             reviewer_for_openai_difficult: "claude-opus-4.5".into(),
             reviewer_for_google: "claude-sonnet-4.5".into(),
@@ -120,15 +460,31 @@ impl RoutingConfig {
                 ("routing", "easy") => cfg.easy_model = val.to_string(),
                 ("routing", "medium") => cfg.medium_model = val.to_string(),
                 ("routing", "difficult") => cfg.difficult_model = val.to_string(),
-                ("orthogonal_review", "anthropic") => cfg.reviewer_for_anthropic = val.to_string(),
-                ("orthogonal_review", "anthropic_difficult") => {
-                    cfg.reviewer_for_anthropic_difficult = val.to_string()
+                ("routing", "auto_upgrade_latest") => {
+                    cfg.auto_upgrade_latest = val.eq_ignore_ascii_case("true");
                 }
-                ("orthogonal_review", "openai") => cfg.reviewer_for_openai = val.to_string(),
-                ("orthogonal_review", "openai_difficult") => {
-                    cfg.reviewer_for_openai_difficult = val.to_string()
+                ("orthogonal_review", fam_key) => {
+                    if val.contains(',') {
+                        let list = val
+                            .split(',')
+                            .map(|s| s.trim().to_ascii_lowercase())
+                            .filter(|s| !s.is_empty())
+                            .collect();
+                        cfg.review_preferences.insert(fam_key.to_ascii_lowercase(), list);
+                    } else {
+                        match fam_key {
+                            "anthropic" => cfg.reviewer_for_anthropic = val.to_string(),
+                            "anthropic_difficult" => cfg.reviewer_for_anthropic_difficult = val.to_string(),
+                            "openai" => cfg.reviewer_for_openai = val.to_string(),
+                            "openai_difficult" => cfg.reviewer_for_openai_difficult = val.to_string(),
+                            "google" => cfg.reviewer_for_google = val.to_string(),
+                            _ => {
+                                cfg.review_preferences
+                                    .insert(fam_key.to_ascii_lowercase(), vec![val.to_ascii_lowercase()]);
+                            }
+                        }
+                    }
                 }
-                ("orthogonal_review", "google") => cfg.reviewer_for_google = val.to_string(),
                 ("scheduler", "max_concurrent_worktrees") => {
                     if let Ok(n) = val.parse::<usize>() {
                         cfg.max_concurrent_worktrees = n.clamp(1, 16);
@@ -198,9 +554,15 @@ pub fn resolve_execution_model(
         ov.trim().to_string()
     } else {
         match difficulty {
-            Difficulty::Easy => cfg.easy_model.clone(),
-            Difficulty::Medium => cfg.medium_model.clone(),
-            Difficulty::Difficult => cfg.difficult_model.clone(),
+            Difficulty::Easy => {
+                if cfg.easy_model.starts_with("auto") { "claude-haiku-4.5".into() } else { cfg.easy_model.clone() }
+            }
+            Difficulty::Medium => {
+                if cfg.medium_model.starts_with("auto") { "claude-sonnet-4.5".into() } else { cfg.medium_model.clone() }
+            }
+            Difficulty::Difficult => {
+                if cfg.difficult_model.starts_with("auto") { "claude-opus-4.5".into() } else { cfg.difficult_model.clone() }
+            }
         }
     };
     let executor_family = infer_model_family(&executor_model);
@@ -226,12 +588,14 @@ pub fn select_orthogonal_reviewer(
         (ModelFamily::OpenAi, Difficulty::Difficult) => cfg.reviewer_for_openai_difficult.clone(),
         (ModelFamily::OpenAi, _) => cfg.reviewer_for_openai.clone(),
         (ModelFamily::Google, _) => cfg.reviewer_for_google.clone(),
+        (ModelFamily::DeepSeek, _) => "minimax-m4".into(),
+        (ModelFamily::MiniMax | ModelFamily::Kimi | ModelFamily::Hunyuan, _) => "deepseek-v4.1-flash".into(),
         (ModelFamily::Local, _) => cfg.reviewer_for_openai.clone(),
     };
     let mut rev_family = infer_model_family(&model);
     if rev_family == executor_family {
         let fallback = if executor_family == ModelFamily::Anthropic {
-            "gpt-5-codex"
+            "gpt-6.1-sol"
         } else {
             "claude-sonnet-4.5"
         };
@@ -1088,6 +1452,66 @@ mod tests {
         let openai_run = resolve_execution_model(&cfg, Some(Difficulty::Medium), Some("gpt-5-codex"), "task", 2);
         assert_eq!(openai_run.executor_family, ModelFamily::OpenAi);
         assert_eq!(openai_run.reviewer_family, ModelFamily::Anthropic);
+    }
+
+    #[test]
+    fn live_catalog_maps_gpt_6_1_and_auto_upgrades_to_gpt_6_3() {
+        let cfg = RoutingConfig::default();
+        let cat_v1 = vec![
+            ("auto".into(), "Auto".into()),
+            ("claude-haiku-4.5".into(), "Claude Haiku 4.5".into()),
+            ("claude-sonnet-4.5".into(), "Claude Sonnet 4.5".into()),
+            ("claude-opus-4.5".into(), "Claude Opus 4.5".into()),
+            ("gpt-5-codex".into(), "GPT-5 Codex".into()),
+            ("gpt-6.1-sol".into(), "GPT-6.1 Sol".into()),
+        ];
+        let resolved_v1 = resolve_live_catalog(&cfg, &cat_v1, "copilot");
+        assert_eq!(resolved_v1.routes["easy"].executor_id, "claude-haiku-4.5");
+        assert_eq!(resolved_v1.routes["medium"].executor_id, "claude-sonnet-4.5");
+        assert_eq!(resolved_v1.routes["difficult"].executor_id, "claude-opus-4.5");
+        assert_eq!(resolved_v1.routes["medium"].reviewer_id, "gpt-6.1-sol");
+        assert_eq!(resolved_v1.routes["difficult"].reviewer_id, "gpt-6.1-sol");
+
+        // When Copilot upgrades gpt-6.1-sol -> gpt-6.3-sol, mapping auto-updates with zero config edits!
+        let mut cat_v2 = cat_v1.clone();
+        cat_v2.push(("gpt-6.3-sol".into(), "GPT-6.3 Sol".into()));
+        let resolved_v2 = resolve_live_catalog(&cfg, &cat_v2, "copilot");
+        assert_eq!(resolved_v2.routes["easy"].reviewer_id, "gpt-6.3-sol");
+        assert_eq!(resolved_v2.routes["medium"].reviewer_id, "gpt-6.3-sol");
+        assert_eq!(resolved_v2.routes["difficult"].reviewer_id, "gpt-6.3-sol");
+
+        // Also handles bare `gpt-6.3` replacing `gpt-6.1-sol`
+        let cat_v3: Vec<(String, String)> = cat_v1
+            .into_iter()
+            .filter(|(id, _)| id != "gpt-6.1-sol")
+            .chain(std::iter::once(("gpt-6.3".into(), "GPT-6.3".into())))
+            .collect();
+        let resolved_v3 = resolve_live_catalog(&cfg, &cat_v3, "copilot");
+        assert_eq!(resolved_v3.routes["medium"].reviewer_id, "gpt-6.3");
+    }
+
+    #[test]
+    fn live_catalog_maps_magpie_workbuddy_models_orthogonally() {
+        let cfg = RoutingConfig::default();
+        let raw = vec![
+            ("auto".into(), "Auto".into()),
+            ("magpie/copilot/auto".into(), "Auto · Copilot".into()),
+            ("magpie/workbuddy-ai/deepseek-v4.1-flash-sg".into(), "DeepSeek-V4.1-Flash (SG) · WorkBuddy AI".into()),
+            ("magpie/workbuddy-ai/deepseek-v4.1-flash".into(), "DeepSeek V4.1 Flash · WorkBuddy AI".into()),
+            ("magpie/workbuddy-ai/minimax-m4".into(), "MiniMax-M4 · WorkBuddy AI".into()),
+            ("magpie/workbuddy-ai/kimi-k3.2-flash".into(), "Kimi K3.2 Flash · WorkBuddy AI".into()),
+            ("magpie/workbuddy-ai/hy4.1-flash".into(), "Hy4.1 flash · WorkBuddy AI".into()),
+            ("magpie/workbuddy-ai/hy4.1-flash-paid".into(), "Hy4.1 flash (PAID) · WorkBuddy AI".into()),
+        ];
+        let resolved = resolve_live_catalog(&cfg, &raw, "copilot");
+        let easy = &resolved.routes["easy"];
+        let medium = &resolved.routes["medium"];
+        assert!(!easy.executor_id.contains("paid"));
+        assert!(!easy.reviewer_id.contains("-sg"));
+        assert_eq!(medium.executor_id, "magpie/workbuddy-ai/minimax-m4");
+        assert_eq!(medium.reviewer_id, "magpie/workbuddy-ai/deepseek-v4.1-flash");
+        assert_ne!(easy.executor_family, easy.reviewer_family);
+        assert_ne!(medium.executor_family, medium.reviewer_family);
     }
 
     #[test]

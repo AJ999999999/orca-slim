@@ -728,6 +728,16 @@
   display: none;
 }
 
+.topbar-add-project-btn {
+  flex-shrink: 0;
+}
+
+@media (max-width: 1023px) {
+  .topbar-add-project-label {
+    display: none;
+  }
+}
+
 /* ---------------------------------------------------------------------------
    Responsive Adaptation (Fluent 2 Compact < 640px & Tablet < 1024px)
    --------------------------------------------------------------------------- */

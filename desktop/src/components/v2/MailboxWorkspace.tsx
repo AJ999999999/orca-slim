@@ -17,6 +17,7 @@ import {
 } from 'lucide-react'
 import { useLayoutStore } from '../../stores/layoutStore'
 import { useV2Store } from '../../stores/v2Store'
+import { useWorkspaceStore } from '../../stores/workspaceStore'
 import type { V2MailboxFolder } from '../../types/v2'
 import { CampaignDagView } from './CampaignDagView'
 import { ProofCardView } from './ProofCardView'
@@ -38,6 +39,8 @@ export function MailboxWorkspace() {
   const setSearchQuery = useV2Store((s) => s.setSearchQuery)
   const toggleBot = useV2Store((s) => s.toggleBot)
   const setActiveWorkspace = useLayoutStore((s) => s.setActiveWorkspace)
+  const registeredProjects = useWorkspaceStore((s) => s.projects)
+  const pickAndRegisterProject = useWorkspaceStore((s) => s.pickAndRegisterProject)
 
   const [mobilePane, setMobilePane] = useState<'folders' | 'list' | 'detail'>('list')
 
@@ -57,7 +60,7 @@ export function MailboxWorkspace() {
   ]
 
   const campaigns = Array.from(new Set(cards.map((c) => c.campaign_id).filter(Boolean) as string[]))
-  const projects = Array.from(new Set(cards.map((c) => c.project_id)))
+  const projects = Array.from(new Set([...registeredProjects.map((p) => p.name), ...cards.map((c) => c.project_id)]))
 
   const filteredCards = cards.filter((c) => {
     if (selectedCampaignId && c.campaign_id !== selectedCampaignId) return false
@@ -147,7 +150,18 @@ export function MailboxWorkspace() {
             ))}
           </div>
 
-          <div className="v2-mb-section-title">Projects</div>
+          <div className="v2-control-row" style={{ justifyContent: 'space-between' }}>
+            <div className="v2-mb-section-title">Projects</div>
+            <button
+              type="button"
+              className="v2-btn v2-btn-sm"
+              title="Add project folder"
+              aria-label="Add project folder"
+              onClick={() => void pickAndRegisterProject()}
+            >
+              <Plus size={12} />
+            </button>
+          </div>
           <div className="v2-folder-list">
             {projects.map((pid) => (
               <button

@@ -27,7 +27,7 @@ CREATE TABLE IF NOT EXISTS runs (
     entry_point TEXT NOT NULL CHECK (entry_point IN ('chat','terminal','bot')),
     difficulty TEXT NOT NULL DEFAULT 'medium' CHECK (difficulty IN ('easy','medium','difficult')),
     model TEXT,
-    model_family TEXT CHECK (model_family IN ('anthropic','openai','google','local')),
+    model_family TEXT CHECK (model_family IN ('anthropic','openai','google','deepseek','minimax','kimi','hunyuan','local')),
     copilot_session_id TEXT,
     skill TEXT,
     worktree_path TEXT,
@@ -1102,10 +1102,18 @@ pub fn infer_family_str(model: &str) -> &'static str {
     let m = model.to_ascii_lowercase();
     if m.contains("claude") || m.contains("anthropic") || m.contains("haiku") || m.contains("sonnet") || m.contains("opus") {
         "anthropic"
-    } else if m.contains("gpt") || m.contains("codex") || m.contains("openai") || m.starts_with("o1") || m.starts_with("o3") || m.starts_with("o4") {
+    } else if m.contains("gpt") || m.contains("codex") || m.contains("openai") || m.contains("/o1") || m.contains("/o3") || m.contains("/o4") || m.starts_with("o1") || m.starts_with("o3") || m.starts_with("o4") {
         "openai"
     } else if m.contains("gemini") || m.contains("google") {
         "google"
+    } else if m.contains("deepseek") {
+        "deepseek"
+    } else if m.contains("minimax") {
+        "minimax"
+    } else if m.contains("kimi") {
+        "kimi"
+    } else if m.contains("hunyuan") || m.contains("/hy") || m.starts_with("hy") && m.chars().nth(2).is_some_and(|c| c.is_ascii_digit()) {
+        "hunyuan"
     } else {
         "local"
     }

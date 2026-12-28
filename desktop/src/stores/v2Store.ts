@@ -10,6 +10,7 @@ import {
   v2CardsReply,
   v2DashboardGet,
   v2FirstMateDispatch,
+  v2ModelsCatalog,
 } from '../rpc'
 import type {
   V2BotManifest,
@@ -19,6 +20,7 @@ import type {
   V2DetailTab,
   V2Difficulty,
   V2DispatchMode,
+  V2LiveModelCatalog,
   V2MailboxFolder,
   V2MorningHealth,
 } from '../types/v2'
@@ -92,12 +94,12 @@ const SEED_CARDS: V2CardRecord[] = [
         title: 'Pilot #1 — Login.vue migrated to Blazor component',
         breadcrumb: 'Campaign: Blazor > Portal > Run #1 (Sonnet)',
         executor_model: 'claude-sonnet-4.5',
-        reviewer_model: 'gpt-5-codex',
+        reviewer_model: 'auto-orthogonal',
         difficulty: 'medium',
       },
       ten_second_box: {
         done: 'Migrated Login.vue to Login.razor with state parity & SSO redirect intact.',
-        proof: 'dotnet test 14/14 green [fails-on-base ok] · Orthogonal GPT-5 Codex: HOLDS',
+        proof: 'dotnet test 14/14 green [fails-on-base ok] · Orthogonal Review: HOLDS',
         unproven: ['none'],
         silent_decisions: ['Kept legacy cookie path /auth/callback for rolling deploys'],
       },
@@ -118,8 +120,8 @@ const SEED_CARDS: V2CardRecord[] = [
         diff_ref: 'main...orca/pilot-login',
         tournament_gems: [],
         second_opinion: {
-          reviewer_model: 'gpt-5-codex',
-          reviewer_family: 'openai',
+          reviewer_model: 'auto-orthogonal',
+          reviewer_family: 'orthogonal',
           verdict: 'holds',
           note: 'Redirect URI validation and error boundaries match base behavior.',
           requested_at: '2026-12-27T10:20:00Z',
@@ -603,6 +605,8 @@ interface V2State {
   dagNodes: V2DagNode[]
   bots: V2BotManifest[]
   health: V2MorningHealth
+  modelCatalog: V2LiveModelCatalog | null
+  modelsLoading: boolean
   selectedFolder: V2MailboxFolder
   selectedCampaignId: string | null
   selectedProjectId: string | null
@@ -637,6 +641,7 @@ interface V2State {
   steerDagNode: (id: string, instruction: string) => void
   toggleBot: (id: string, enabled: boolean) => void
   saveBot: (bot: V2BotManifest) => void
+  refreshModelCatalog: (force?: boolean) => Promise<void>
   refreshFromDaemon: () => Promise<void>
 }
 
@@ -658,6 +663,8 @@ export const useV2Store = create<V2State>((set, get) => ({
     sleep_pending: 1,
     orphan_worktrees: 0,
   },
+  modelCatalog: null,
+  modelsLoading: false,
   selectedFolder: 'inbox',
   selectedCampaignId: null,
   selectedProjectId: null,
@@ -691,13 +698,10 @@ export const useV2Store = create<V2State>((set, get) => ({
   dispatchFirstMate: (rawPrompt) => {
     const prompt = rawPrompt.trim()
     if (!prompt) return null
-    const { dispatchDifficulty, dispatchMode, dispatchProject } = get()
-    const executor =
-      dispatchDifficulty === 'easy'
-        ? 'claude-haiku-4.5'
-        : dispatchDifficulty === 'difficult'
-          ? 'claude-opus-4.5'
-          : 'claude-sonnet-4.5'
+    const { dispatchDifficulty, dispatchMode, dispatchProject, modelCatalog } = get()
+    const liveRoute = modelCatalog?.routes?.[dispatchDifficulty]
+    const executor = liveRoute?.executor_id ?? `auto:${dispatchDifficulty}`
+    const reviewer = liveRoute?.reviewer_id ?? 'auto:orthogonal'
     const now = new Date().toISOString()
     const id = `card-disp-${Date.now()}`
     const card: V2CardRecord = {
@@ -717,12 +721,12 @@ export const useV2Store = create<V2State>((set, get) => ({
           title: prompt.slice(0, 72),
           breadcrumb: `${dispatchProject} > First Mate > ${dispatchMode}`,
           executor_model: executor,
-          reviewer_model: 'gpt-5-codex',
+          reviewer_model: reviewer,
           difficulty: dispatchDifficulty,
         },
         ten_second_box: {
-          done: `Dispatched (${dispatchMode}) to ${executor}.`,
-          proof: 'Orthogonal reviewer locked: gpt-5-codex (pending run).',
+          done: `Dispatched (${dispatchMode}) to ${liveRoute?.executor_name ?? executor}.`,
+          proof: `Orthogonal reviewer locked: ${liveRoute?.reviewer_name ?? reviewer} (pending run).`,
           unproven: ['Awaiting execution & verify.ps1 --check'],
           silent_decisions: [],
         },
@@ -785,6 +789,9 @@ export const useV2Store = create<V2State>((set, get) => ({
           return { ...c, mailbox_folder: 'archive', status: 'approved', is_read: true, updated_at: now }
         }
         if (action === 'ask_second_model') {
+          const liveRoute = get().modelCatalog?.routes?.[c.summary.header.difficulty]
+          const reviewerModel = liveRoute?.reviewer_id ?? c.summary.header.reviewer_model ?? 'auto:orthogonal'
+          const reviewerFamily = liveRoute?.reviewer_family ?? 'orthogonal'
           return {
             ...c,
             updated_at: now,
@@ -793,8 +800,8 @@ export const useV2Store = create<V2State>((set, get) => ({
               attachments: {
                 ...c.summary.attachments,
                 second_opinion: {
-                  reviewer_model: c.summary.header.executor_model.includes('claude') ? 'gpt-5-codex' : 'claude-sonnet-4.5',
-                  reviewer_family: c.summary.header.executor_model.includes('claude') ? 'openai' : 'anthropic',
+                  reviewer_model: reviewerModel,
+                  reviewer_family: reviewerFamily,
                   verdict: 'holds',
                   note: 'Orthogonal zero-history /critic review completed (no correlated blind spots found).',
                   requested_at: now,
@@ -901,8 +908,24 @@ export const useV2Store = create<V2State>((set, get) => ({
     }
   },
 
+  refreshModelCatalog: async (force = false) => {
+    if (!hasElectronBridge()) return
+    set({ modelsLoading: true })
+    try {
+      const catalog = await v2ModelsCatalog(force)
+      if (catalog && catalog.routes) {
+        set({ modelCatalog: catalog, modelsLoading: false })
+        return
+      }
+    } catch {
+      // Keep previous catalog gracefully.
+    }
+    set({ modelsLoading: false })
+  },
+
   refreshFromDaemon: async () => {
     if (!hasElectronBridge()) return
+    void get().refreshModelCatalog(false)
     try {
       const [botsRes, dashRes] = await Promise.all([v2BotsList(), v2DashboardGet()])
       set((s) => {
