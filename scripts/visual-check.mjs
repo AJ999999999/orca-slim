@@ -193,7 +193,8 @@ async function captureScenario(cdp, url, scenario) {
     terminalDockMaximized: false,
     theme: scenario.theme || 'dark',
   }
-  await cdp.send('Page.navigate', { url })
+  const targetUrl = scenario.query ? `${url}${scenario.query}` : url
+  await cdp.send('Page.navigate', { url: targetUrl })
   await new Promise((r) => setTimeout(r, 700))
 
   // Seed persisted layout & theme, then reload so React mounts cleanly in the target state.
@@ -353,11 +354,14 @@ async function main() {
       { name: 'desktop-1440-light-home', width: 1440, height: 900, theme: 'light', workspace: 'home' },
       { name: 'desktop-1440-dark-mailbox', width: 1440, height: 900, theme: 'dark', workspace: 'mailbox' },
       { name: 'desktop-1440-light-mailbox', width: 1440, height: 900, theme: 'light', workspace: 'mailbox' },
+      { name: 'desktop-1440-dark-dag', width: 1440, height: 900, theme: 'dark', workspace: 'mailbox', query: '?v2view=dag' },
+      { name: 'desktop-1440-light-dag', width: 1440, height: 900, theme: 'light', workspace: 'mailbox', query: '?v2view=dag' },
       { name: 'desktop-1440-dark-bots', width: 1440, height: 900, theme: 'dark', workspace: 'bots' },
       { name: 'compact-1024-dark-mailbox', width: 1024, height: 768, theme: 'dark', workspace: 'mailbox' },
       { name: 'compact-1024-dark-home', width: 1024, height: 768, theme: 'dark', workspace: 'home' },
       { name: 'mobile-390-dark-home', width: 390, height: 844, theme: 'dark', workspace: 'home', mobile: true },
       { name: 'mobile-390-dark-mailbox', width: 390, height: 844, theme: 'dark', workspace: 'mailbox', mobile: true },
+      { name: 'mobile-390-dark-dag', width: 390, height: 844, theme: 'dark', workspace: 'mailbox', query: '?v2view=dag', mobile: true },
       { name: 'mobile-390-light-bots', width: 390, height: 844, theme: 'light', workspace: 'bots', mobile: true },
       { name: 'desktop-1440-dark-build', width: 1440, height: 900, theme: 'dark', workspace: 'build' },
       { name: 'mobile-390-dark-build', width: 390, height: 844, theme: 'dark', workspace: 'build', mobile: true },

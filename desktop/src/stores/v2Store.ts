@@ -442,128 +442,176 @@ const SEED_CARDS: V2CardRecord[] = [
 const SEED_DAG: V2DagNode[] = [
   {
     id: 'W1',
-    label: 'Schema & Model',
+    label: 'Plan & Schema',
     depends_on: [],
-    est_minutes: 10,
+    est_minutes: 8,
     model: 'claude-sonnet-4.5',
-    role: 'worker',
-    is_critical_path: false,
+    role: 'planner',
+    is_critical_path: true,
     status: 'sealed',
     kripke: 'true',
-    latest_milestone: 'Sealed · 12/12 green',
-    handoff: makeHandoff('ws:w1', 'Schema & model layer', ['DTOs generated', 'Tests pass'], [], [], 'Unlocked R1', 2),
-    milestones: [{ phase: 'verify', label: 'dotnet test 12/12 green', raw_tool_count: 1, status: 'ok' }],
+    latest_milestone: 'Schema generated',
+    handoff: makeHandoff('ws:w1', 'Plan migration graph and DTO schema', ['Generated Blazor route map', 'Validated auth schema'], [], [], 'Unlocked W2, W3, W6', 2),
+    milestones: [
+      { phase: 'explore', label: '22 files searched across portal-web', raw_tool_count: 22, status: 'ok' },
+      { phase: 'verify', label: 'Schema validation passed', raw_tool_count: 1, status: 'ok' },
+    ],
     danger_flags: [],
     steering_notes: [],
   },
   {
     id: 'W2',
-    label: 'Auth Middleware',
-    depends_on: [],
-    est_minutes: 14,
-    model: 'claude-opus-4.5',
+    label: 'Auth Middlewares',
+    depends_on: ['W1'],
+    est_minutes: 10,
+    model: 'claude-haiku-4.5',
     role: 'worker',
-    is_critical_path: true,
-    status: 'blocked',
-    kripke: 'ungrounded',
-    latest_milestone: 'Blocked · assertion_count_dropped: -1',
-    handoff: makeHandoff('ws:w2', 'Auth middleware upgrade', ['Refactored refresh'], [], ['Dropped assertion'], 'Restore assertion', 3),
-    milestones: [{ phase: 'guard', label: 'Matzinger: assertion_count_dropped: -1', raw_tool_count: 1, status: 'blocked' }],
-    danger_flags: ['assertion_count_dropped: -1'],
+    is_critical_path: false,
+    status: 'sealed',
+    kripke: 'true',
+    latest_milestone: '12/12 passed',
+    handoff: makeHandoff('ws:w2', 'Migrate Auth middlewares', ['Ported cookie handler', '12/12 tests green'], [], [], 'Unlocked R1', 2),
+    milestones: [{ phase: 'verify', label: 'dotnet test 12/12 passed', raw_tool_count: 2, status: 'ok' }],
+    danger_flags: [],
     steering_notes: [],
   },
   {
     id: 'W3',
-    label: 'Shared DTO Contract',
-    depends_on: [],
-    est_minutes: 8,
+    label: 'Shared DTO Contracts',
+    depends_on: ['W1'],
+    est_minutes: 12,
+    model: 'claude-sonnet-4.5',
+    role: 'worker',
+    is_critical_path: true,
+    status: 'sealed',
+    kripke: 'true',
+    latest_milestone: 'fails-on-base verified',
+    handoff: makeHandoff('ws:w3', 'Shared DTO contract layer', ['Migrated LoginRequest/SessionDto', 'fails-on-base red confirmed'], [], [], 'Unlocked R2', 2),
+    milestones: [{ phase: 'verify', label: 'fails-on-base verified', raw_tool_count: 1, status: 'ok' }],
+    danger_flags: [],
+    steering_notes: [],
+  },
+  {
+    id: 'W6',
+    label: 'API Endpoints',
+    depends_on: ['W1'],
+    est_minutes: 9,
     model: 'claude-haiku-4.5',
     role: 'worker',
     is_critical_path: false,
-    status: 'running',
-    kripke: 'ungrounded',
-    latest_milestone: 'Explored 18 files',
-    handoff: makeHandoff('ws:w3', 'Shared DTO contract', ['Read existing schemas'], ['Updating exports'], [], 'Finish exports', 1),
-    milestones: [{ phase: 'explore', label: 'Explored 18 files', raw_tool_count: 18, status: 'ok' }],
+    status: 'sealed',
+    kripke: 'true',
+    latest_milestone: '6/6 passed',
+    handoff: makeHandoff('ws:w6', 'Align API endpoints with Blazor client', ['Mapped 6 endpoints', '6/6 integration tests passed'], [], [], 'Unlocked W7', 1),
+    milestones: [{ phase: 'verify', label: '6/6 endpoint tests passed', raw_tool_count: 6, status: 'ok' }],
     danger_flags: [],
     steering_notes: [],
   },
   {
     id: 'R1',
-    label: 'GPT-5 Critic (W1)',
-    depends_on: ['W1'],
-    est_minutes: 5,
+    label: 'Cross-Family Review',
+    depends_on: ['W2'],
+    est_minutes: 4,
     model: 'gpt-5-codex',
     role: 'critic',
     is_critical_path: false,
     status: 'sealed',
     kripke: 'true',
-    latest_milestone: 'HOLDS — zero defects',
-    handoff: makeHandoff('ws:r1', 'Cross-family review W1', ['Verified diff'], [], [], 'Unlocked W4', 1),
-    milestones: [{ phase: 'stage', label: 'Critic verdict: HOLDS', raw_tool_count: 1, status: 'ok' }],
+    latest_milestone: 'STATUS: APPROVED',
+    handoff: makeHandoff('ws:r1', 'Zero-history cross-family audit for W2', ['No correlated blind spots found'], [], [], 'Unlocked W4', 1),
+    milestones: [{ phase: 'review', label: 'GPT cross-family audit approved', raw_tool_count: 1, status: 'ok' }],
+    danger_flags: [],
+    steering_notes: [],
+  },
+  {
+    id: 'R2',
+    label: 'Cross-Family Review',
+    depends_on: ['W3'],
+    est_minutes: 5,
+    model: 'gpt-5-codex',
+    role: 'critic',
+    is_critical_path: true,
+    status: 'sealed',
+    kripke: 'true',
+    latest_milestone: 'STATUS: APPROVED',
+    handoff: makeHandoff('ws:r2', 'Zero-history cross-family audit for W3', ['DTO contracts match base behavior'], [], [], 'Unlocked W5', 1),
+    milestones: [{ phase: 'review', label: 'GPT cross-family audit approved', raw_tool_count: 1, status: 'ok' }],
     danger_flags: [],
     steering_notes: [],
   },
   {
     id: 'W4',
-    label: 'Repository Layer',
+    label: 'Repository & DB',
     depends_on: ['R1'],
     est_minutes: 11,
     model: 'claude-sonnet-4.5',
     role: 'worker',
     is_critical_path: false,
     status: 'running',
-    kripke: 'ungrounded',
-    latest_milestone: 'Unlocked early (ignored W2/W3)',
-    handoff: makeHandoff('ws:w4', 'Repository layer', ['Started early after R1'], ['Writing queries'], [], 'Run unit tests', 2),
-    milestones: [{ phase: 'edit', label: 'Edited 2 files (+68 / -12)', raw_tool_count: 2, status: 'ok' }],
+    kripke: 'true',
+    latest_milestone: 'Edit: AuthService.cs (+142, -38)',
+    handoff: makeHandoff('ws:w4', 'Repository layer adaptation', ['Read repository contracts'], ['Updating AuthService.cs'], [], 'Run repository tests', 2),
+    milestones: [{ phase: 'edit', label: 'AuthService.cs (+142, -38)', raw_tool_count: 4, status: 'ok' }],
     danger_flags: [],
     steering_notes: [],
   },
   {
     id: 'W5',
-    label: 'API Controller',
-    depends_on: ['W2'],
-    est_minutes: 12,
+    label: 'Blazor Login & UI',
+    depends_on: ['R2'],
+    est_minutes: 13,
     model: 'claude-sonnet-4.5',
     role: 'worker',
     is_critical_path: true,
-    status: 'paused',
-    kripke: 'ungrounded',
-    latest_milestone: 'Paused (upstream W2 blocked)',
-    handoff: makeHandoff('ws:w5', 'API controllers', [], [], ['Waiting on W2'], 'Resume after W2 fix', 1),
-    milestones: [],
+    status: 'running',
+    kripke: 'true',
+    latest_milestone: 'dotnet test: 14/14 passed',
+    handoff: makeHandoff(
+      'ws:w5',
+      'Migrate Vue login component to Blazor with session state parity',
+      ['Vue login component migrated to Blazor', 'Session state verified', 'dotnet test --filter LoginTests → 14 passed (fails-on-base red verified)'],
+      ['Cross-family review in progress'],
+      [],
+      'Await critic sign-off to unlock W8',
+      3,
+    ),
+    milestones: [
+      { phase: 'explore', label: '38 files searched, 12 files viewed (122 tool calls collapsed)', raw_tool_count: 122, status: 'ok' },
+      { phase: 'edit', label: 'AuthService.cs, Login.razor (+142, -38 lines)', raw_tool_count: 3, status: 'ok' },
+      { phase: 'verify', label: 'dotnet test → 14/14 PASSED', raw_tool_count: 2, status: 'ok' },
+      { phase: 'review', label: 'Cross-family review in progress…', raw_tool_count: 1, status: 'running' },
+    ],
     danger_flags: [],
     steering_notes: [],
   },
   {
-    id: 'W6',
-    label: 'Blazor Pages',
-    depends_on: ['W3'],
-    est_minutes: 9,
-    model: 'claude-sonnet-4.5',
+    id: 'W7',
+    label: 'Front-End Routing',
+    depends_on: ['W6'],
+    est_minutes: 8,
+    model: 'gpt-5-codex',
     role: 'worker',
     is_critical_path: false,
-    status: 'pending',
+    status: 'blocked',
     kripke: 'ungrounded',
-    latest_milestone: 'Waiting on W3',
-    handoff: makeHandoff('ws:w6', 'Blazor UI pages', [], [], [], 'Start after W3', 1),
-    milestones: [],
-    danger_flags: [],
+    latest_milestone: 'UNGROUNDED: 2 untested files',
+    handoff: makeHandoff('ws:w7', 'Update Blazor fallback routing', ['Updated RouteMap.cs'], [], ['2 modified files lack test coverage'], 'Add route tests before unblocking', 2),
+    milestones: [{ phase: 'guard', label: 'Matzinger: 2 untested files', raw_tool_count: 1, status: 'blocked' }],
+    danger_flags: ['untested_files: 2'],
     steering_notes: [],
   },
   {
     id: 'W8',
-    label: 'Integration Verify',
-    depends_on: ['W4', 'W5', 'W6'],
-    est_minutes: 6,
-    model: 'claude-sonnet-4.5',
+    label: 'Integration & E2E',
+    depends_on: ['W4', 'W5', 'W7'],
+    est_minutes: 7,
+    model: 'claude-opus-4.5',
     role: 'eval',
     is_critical_path: true,
-    status: 'paused',
+    status: 'pending',
     kripke: 'ungrounded',
-    latest_milestone: 'Paused on critical path',
-    handoff: makeHandoff('ws:w8', 'End-to-end verification', [], [], ['Waiting on W5'], 'Run golden suite', 1),
+    latest_milestone: 'Waiting for W4, W5, W7',
+    handoff: makeHandoff('ws:w8', 'Integration and E2E validation suite', [], [], ['Waiting on W4, W5, W7'], 'Run golden E2E suite', 1),
     milestones: [],
     danger_flags: [],
     steering_notes: [],
@@ -684,10 +732,12 @@ interface V2State {
   ) => Promise<V2RunRecord | V2CardRecord | null>
   openSessionInLiveChat: (projectId: string | null, worktreeId: string | null, sessionId: string | null) => Promise<void>
   clearDispatchError: () => void
-  performCardAction: (id: string, action: 'approve' | 'approve_as_precedent' | 'reject' | 'flag' | 'remind_later' | 'ask_second_model', remindAt?: string) => boolean
+  performCardAction: (id: string, action: 'approve' | 'approve_as_precedent' | 'reject' | 'archive' | 'flag' | 'remind_later' | 'ask_second_model', remindAt?: string) => boolean
   replyToCard: (id: string, text: string) => void
   pauseDagNode: (id: string) => void
   pauseDagDownstream: (id: string) => void
+  pauseCampaign: () => void
+  resumeCampaign: () => void
   steerDagNode: (id: string, instruction: string) => void
   toggleBot: (id: string, enabled: boolean) => void
   saveBot: (bot: V2BotManifest) => void
@@ -701,6 +751,12 @@ function isApproveBlocked(card: V2CardRecord): boolean {
     card.summary.gates.danger_flags.length > 0 ||
     !card.summary.gates.can_quick_approve
   )
+}
+
+function isPreviewDagMode(): boolean {
+  if (hasElectronBridge()) return false
+  if (typeof window === 'undefined') return false
+  return new URLSearchParams(window.location.search).get('v2view') === 'dag'
 }
 
 export const useV2Store = create<V2State>((set, get) => ({
@@ -719,11 +775,11 @@ export const useV2Store = create<V2State>((set, get) => ({
   dispatching: false,
   dispatchError: null,
   selectedFolder: 'inbox',
-  selectedCampaignId: null,
+  selectedCampaignId: isPreviewDagMode() ? 'camp-blazor' : null,
   selectedProjectId: null,
-  mailboxSubView: 'cards',
+  mailboxSubView: isPreviewDagMode() ? 'dag' : 'cards',
   selectedCardId: hasElectronBridge() ? null : SEED_CARDS[0].id,
-  selectedDagNodeId: null,
+  selectedDagNodeId: hasElectronBridge() ? null : 'W5',
   detailTab: 'summary',
   searchQuery: '',
   dispatchMode: 'direct',
@@ -899,6 +955,7 @@ export const useV2Store = create<V2State>((set, get) => ({
         if (action === 'flag') return { ...c, is_flagged: !c.is_flagged, updated_at: now }
         if (action === 'remind_later') return { ...c, remind_at: remindAt ?? new Date(Date.now() + 3600_000).toISOString(), updated_at: now }
         if (action === 'reject') return { ...c, mailbox_folder: 'archive', status: 'rejected', is_read: true, updated_at: now }
+        if (action === 'archive') return { ...c, mailbox_folder: 'archive', status: 'archived', is_read: true, updated_at: now }
         if (action === 'approve' || action === 'approve_as_precedent') {
           return { ...c, mailbox_folder: 'archive', status: 'approved', is_read: true, updated_at: now }
         }
@@ -983,6 +1040,32 @@ export const useV2Store = create<V2State>((set, get) => ({
     if (hasElectronBridge()) {
       void v2CampaignPauseDownstream(id).catch(() => {})
     }
+  },
+
+  pauseCampaign: () => {
+    const targets = get().dagNodes.filter((n) => n.status === 'running' || n.status === 'pending' || n.status === 'ready')
+    set((s) => ({
+      dagNodes: s.dagNodes.map((n) =>
+        n.status === 'running' || n.status === 'pending' || n.status === 'ready'
+          ? { ...n, status: 'paused', latest_milestone: 'Campaign paused by human' }
+          : n,
+      ),
+    }))
+    if (hasElectronBridge()) {
+      for (const n of targets) {
+        void v2CampaignPauseNode(n.id).catch(() => {})
+      }
+    }
+  },
+
+  resumeCampaign: () => {
+    set((s) => ({
+      dagNodes: s.dagNodes.map((n) =>
+        n.status === 'paused'
+          ? { ...n, status: 'running', latest_milestone: 'Resumed by human' }
+          : n,
+      ),
+    }))
   },
 
   steerDagNode: (id, instruction) => {

@@ -351,6 +351,9 @@ async fn handle_cards_action(v2: &V2Runtime, params: &Value) -> Result<Value> {
         "reject" => {
             v2.store.update_card(&card.project_id, id, Some("archive".into()), Some("rejected".into()), Some(1), None, None, None, None)?;
         }
+        "archive" => {
+            v2.store.update_card(&card.project_id, id, Some("archive".into()), Some("archived".into()), Some(1), None, None, None, None)?;
+        }
         "flag" => {
             let next_flag = if card.is_flagged == 0 { 1 } else { 0 };
             v2.store.update_card(&card.project_id, id, None, None, None, Some(next_flag), None, None, None)?;

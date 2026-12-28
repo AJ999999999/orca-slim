@@ -3,6 +3,7 @@ import { useAmbientStore } from '../../stores/ambientStore'
 import { useLayoutStore } from '../../stores/layoutStore'
 import { useReviewInboxStore } from '../../stores/reviewInboxStore'
 import { useSchedulerStore } from '../../stores/schedulerStore'
+import { useV2Store } from '../../stores/v2Store'
 import type { WorkspaceMode } from '../../types/workbench'
 import {
   loadMemoryWorkspace,
@@ -31,12 +32,15 @@ export function ActivityRail() {
     (s) => s.liveState?.review_wip ?? s.blockingPrompts.length + s.deliverables.length,
   )
   const pendingOutboxCount = useAmbientStore((s) => s.pendingOutboxCount)
+  const v2InboxCount = useV2Store(
+    (s) => s.cards.filter((c) => c.mailbox_folder === 'inbox' && c.status === 'inbox').length,
+  )
   const activeBotsCount = useAmbientStore((s) => s.activeBotsCount)
   const readyBotGatesCount = useAmbientStore((s) => s.readyBotGatesCount)
   const watchdogStatus = useAmbientStore((s) => s.watchdogStatus)
   const unreadBriefingsCount = useAmbientStore((s) => s.unreadBriefingsCount)
 
-  const triageAttentionCount = pendingGatesCount + pendingOutboxCount + reviewWip
+  const triageAttentionCount = pendingGatesCount + pendingOutboxCount + reviewWip + v2InboxCount
   const fleetActive = activeBotsCount > 0 || readyBotGatesCount > 0
   const memoryAlert =
     watchdogStatus === 'alert'

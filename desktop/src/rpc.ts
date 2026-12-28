@@ -1265,7 +1265,7 @@ export const v2CardsList = (params: { folder?: string; flagged_only?: boolean } 
 
 export const v2CardsAction = (params: {
   id: string
-  action: 'approve' | 'approve_as_precedent' | 'reject' | 'flag' | 'remind_later' | 'mark_read' | 'ask_second_model'
+  action: 'approve' | 'approve_as_precedent' | 'reject' | 'archive' | 'flag' | 'remind_later' | 'mark_read' | 'ask_second_model'
   remind_at?: string
   allowed_prefixes?: string[]
   allowed_suffixes?: string[]
