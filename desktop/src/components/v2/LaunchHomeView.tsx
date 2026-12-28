@@ -77,7 +77,7 @@ export function LaunchHomeView() {
   const setDispatchDifficulty = useV2Store((s) => s.setDispatchDifficulty)
   const setDispatchProject = useV2Store((s) => s.setDispatchProject)
   const refreshModelCatalog = useV2Store((s) => s.refreshModelCatalog)
-  const dispatchFirstMate = useV2Store((s) => s.dispatchFirstMate)
+  const dispatchHelm = useV2Store((s) => s.dispatchHelm)
   const openSessionInLiveChat = useV2Store((s) => s.openSessionInLiveChat)
   const selectCard = useV2Store((s) => s.selectCard)
   const setSelectedFolder = useV2Store((s) => s.setSelectedFolder)
@@ -199,7 +199,7 @@ export function LaunchHomeView() {
     }
     if (!fullPrompt && images.length === 0) return
 
-    const res = await dispatchFirstMate(fullPrompt, {
+    const res = await dispatchHelm(fullPrompt, {
       projectId: activeProject?.id,
       projectName: activeProject?.name,
       worktreeId: activeWorktreeId,
@@ -293,12 +293,12 @@ export function LaunchHomeView() {
               </button>
             </div>
 
-            {/* 'ASK FIRST MATE' COMMAND COMPOSER */}
-            <section className="v2-command-deck" aria-label="Ask First Mate Command Composer">
+            {/* 'ASK HELM' COMMAND COMPOSER */}
+            <section className="v2-command-deck" aria-label="Ask Helm Command Composer">
               <div className="v2-composer-heading">
-                <div className="v2-eyebrow">&apos;ASK FIRST MATE&apos; COMMAND COMPOSER</div>
+                <div className="v2-eyebrow">&apos;ASK HELM&apos; COMMAND COMPOSER</div>
                 <h1 className="v2-command-title">
-                  {getTimeGreeting()} — What should First Mate orchestrate today?
+                  {getTimeGreeting()} — What should Helm orchestrate today?
                 </h1>
               </div>
 

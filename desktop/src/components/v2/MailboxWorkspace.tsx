@@ -1,6 +1,7 @@
 import { useState } from 'react'
 import { ArrowLeft, Search, Star } from 'lucide-react'
 import { useV2Store } from '../../stores/v2Store'
+import { useWorkspaceStore } from '../../stores/workspaceStore'
 import type { V2MailboxFolder } from '../../types/v2'
 import { CampaignDagView } from './CampaignDagView'
 import { ProofCardView } from './ProofCardView'
@@ -19,16 +20,27 @@ export function MailboxWorkspace() {
   const setMailboxSubView = useV2Store((s) => s.setMailboxSubView)
   const selectCard = useV2Store((s) => s.selectCard)
   const setSearchQuery = useV2Store((s) => s.setSearchQuery)
+  const registeredProjects = useWorkspaceStore((s) => s.projects)
 
   const [mobilePane, setMobilePane] = useState<'folders' | 'list' | 'detail'>('list')
   const [quickAll, setQuickAll] = useState(false)
+
+  const selectedProjectObj = selectedProjectId
+    ? registeredProjects.find((p) => p.id === selectedProjectId)
+    : undefined
 
   const inboxCount = cards.filter((c) => c.mailbox_folder === 'inbox' && c.status === 'inbox').length
 
   const filteredCards = cards.filter((c) => {
     if (!quickAll) {
       if (selectedCampaignId && c.campaign_id !== selectedCampaignId) return false
-      if (selectedProjectId && c.project_id !== selectedProjectId) return false
+      if (selectedProjectId) {
+        const matchesId = c.project_id === selectedProjectId
+        const matchesLegacyName =
+          selectedProjectObj &&
+          c.project_id.toLowerCase() === selectedProjectObj.name.toLowerCase()
+        if (!matchesId && !matchesLegacyName) return false
+      }
       if (!selectedCampaignId && !selectedProjectId) {
         if (selectedFolder === 'flagged' && !c.is_flagged) return false
         else if (selectedFolder === 'reminders' && !c.remind_at) return false
@@ -96,7 +108,12 @@ export function MailboxWorkspace() {
                     ? 'All Cards'
                     : selectedCampaignId === 'camp-blazor'
                       ? 'Blazor Migration'
-                      : (selectedCampaignId ?? selectedProjectId ?? selectedFolder.replace('_', ' '))}{' '}
+                      : (selectedCampaignId ??
+                        selectedProjectObj?.name ??
+                        (selectedProjectId
+                          ? (cards.find((c) => c.project_id === selectedProjectId)?.project_name ??
+                            selectedProjectId)
+                          : selectedFolder.replace('_', ' ')))}{' '}
                   ({filteredCards.length})
                 </span>
                 {selectedCampaignId && (
@@ -186,6 +203,25 @@ export function MailboxWorkspace() {
                             {c.summary.gates.danger_flags[0]}
                           </span>
                         )}
+                        {c.resolution?.status === 'merged' ? (
+                          <span className="v2-pill v2-pill-ok">
+                            Merged{c.resolution.commit_sha ? ` @ ${c.resolution.commit_sha}` : ''}
+                          </span>
+                        ) : c.resolution?.status === 'revising' ? (
+                          <span className="v2-pill v2-pill-warn">Revising…</span>
+                        ) : c.resolution?.status === 'conflict' ? (
+                          <span className="v2-pill v2-pill-danger">Merge Conflict</span>
+                        ) : c.resolution?.status === 'reverted' ? (
+                          <span className="v2-pill v2-pill-warn">Reverted</span>
+                        ) : c.status === 'approved' ? (
+                          <span className="v2-pill v2-pill-ok">Approved</span>
+                        ) : c.status === 'rejected' ? (
+                          <span className="v2-pill v2-pill-danger">Discarded</span>
+                        ) : c.status === 'archived' ? (
+                          <span className="v2-pill">Archived</span>
+                        ) : c.task_branch ? (
+                          <span className="v2-pill v2-pill-info truncate">{c.task_branch}</span>
+                        ) : null}
                       </div>
                       <div className="v2-card-row-done truncate">
                         Done: {c.summary.ten_second_box.done}

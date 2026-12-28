@@ -11,12 +11,15 @@ import {
   Clock,
   FileCode2,
   Flag,
+  GitBranch,
   Image as ImageIcon,
   Loader2,
+  RotateCcw,
   Send,
   ShieldAlert,
   Star,
   TerminalSquare,
+  Undo2,
   X,
   Zap,
 } from 'lucide-react'
@@ -99,6 +102,7 @@ export function ProofCardView({ card, onMobileBack }: Props) {
   const detailTab = useV2Store((s) => s.detailTab)
   const setDetailTab = useV2Store((s) => s.setDetailTab)
   const performCardAction = useV2Store((s) => s.performCardAction)
+  const actionPending = useV2Store((s) => Boolean(s.actionPendingByCard[card.id]))
   const replyToCard = useV2Store((s) => s.replyToCard)
   const openSessionInLiveChat = useV2Store((s) => s.openSessionInLiveChat)
 
@@ -113,6 +117,11 @@ export function ProofCardView({ card, onMobileBack }: Props) {
 
   const locked = isApproveBlocked(card)
   const isPilot = card.card_type === 'pilot_review'
+  const resolution = card.resolution ?? null
+  const isRevising = resolution?.status === 'revising'
+  const isConflict = resolution?.status === 'conflict'
+  const isResolved = card.status !== 'inbox' && !isRevising && !isConflict
+  const checkedObligations = card.checked_obligations ?? []
   const { ten_second_box: box, gates, header, compressed_milestones: milestones, attachments } =
     card.summary
 
@@ -158,18 +167,36 @@ export function ProofCardView({ card, onMobileBack }: Props) {
       }
       if (e.ctrlKey || e.metaKey || e.altKey) return
       const key = e.key.toLowerCase()
+      if (isResolved || actionPending || isRevising) {
+        if (key === 'h') {
+          e.preventDefault()
+          setRemindOpen((v) => !v)
+        }
+        return
+      }
       if (key === 'a' && !locked) {
         e.preventDefault()
-        performCardAction(card.id, 'approve')
+        if (vm.archetype === 'decision' && vm.choices.length > 0) {
+          const picked =
+            vm.choices.find((c) => c.id === selectedChoiceId) ??
+            vm.choices.find((c) => c.recommended || c.is_default) ??
+            vm.choices[0]
+          void performCardAction(card.id, 'approve', {
+            choiceId: picked.id,
+            choiceText: picked.summary,
+          })
+        } else {
+          void performCardAction(card.id, 'approve')
+        }
       } else if (key === 'p' && isPilot && !locked) {
         e.preventDefault()
-        performCardAction(card.id, 'approve_as_precedent')
+        void performCardAction(card.id, 'approve_as_precedent')
       } else if (key === 'r') {
         e.preventDefault()
-        performCardAction(card.id, 'reject')
+        void performCardAction(card.id, 'reject')
       } else if (key === '2') {
         e.preventDefault()
-        performCardAction(card.id, 'ask_second_model')
+        void performCardAction(card.id, 'ask_second_model')
       } else if (key === 'h') {
         e.preventDefault()
         setRemindOpen((v) => !v)
@@ -177,7 +204,18 @@ export function ProofCardView({ card, onMobileBack }: Props) {
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
-  }, [card.id, isPilot, locked, performCardAction])
+  }, [
+    actionPending,
+    card.id,
+    isPilot,
+    isRevising,
+    isResolved,
+    locked,
+    performCardAction,
+    selectedChoiceId,
+    vm.archetype,
+    vm.choices,
+  ])
 
   const submitReply = (overrideText?: string) => {
     const txt = (overrideText ?? replyDraft).trim()
@@ -187,10 +225,56 @@ export function ProofCardView({ card, onMobileBack }: Props) {
   }
 
   const handleConfirmChoice = () => {
-    const choice = vm.choices.find((c) => c.id === selectedChoiceId)
-    if (!choice) return
-    submitReply(`Decision: ${choice.label} — ${choice.summary}`)
+    const choice =
+      vm.choices.find((c) => c.id === selectedChoiceId) ??
+      vm.choices.find((c) => c.recommended || c.is_default) ??
+      vm.choices[0]
+    if (!choice) {
+      void performCardAction(card.id, 'approve')
+      return
+    }
+    void performCardAction(card.id, 'approve', {
+      choiceId: choice.id,
+      choiceText: choice.summary,
+    })
   }
+
+  const statusTone =
+    resolution?.status === 'merged' || resolution?.status === 'approved' || card.status === 'approved'
+      ? 'tone-ok'
+      : resolution?.status === 'conflict' || resolution?.status === 'discarded' || card.status === 'rejected'
+        ? 'tone-danger'
+        : resolution?.status === 'revising' || resolution?.status === 'reverted' || resolution?.status === 'revised'
+          ? 'tone-warn'
+          : 'tone-neutral'
+
+  const statusTitle =
+    resolution?.status === 'merged'
+      ? `Merged into ${resolution.target_branch ?? card.base_branch ?? 'main'}`
+      : resolution?.status === 'reverted'
+        ? 'Merge Reverted'
+        : resolution?.status === 'conflict'
+          ? `Merge Blocked — Conflict`
+          : resolution?.status === 'revising'
+            ? 'Helm is revising in isolated worktree…'
+            : resolution?.status === 'revised'
+              ? 'Revised in place — ready for review'
+              : resolution?.status === 'discarded' || card.status === 'rejected'
+                ? 'Discarded'
+                : resolution?.status === 'approved' || card.status === 'approved'
+                  ? 'Approved'
+                  : 'Archived'
+
+  const resolvedBadgeLabel =
+    resolution?.status === 'merged'
+      ? `Merged${resolution.commit_sha ? ` @ ${resolution.commit_sha}` : ''}`
+      : resolution?.status === 'reverted'
+        ? `Reverted${resolution.revert_sha ? ` @ ${resolution.revert_sha}` : ''}`
+        : card.status === 'approved'
+          ? 'Approved'
+          : card.status === 'rejected'
+            ? 'Discarded'
+            : 'Archived'
 
   const diffLines = useMemo(() => (card.diff_preview ? card.diff_preview.split(/\r?\n/) : []), [card.diff_preview])
   const silentList = box.silent_decisions.filter((s) => s && s !== 'none')
@@ -204,104 +288,225 @@ export function ProofCardView({ card, onMobileBack }: Props) {
           <span>Back</span>
         </button>
 
-        {vm.archetype === 'note' ? (
-          <button
-            type="button"
-            className="v2-btn v2-btn-approve"
-            disabled={locked}
-            data-testid="v2-approve-btn"
-            onClick={() => performCardAction(card.id, 'approve')}
-          >
-            <Check size={13} />
-            <span>Got it (A)</span>
-          </button>
+        {isRevising ? (
+          <>
+            <span className="dc-toolbar-status tone-warn">
+              <Loader2 size={12} />
+              <span>Helm is revising in isolated worktree…</span>
+            </span>
+            <button
+              type="button"
+              className="v2-btn"
+              onClick={() =>
+                void openSessionInLiveChat(
+                  card.project_id,
+                  card.worktree_id ?? null,
+                  card.session_id ?? null,
+                )
+              }
+            >
+              <TerminalSquare size={12} />
+              <span>Live Chat</span>
+            </button>
+          </>
+        ) : isConflict ? (
+          <>
+            <span className="dc-toolbar-status tone-danger">
+              <AlertTriangle size={12} />
+              <span>Merge Conflict</span>
+            </span>
+            <button
+              type="button"
+              className="v2-btn v2-btn-approve"
+              disabled={actionPending}
+              data-testid="v2-approve-btn"
+              onClick={() => void performCardAction(card.id, 'approve')}
+            >
+              {actionPending ? <Loader2 size={13} /> : <Check size={13} />}
+              <span>{actionPending ? 'Merging…' : 'Retry Merge (A)'}</span>
+            </button>
+            <button
+              type="button"
+              className="v2-btn v2-btn-danger"
+              disabled={actionPending}
+              onClick={() => void performCardAction(card.id, 'reject')}
+            >
+              <X size={13} />
+              <span>Discard (R)</span>
+            </button>
+            <button
+              type="button"
+              className="v2-btn"
+              onClick={() =>
+                void openSessionInLiveChat(
+                  card.project_id,
+                  card.worktree_id ?? null,
+                  card.session_id ?? null,
+                )
+              }
+            >
+              <TerminalSquare size={12} />
+              <span>Live Chat</span>
+            </button>
+          </>
+        ) : isResolved ? (
+          <>
+            <span className={`dc-toolbar-status ${statusTone}`}>
+              {resolution?.status === 'merged' || card.status === 'approved' ? (
+                <CheckCircle2 size={12} />
+              ) : (
+                <Archive size={12} />
+              )}
+              <span>{resolvedBadgeLabel}</span>
+            </span>
+            {resolution?.status === 'merged' && resolution.commit_sha && (
+              <button
+                type="button"
+                className="v2-btn v2-btn-danger"
+                disabled={actionPending}
+                onClick={() => void performCardAction(card.id, 'revert')}
+              >
+                <Undo2 size={12} />
+                <span>{actionPending ? 'Reverting…' : 'Revert Merge'}</span>
+              </button>
+            )}
+            <button
+              type="button"
+              className="v2-btn"
+              disabled={actionPending}
+              onClick={() => void performCardAction(card.id, 'reopen')}
+            >
+              <RotateCcw size={12} />
+              <span>Reopen</span>
+            </button>
+            <button
+              type="button"
+              className={`v2-btn ${card.is_flagged ? 'v2-btn-flagged' : ''}`}
+              aria-label="Flag card"
+              aria-pressed={card.is_flagged}
+              onClick={() => void performCardAction(card.id, 'flag')}
+            >
+              <Flag size={12} fill={card.is_flagged ? 'currentColor' : 'none'} />
+              <span>Flag</span>
+            </button>
+          </>
         ) : (
-          <button
-            type="button"
-            className="v2-btn v2-btn-approve"
-            disabled={locked}
-            aria-disabled={locked}
-            data-testid="v2-approve-btn"
-            title={
-              locked
-                ? 'Locked: inspect gaps / danger flags or request [2] cross-family review first'
-                : vm.archetype === 'merge'
-                  ? 'Merge / Approve [A]'
-                  : 'Approve & Build [A]'
-            }
-            onClick={() =>
-              vm.archetype === 'decision' && selectedChoiceId
-                ? handleConfirmChoice()
-                : performCardAction(card.id, 'approve')
-            }
-          >
-            <Check size={13} />
-            <span>{vm.archetype === 'merge' ? 'Approve / Merge (A)' : 'Approve & Build (A)'}</span>
-          </button>
+          <>
+            {vm.archetype === 'note' ? (
+              <button
+                type="button"
+                className="v2-btn v2-btn-approve"
+                disabled={locked || actionPending}
+                data-testid="v2-approve-btn"
+                onClick={() => void performCardAction(card.id, 'approve')}
+              >
+                <Check size={13} />
+                <span>Got it (A)</span>
+              </button>
+            ) : (
+              <button
+                type="button"
+                className="v2-btn v2-btn-approve"
+                disabled={locked || actionPending}
+                aria-disabled={locked || actionPending}
+                data-testid="v2-approve-btn"
+                title={
+                  locked
+                    ? 'Locked: inspect gaps / danger flags or request [2] cross-family review first'
+                    : vm.archetype === 'decision'
+                      ? 'Send selected option to Helm and build [A]'
+                      : card.isolated_worktree
+                        ? 'Merge isolated task branch into target branch [A]'
+                        : 'Approve card [A]'
+                }
+                onClick={() =>
+                  vm.archetype === 'decision' && vm.choices.length > 0
+                    ? handleConfirmChoice()
+                    : void performCardAction(card.id, 'approve')
+                }
+              >
+                {actionPending ? <Loader2 size={13} /> : <Check size={13} />}
+                <span>
+                  {actionPending
+                    ? card.isolated_worktree
+                      ? 'Merging…'
+                      : 'Working…'
+                    : vm.archetype === 'decision'
+                      ? 'Approve & Build (A)'
+                      : card.isolated_worktree
+                        ? 'Approve / Merge (A)'
+                        : 'Approve (A)'}
+                </span>
+              </button>
+            )}
+
+            {isPilot && (
+              <button
+                type="button"
+                className="v2-btn v2-btn-precedent"
+                disabled={locked || actionPending}
+                aria-disabled={locked || actionPending}
+                onClick={() => void performCardAction(card.id, 'approve_as_precedent')}
+              >
+                <Star size={12} />
+                <span>Set as Precedent (P)</span>
+              </button>
+            )}
+
+            {vm.archetype !== 'note' && (
+              <button
+                type="button"
+                className="v2-btn v2-btn-danger"
+                disabled={actionPending}
+                onClick={() => void performCardAction(card.id, 'reject')}
+              >
+                <X size={13} />
+                <span>{vm.archetype === 'merge' ? 'Discard (R)' : 'Decline (R)'}</span>
+              </button>
+            )}
+
+            <button
+              type="button"
+              className="v2-btn v2-btn-purple"
+              disabled={actionPending}
+              onClick={() => void performCardAction(card.id, 'ask_second_model')}
+            >
+              <ArrowUpRight size={13} />
+              <span>2nd Model (2)</span>
+            </button>
+
+            <button
+              type="button"
+              className="v2-btn"
+              title="Put aside / remind later (H or Ctrl+Shift+M)"
+              onClick={() => setRemindOpen((v) => !v)}
+            >
+              <Clock size={12} />
+              <span>Put aside (H)</span>
+            </button>
+
+            <button
+              type="button"
+              className={`v2-btn ${card.is_flagged ? 'v2-btn-flagged' : ''}`}
+              aria-label="Flag card"
+              aria-pressed={card.is_flagged}
+              onClick={() => void performCardAction(card.id, 'flag')}
+            >
+              <Flag size={12} fill={card.is_flagged ? 'currentColor' : 'none'} />
+              <span>Flag</span>
+            </button>
+
+            <button
+              type="button"
+              className="v2-btn"
+              disabled={actionPending}
+              onClick={() => void performCardAction(card.id, 'archive')}
+            >
+              <Archive size={12} />
+              <span>Archive</span>
+            </button>
+          </>
         )}
-
-        {isPilot && (
-          <button
-            type="button"
-            className="v2-btn v2-btn-precedent"
-            disabled={locked}
-            aria-disabled={locked}
-            onClick={() => performCardAction(card.id, 'approve_as_precedent')}
-          >
-            <Star size={12} />
-            <span>Set as Precedent (P)</span>
-          </button>
-        )}
-
-        {vm.archetype !== 'note' && (
-          <button
-            type="button"
-            className="v2-btn v2-btn-danger"
-            onClick={() => performCardAction(card.id, 'reject')}
-          >
-            <X size={13} />
-            <span>{vm.archetype === 'merge' ? 'Discard (R)' : 'Decline (R)'}</span>
-          </button>
-        )}
-
-        <button
-          type="button"
-          className="v2-btn v2-btn-purple"
-          onClick={() => performCardAction(card.id, 'ask_second_model')}
-        >
-          <ArrowUpRight size={13} />
-          <span>2nd Model (2)</span>
-        </button>
-
-        <button
-          type="button"
-          className="v2-btn"
-          title="Put aside / remind later (H or Ctrl+Shift+M)"
-          onClick={() => setRemindOpen((v) => !v)}
-        >
-          <Clock size={12} />
-          <span>Put aside (H)</span>
-        </button>
-
-        <button
-          type="button"
-          className={`v2-btn ${card.is_flagged ? 'v2-btn-flagged' : ''}`}
-          aria-label="Flag card"
-          aria-pressed={card.is_flagged}
-          onClick={() => performCardAction(card.id, 'flag')}
-        >
-          <Flag size={12} fill={card.is_flagged ? 'currentColor' : 'none'} />
-          <span>Flag</span>
-        </button>
-
-        <button
-          type="button"
-          className="v2-btn"
-          onClick={() => performCardAction(card.id, 'archive')}
-        >
-          <Archive size={12} />
-          <span>Archive</span>
-        </button>
       </div>
 
       {remindOpen && (
@@ -311,7 +516,9 @@ export function ProofCardView({ card, onMobileBack }: Props) {
             type="button"
             className="v2-btn v2-btn-sm"
             onClick={() => {
-              performCardAction(card.id, 'remind_later', new Date(Date.now() + 3600_000).toISOString())
+              void performCardAction(card.id, 'remind_later', {
+                remindAt: new Date(Date.now() + 3600_000).toISOString(),
+              })
               setRemindOpen(false)
             }}
           >
@@ -324,7 +531,7 @@ export function ProofCardView({ card, onMobileBack }: Props) {
               const tm = new Date()
               tm.setDate(tm.getDate() + 1)
               tm.setHours(9, 0, 0, 0)
-              performCardAction(card.id, 'remind_later', tm.toISOString())
+              void performCardAction(card.id, 'remind_later', { remindAt: tm.toISOString() })
               setRemindOpen(false)
             }}
           >
@@ -341,6 +548,15 @@ export function ProofCardView({ card, onMobileBack }: Props) {
           <div className="dc-kicker-row">
             <span className={`dc-archetype-badge type-${vm.archetype}`}>{archetypeLabel}</span>
             <span className="dc-project-chip">{card.project_name ?? card.project_id}</span>
+            {card.isolated_worktree && card.task_branch && (
+              <span className="dc-branch-chip" title={`Isolated git worktree: ${card.worktree_path ?? card.task_branch}`}>
+                <GitBranch size={10} />
+                <span>
+                  {card.task_branch}
+                  {card.base_branch ? ` → ${card.base_branch}` : ''}
+                </span>
+              </span>
+            )}
             <span className="dc-meta-time">{formatRelativeTime(card.updated_at)}</span>
           </div>
 
@@ -396,19 +612,84 @@ export function ProofCardView({ card, onMobileBack }: Props) {
       <div className="dc-stage">
         {detailTab === 'summary' && (
           <div className="dc-story-stack" data-testid="v2-ten-second-box">
-            {/* Hoisted Top Obligation Banner */}
+            {/* Persistent Follow-Up Resolution Banner */}
+            {(resolution || card.status !== 'inbox') && (
+              <div className={`dc-resolution-banner ${statusTone}`} role="status">
+                <div className="dc-resolution-icon">
+                  {resolution?.status === 'revising' ? (
+                    <Loader2 size={14} />
+                  ) : resolution?.status === 'conflict' || resolution?.status === 'discarded' || card.status === 'rejected' ? (
+                    <AlertTriangle size={14} />
+                  ) : resolution?.status === 'merged' || resolution?.status === 'approved' || card.status === 'approved' ? (
+                    <CheckCircle2 size={14} />
+                  ) : (
+                    <Archive size={14} />
+                  )}
+                </div>
+                <div className="dc-resolution-body">
+                  <div className="dc-resolution-head">
+                    <span className="dc-resolution-title">{statusTitle}</span>
+                    {resolution?.commit_sha && (
+                      <span className="dc-sha-chip">@ {resolution.commit_sha}</span>
+                    )}
+                    {resolution?.revert_sha && (
+                      <span className="dc-sha-chip">revert @ {resolution.revert_sha}</span>
+                    )}
+                    {resolution?.at && (
+                      <span className="dc-meta-time">{formatRelativeTime(resolution.at)}</span>
+                    )}
+                  </div>
+                  <div className="dc-resolution-summary">
+                    {resolution?.summary ?? `Card status: ${card.status}.`}
+                  </div>
+                  {resolution?.error && (
+                    <div className="dc-resolution-error">{resolution.error}</div>
+                  )}
+                  <div className="dc-resolution-meta">
+                    {resolution?.task_branch && (
+                      <span>Branch: {resolution.task_branch}</span>
+                    )}
+                    {typeof resolution?.worktree_cleaned === 'boolean' && (
+                      <span>
+                        {resolution.worktree_cleaned ? 'Worktree cleaned' : 'Worktree preserved'}
+                      </span>
+                    )}
+                    {resolution?.files_merged && resolution.files_merged.length > 0 && (
+                      <span>{resolution.files_merged.length} file(s) merged</span>
+                    )}
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {/* Hoisted Top Obligation Banner (Trackable Checkboxes) */}
             {vm.story.obligations.length > 0 && (
-              <div className="dc-obligation-banner" role="alert">
+              <div className="dc-obligation-banner" role="region" aria-label="Post-merge obligations">
                 <AlertTriangle size={14} className="dc-obligation-icon" />
                 <div className="dc-obligation-body">
                   <div className="dc-obligation-title">
-                    {vm.archetype === 'merge' ? 'After merging, you need to…' : 'Needs you'}
+                    {vm.archetype === 'merge' ? 'After merging, you need to…' : 'Needs you'} (
+                    {vm.story.obligations.filter((_, i) => checkedObligations.includes(i)).length}/
+                    {vm.story.obligations.length})
                   </div>
-                  {vm.story.obligations.map((ob, i) => (
-                    <div key={i} className="dc-obligation-item">
-                      {ob}
-                    </div>
-                  ))}
+                  {vm.story.obligations.map((ob, i) => {
+                    const done = checkedObligations.includes(i)
+                    return (
+                      <label
+                        key={i}
+                        className={`dc-obligation-item dc-obligation-check ${done ? 'checked' : ''}`}
+                      >
+                        <input
+                          type="checkbox"
+                          checked={done}
+                          onChange={() =>
+                            void performCardAction(card.id, 'toggle_obligation', { index: i })
+                          }
+                        />
+                        <span>{ob}</span>
+                      </label>
+                    )
+                  })}
                 </div>
               </div>
             )}

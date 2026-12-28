@@ -111,6 +111,14 @@ async fn main() -> Result<()> {
         .map(PathBuf::from)
         .unwrap_or_else(|_| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
     let v2 = Arc::new(v2_rpc::V2Runtime::init(&data_dir, &config_root, &ledger_dir)?);
+    if let Ok(projects) = core_db.list_projects() {
+        let pairs: Vec<(String, String)> = projects.into_iter().map(|p| (p.id, p.name)).collect();
+        match v2.store.normalize_legacy_records(&pairs) {
+            Ok(n) if n > 0 => tracing::info!("normalized {n} legacy v2 card/run record(s)"),
+            Ok(_) => {}
+            Err(err) => tracing::warn!("legacy v2 normalization skipped: {err}"),
+        }
+    }
 
     let state = Arc::new(DaemonState {
         endpoint,

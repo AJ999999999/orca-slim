@@ -649,6 +649,72 @@ impl V2Store {
         let cards: i64 = conn.query_row("SELECT COUNT(*) FROM cards", [], |r| r.get(0))?;
         Ok((runs as usize, notes as usize, cards as usize))
     }
+
+    /// Normalizes legacy card/run `project_id` values (e.g. `"orca-slim"`) to the registered
+    /// project UUID and rewrites legacy `" > First Mate > "` breadcrumbs to `" > Helm > "`.
+    pub fn normalize_legacy_records(&self, projects: &[(String, String)]) -> Result<usize> {
+        let known_ids: std::collections::HashSet<&str> =
+            projects.iter().map(|(id, _)| id.as_str()).collect();
+        let by_name: std::collections::HashMap<String, (&str, &str)> = projects
+            .iter()
+            .map(|(id, name)| (name.to_ascii_lowercase(), (id.as_str(), name.as_str())))
+            .collect();
+
+        let mut updated_count = 0usize;
+        let now = Utc::now().to_rfc3339();
+
+        for mut run in self.list_runs(None, None)? {
+            let mut changed = false;
+            if !known_ids.contains(run.project_id.as_str()) {
+                if let Some((canon_id, canon_name)) =
+                    by_name.get(&run.project_id.to_ascii_lowercase())
+                {
+                    run.project_id = (*canon_id).to_string();
+                    if let Ok(mut handoff) = serde_json::from_str::<Value>(&run.handoff_json) {
+                        if let Some(obj) = handoff.as_object_mut() {
+                            obj.insert("project_name".into(), Value::String((*canon_name).to_string()));
+                            run.handoff_json = serde_json::to_string(&handoff)?;
+                        }
+                    }
+                    changed = true;
+                }
+            }
+            if changed {
+                self.upsert_run(&run)?;
+                updated_count += 1;
+            }
+        }
+
+        for mut card in self.list_cards(None, false)? {
+            let mut changed = false;
+            if !known_ids.contains(card.project_id.as_str()) {
+                if let Some((canon_id, canon_name)) =
+                    by_name.get(&card.project_id.to_ascii_lowercase())
+                {
+                    card.project_id = (*canon_id).to_string();
+                    let mut payload =
+                        serde_json::from_str::<Value>(&card.payload_json).unwrap_or_else(|_| Value::Object(Default::default()));
+                    if let Some(obj) = payload.as_object_mut() {
+                        obj.insert("project_id".into(), Value::String((*canon_id).to_string()));
+                        obj.insert("project_name".into(), Value::String((*canon_name).to_string()));
+                        card.payload_json = serde_json::to_string(&payload)?;
+                    }
+                    changed = true;
+                }
+            }
+            if card.summary_json.contains(" > First Mate > ") {
+                card.summary_json = card.summary_json.replace(" > First Mate > ", " > Helm > ");
+                changed = true;
+            }
+            if changed {
+                card.updated_at = now.clone();
+                self.upsert_card(&card)?;
+                updated_count += 1;
+            }
+        }
+
+        Ok(updated_count)
+    }
 }
 
 /// Deterministic crash-recovery rebuild: drops/recreates `orca.db` strictly from `projects/*/events.jsonl`.
@@ -768,6 +834,7 @@ fn apply_event(conn: &Connection, event: &V2Event) -> Result<()> {
                     ?25, ?26, ?27
                 )
                 ON CONFLICT(id) DO UPDATE SET
+                    project_id = excluded.project_id,
                     campaign_id = excluded.campaign_id,
                     bot_id = excluded.bot_id,
                     parent_id = excluded.parent_id,
@@ -884,6 +951,7 @@ fn apply_event(conn: &Connection, event: &V2Event) -> Result<()> {
                     ?14, ?15, ?16, ?17, ?18, ?19
                 )
                 ON CONFLICT(id) DO UPDATE SET
+                    project_id = excluded.project_id,
                     mailbox_folder = excluded.mailbox_folder,
                     card_type = excluded.card_type,
                     severity = excluded.severity,
@@ -1264,5 +1332,56 @@ mod tests {
         assert_eq!(s.ten_second_box.unproven, vec!["none"]);
         assert_eq!(s.ten_second_box.silent_decisions.len(), 3);
         assert!(!s.gates.can_quick_approve);
+    }
+
+    #[test]
+    fn normalize_legacy_records_merges_name_to_uuid_and_rewrites_helm_breadcrumb() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = V2Store::open(dir.path()).unwrap();
+        let now = Utc::now().to_rfc3339();
+        let uuid = "1eed3dd3-20ea-4208-b564-eb12914da776";
+
+        store
+            .upsert_card(&CardRow {
+                id: "card-legacy".into(),
+                campaign_id: None,
+                project_id: "orca-slim".into(),
+                run_id: None,
+                mailbox_folder: "archive".into(),
+                card_type: "review_verdict".into(),
+                severity: "green".into(),
+                title: "Legacy card".into(),
+                summary_json: r#"{"header":{"breadcrumb":"orca-slim > First Mate > direct"}}"#.into(),
+                payload_json: r#"{"project_id":"orca-slim"}"#.into(),
+                kripke: "true".into(),
+                danger_flags_json: "[]".into(),
+                action_hash: None,
+                is_read: 1,
+                is_flagged: 0,
+                remind_at: None,
+                status: "archived".into(),
+                created_at: now.clone(),
+                updated_at: now,
+            })
+            .unwrap();
+
+        let count = store
+            .normalize_legacy_records(&[(uuid.to_string(), "orca-slim".to_string())])
+            .unwrap();
+        assert_eq!(count, 1);
+
+        let updated = store.get_card("card-legacy").unwrap().unwrap();
+        assert_eq!(updated.project_id, uuid);
+        assert!(updated.summary_json.contains(" > Helm > "));
+        assert!(!updated.summary_json.contains("First Mate"));
+        let payload: Value = serde_json::from_str(&updated.payload_json).unwrap();
+        assert_eq!(payload["project_id"], uuid);
+        assert_eq!(payload["project_name"], "orca-slim");
+
+        // Second pass is idempotent.
+        let count2 = store
+            .normalize_legacy_records(&[(uuid.to_string(), "orca-slim".to_string())])
+            .unwrap();
+        assert_eq!(count2, 0);
     }
 }

@@ -1237,7 +1237,7 @@ export const v2DashboardGet = () =>
     bots: import('./types/v2').V2BotManifest[]
   }>('v2.dashboard.get', {})
 
-export const v2FirstMateDispatch = (params: {
+export const v2HelmDispatch = (params: {
   prompt: string
   project_id: string
   worktree_id?: string
@@ -1251,11 +1251,17 @@ export const v2FirstMateDispatch = (params: {
     run: Record<string, unknown>
     session_id?: string
     worktree_id?: string
+    worktree_path?: string
+    isolated_worktree?: boolean
+    task_branch?: string | null
+    base_branch?: string | null
     project_id?: string
     project_name?: string
     route: Record<string, unknown>
     status?: string
-  }>('v2.first_mate.dispatch', params)
+  }>('v2.helm.dispatch', params)
+
+export const v2FirstMateDispatch = v2HelmDispatch
 
 export const v2RunsList = (params: { campaign_id?: string; project_id?: string } = {}) =>
   daemonRpc<{ runs: Record<string, unknown>[] }>('v2.runs.list', params)
@@ -1265,14 +1271,28 @@ export const v2CardsList = (params: { folder?: string; flagged_only?: boolean } 
 
 export const v2CardsAction = (params: {
   id: string
-  action: 'approve' | 'approve_as_precedent' | 'reject' | 'archive' | 'flag' | 'remind_later' | 'mark_read' | 'ask_second_model'
+  action:
+    | 'approve'
+    | 'approve_as_precedent'
+    | 'reject'
+    | 'archive'
+    | 'flag'
+    | 'remind_later'
+    | 'mark_read'
+    | 'ask_second_model'
+    | 'revert'
+    | 'reopen'
+    | 'toggle_obligation'
   remind_at?: string
   allowed_prefixes?: string[]
   allowed_suffixes?: string[]
+  choice_id?: string
+  choice_text?: string
+  index?: number
 }) => daemonRpc<Record<string, unknown>>('v2.cards.action', params)
 
 export const v2CardsReply = (params: { id: string; text: string }) =>
-  daemonRpc<{ ok: boolean; payload: Record<string, unknown> }>('v2.cards.reply', params)
+  daemonRpc<{ ok: boolean; payload: Record<string, unknown>; card?: Record<string, unknown> }>('v2.cards.reply', params)
 
 export const v2CampaignDag = () =>
   daemonRpc<{ nodes: Record<string, unknown>[]; counts: Record<string, number> }>('v2.campaign.dag', {})

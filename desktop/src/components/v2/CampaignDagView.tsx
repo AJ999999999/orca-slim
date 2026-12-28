@@ -474,7 +474,7 @@ export function CampaignDagView({ onShowCards }: Props) {
                   <input
                     type="text"
                     className="v2-input v2-steer-input"
-                    placeholder={`Steer First Mate on ${activeNode.id}…`}
+                    placeholder={`Steer Helm on ${activeNode.id}…`}
                     value={steerDraft}
                     onChange={(e) => setSteerDraft(e.target.value)}
                     onKeyDown={(e) => {

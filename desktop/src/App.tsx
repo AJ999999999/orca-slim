@@ -91,11 +91,11 @@ export function App() {
     const unregister = registerCommands([
       {
         id: 'workspace.home',
-        title: 'Switch to Launch Home / Ask First Mate',
+        title: 'Switch to Launch Home / Ask Helm',
         subtitle: 'Command deck, health bar, priority inbox & resume context',
         category: 'Workspace',
         shortcut: 'Ctrl+1',
-        keywords: ['home', 'first mate', 'launch', 'dispatch'],
+        keywords: ['home', 'helm', 'launch', 'dispatch'],
         run: () => useLayoutStore.getState().setActiveWorkspace('home'),
       },
       {

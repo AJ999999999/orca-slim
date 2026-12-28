@@ -88,15 +88,22 @@ export function V2Sidebar({ onNavigateMobile, onNewTask, className }: Props) {
   )
 
   const projectMap = new Map<string, { id: string; label: string; count: number }>()
+  const byNameLower = new Map<string, string>()
   for (const p of registeredProjects) {
     projectMap.set(p.id, { id: p.id, label: p.name, count: 0 })
+    byNameLower.set(p.name.toLowerCase(), p.id)
   }
   for (const c of cards) {
-    const existing = projectMap.get(c.project_id)
+    const canonId = projectMap.has(c.project_id)
+      ? c.project_id
+      : (byNameLower.get(c.project_id.toLowerCase()) ??
+        byNameLower.get((c.project_name ?? '').toLowerCase()) ??
+        c.project_id)
+    const existing = projectMap.get(canonId)
     if (existing) {
       existing.count += 1
     } else {
-      projectMap.set(c.project_id, { id: c.project_id, label: c.project_name ?? c.project_id, count: 1 })
+      projectMap.set(canonId, { id: canonId, label: c.project_name ?? c.project_id, count: 1 })
     }
   }
   const projectList = Array.from(projectMap.values())
@@ -117,7 +124,7 @@ export function V2Sidebar({ onNavigateMobile, onNewTask, className }: Props) {
   }
 
   return (
-    <aside className={`v2-sidebar ${className ?? ''}`} aria-label="First Mate navigation">
+    <aside className={`v2-sidebar ${className ?? ''}`} aria-label="Helm navigation">
       <button
         type="button"
         className="v2-btn v2-btn-primary v2-sidebar-cta"
@@ -127,7 +134,7 @@ export function V2Sidebar({ onNavigateMobile, onNewTask, className }: Props) {
         }}
       >
         <Plus size={13} />
-        <span>New Task / Ask First Mate</span>
+        <span>New Task / Ask Helm</span>
       </button>
 
       <div className="v2-sidebar-scroll">
@@ -309,7 +316,7 @@ export function V2Sidebar({ onNavigateMobile, onNewTask, className }: Props) {
           <div className="v2-fm-status">
             <span className={`v2-fm-dot ${activeWorkerCount > 0 ? 'running' : ''}`} aria-hidden="true" />
             <span className="truncate">
-              <strong>First Mate</strong> · {activeWorkerCount} active
+              <strong>Helm</strong> · {activeWorkerCount} active
             </span>
           </div>
           <button

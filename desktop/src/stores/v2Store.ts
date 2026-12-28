@@ -10,7 +10,7 @@ import {
   v2CardsList,
   v2CardsReply,
   v2DashboardGet,
-  v2FirstMateDispatch,
+  v2HelmDispatch,
   v2ModelsCatalog,
   v2RunsList,
 } from '../rpc'
@@ -32,6 +32,22 @@ import type {
 } from '../types/v2'
 
 let runPollTimer: number | null = null
+
+function ensureDaemonPolling(getState: () => V2State): void {
+  if (typeof window === 'undefined' || runPollTimer !== null) return
+  runPollTimer = window.setInterval(() => {
+    void getState().refreshFromDaemon().then(() => {
+      const s = getState()
+      const stillActive =
+        s.runs.some((r) => r.lifecycle === 'staged') ||
+        s.cards.some((c) => c.resolution?.status === 'revising')
+      if (!stillActive && runPollTimer !== null) {
+        window.clearInterval(runPollTimer)
+        runPollTimer = null
+      }
+    })
+  }, 3000)
+}
 
 function hasElectronBridge(): boolean {
   return typeof window !== 'undefined' && Boolean((window as unknown as { orca?: unknown }).orca)
@@ -78,6 +94,17 @@ function mapDaemonCard(raw: Record<string, unknown>): V2CardRecord | null {
       run_id: typeof raw.run_id === 'string' ? raw.run_id : null,
       session_id: typeof payloadRaw?.session_id === 'string' ? payloadRaw.session_id : null,
       worktree_id: typeof payloadRaw?.worktree_id === 'string' ? payloadRaw.worktree_id : null,
+      worktree_path: typeof payloadRaw?.worktree_path === 'string' ? payloadRaw.worktree_path : null,
+      isolated_worktree: Boolean(payloadRaw?.isolated_worktree),
+      task_branch: typeof payloadRaw?.task_branch === 'string' ? payloadRaw.task_branch : null,
+      base_branch: typeof payloadRaw?.base_branch === 'string' ? payloadRaw.base_branch : null,
+      resolution:
+        payloadRaw?.resolution && typeof payloadRaw.resolution === 'object'
+          ? (payloadRaw.resolution as V2CardRecord['resolution'])
+          : null,
+      checked_obligations: Array.isArray(payloadRaw?.checked_obligations)
+        ? payloadRaw.checked_obligations.filter((x: unknown): x is number => typeof x === 'number')
+        : [],
       mailbox_folder: (String(raw.mailbox_folder ?? 'inbox') as V2CardRecord['mailbox_folder']),
       card_type: String(raw.card_type ?? 'review_verdict') as V2CardRecord['card_type'],
       severity: String(raw.severity ?? 'gray') as V2CardRecord['severity'],
@@ -184,6 +211,10 @@ const SEED_CARDS: V2CardRecord[] = [
       actions: ['approve', 'approve_as_precedent', 'reject', 'ask_second_model', 'remind_later'],
     },
     diff_preview: `--- a/src/pages/Login.vue\n+++ b/src/pages/Login.razor\n@@ -1,6 +1,8 @@\n+@page "/login"\n+@inject AuthService Auth\n <div class="login-card">\n-  <button @click="signIn">Sign in</button>\n+  <button @onclick="SignInAsync">Sign in</button>\n </div>`,
+    isolated_worktree: true,
+    task_branch: 'helm/run-p1',
+    base_branch: 'main',
+    checked_obligations: [],
     archetype: 'merge',
     changed_file_stats: [
       { path: 'src/pages/Login.razor', added: 118, removed: 30 },
@@ -402,6 +433,20 @@ const SEED_CARDS: V2CardRecord[] = [
       actions: ['reject'],
     },
     diff_preview: `--- a/src/pages/Billing.vue\n+++ b/src/pages/Billing.razor`,
+    isolated_worktree: true,
+    task_branch: 'helm/run-p2',
+    base_branch: 'feat/blazor',
+    resolution: {
+      status: 'merged',
+      action: 'approve',
+      at: '2026-12-27T09:10:00Z',
+      task_branch: 'helm/run-p2',
+      target_branch: 'feat/blazor',
+      commit_sha: 'a4c91f2',
+      files_merged: ['src/pages/Billing.razor'],
+      worktree_cleaned: true,
+      summary: 'Merged helm/run-p2 into feat/blazor @ a4c91f2 (1 file(s)); worktree cleaned.',
+    },
     living_handoff: makeHandoff('ws:billing', 'Auto-run Billing page', ['Passed all 4 precedent checks'], [], [], 'Done', 2),
     replies: [],
     is_read: true,
@@ -709,7 +754,7 @@ const SEED_DAG: V2DagNode[] = [
 const SEED_BOTS: V2BotManifest[] = [
   {
     id: 'lead',
-    name: 'Team Lead (First Mate)',
+    name: 'Team Lead (Helm)',
     icon: 'compass',
     color: 'blue',
     enabled: true,
@@ -720,7 +765,7 @@ const SEED_BOTS: V2BotManifest[] = [
     permission: 'worktree-write',
     allowed_skills: ['frontend-design-system', 'investigate'],
     allowed_mcps: ['orca-work', 'orca-memory'],
-    soul_md: '# Team Lead (First Mate)\nSingle front door for planning, DAG scheduling, and cross-family review.\n',
+    soul_md: '# Team Lead (Helm)\nSingle front door for planning, DAG scheduling, and cross-family review.\n',
     memory_md: '# Memory\nScope: `bot:lead`.\n',
   },
   {
@@ -783,6 +828,7 @@ interface V2State {
   modelsLoading: boolean
   dispatching: boolean
   dispatchError: string | null
+  actionPendingByCard: Record<string, boolean>
   selectedFolder: V2MailboxFolder
   selectedCampaignId: string | null
   selectedProjectId: string | null
@@ -809,7 +855,7 @@ interface V2State {
   setDispatchProject: (p: string) => void
   setSelectedBotId: (id: string) => void
 
-  dispatchFirstMate: (
+  dispatchHelm: (
     prompt: string,
     opts?: {
       projectId?: string | null
@@ -820,7 +866,26 @@ interface V2State {
   ) => Promise<V2RunRecord | V2CardRecord | null>
   openSessionInLiveChat: (projectId: string | null, worktreeId: string | null, sessionId: string | null) => Promise<void>
   clearDispatchError: () => void
-  performCardAction: (id: string, action: 'approve' | 'approve_as_precedent' | 'reject' | 'archive' | 'flag' | 'remind_later' | 'ask_second_model', remindAt?: string) => boolean
+  performCardAction: (
+    id: string,
+    action:
+      | 'approve'
+      | 'approve_as_precedent'
+      | 'reject'
+      | 'archive'
+      | 'flag'
+      | 'remind_later'
+      | 'ask_second_model'
+      | 'revert'
+      | 'reopen'
+      | 'toggle_obligation',
+    opts?: {
+      remindAt?: string
+      choiceId?: string
+      choiceText?: string
+      index?: number
+    },
+  ) => Promise<boolean>
   replyToCard: (id: string, text: string) => void
   pauseDagNode: (id: string) => void
   pauseDagDownstream: (id: string) => void
@@ -862,6 +927,7 @@ export const useV2Store = create<V2State>((set, get) => ({
   modelsLoading: false,
   dispatching: false,
   dispatchError: null,
+  actionPendingByCard: {},
   selectedFolder: 'inbox',
   selectedCampaignId: isPreviewDagMode() ? 'camp-blazor' : null,
   selectedProjectId: null,
@@ -894,7 +960,7 @@ export const useV2Store = create<V2State>((set, get) => ({
 
   clearDispatchError: () => set({ dispatchError: null }),
 
-  dispatchFirstMate: async (rawPrompt, opts) => {
+  dispatchHelm: async (rawPrompt, opts) => {
     const prompt = rawPrompt.trim()
     const images = opts?.images ?? []
     if (!prompt && images.length === 0) return null
@@ -905,7 +971,7 @@ export const useV2Store = create<V2State>((set, get) => ({
     if (hasElectronBridge()) {
       set({ dispatching: true, dispatchError: null })
       try {
-        const res = await v2FirstMateDispatch({
+        const res = await v2HelmDispatch({
           prompt,
           project_id: targetProjectId,
           worktree_id: opts?.worktreeId ?? undefined,
@@ -933,18 +999,8 @@ export const useV2Store = create<V2State>((set, get) => ({
           dispatching: false,
           dispatchError: null,
         }))
-        // Poll daemon while any worker run is active so completed Proof Cards appear automatically.
-        if (typeof window !== 'undefined' && runPollTimer === null) {
-          runPollTimer = window.setInterval(() => {
-            void get().refreshFromDaemon().then(() => {
-              const stillRunning = get().runs.some((r) => r.lifecycle === 'staged')
-              if (!stillRunning && runPollTimer !== null) {
-                window.clearInterval(runPollTimer)
-                runPollTimer = null
-              }
-            })
-          }, 3000)
-        }
+        // Poll daemon while any worker run or card revision is active so updates appear automatically.
+        ensureDaemonPolling(get)
         return mappedRun
       } catch (err) {
         set({
@@ -965,6 +1021,9 @@ export const useV2Store = create<V2State>((set, get) => ({
       project_id: targetProjectId,
       project_name: opts?.projectName ?? targetProjectId,
       run_id: `run-${Date.now()}`,
+      isolated_worktree: true,
+      task_branch: `helm/run-${Date.now().toString(36)}`,
+      base_branch: 'main',
       mailbox_folder: 'inbox',
       card_type: dispatchMode === 'campaign_pilot' ? 'pilot_review' : dispatchMode === 'tournament' ? 'tournament' : 'review_verdict',
       severity: dispatchMode === 'campaign_pilot' ? 'blue' : dispatchMode === 'tournament' ? 'purple' : 'green',
@@ -975,7 +1034,7 @@ export const useV2Store = create<V2State>((set, get) => ({
         severity: dispatchMode === 'campaign_pilot' ? 'blue' : dispatchMode === 'tournament' ? 'purple' : 'green',
         header: {
           title: (prompt || 'Attached image task').slice(0, 72),
-          breadcrumb: `${opts?.projectName ?? targetProjectId} > First Mate > ${dispatchMode}`,
+          breadcrumb: `${opts?.projectName ?? targetProjectId} > Helm > ${dispatchMode}`,
           executor_model: executor,
           reviewer_model: reviewer,
           difficulty: dispatchDifficulty,
@@ -997,7 +1056,7 @@ export const useV2Store = create<V2State>((set, get) => ({
         actions: ['reject', 'ask_second_model', 'remind_later'],
       },
       diff_preview: '',
-      living_handoff: makeHandoff(`ws:${id}`, prompt, [], ['Queued with First Mate'], [], 'Execute run', 1),
+      living_handoff: makeHandoff(`ws:${id}`, prompt, [], ['Queued with Helm'], [], 'Execute run', 1),
       replies: [],
       is_read: false,
       is_flagged: false,
@@ -1030,22 +1089,159 @@ export const useV2Store = create<V2State>((set, get) => ({
     useLayoutStore.getState().setActiveWorkspace('build')
   },
 
-  performCardAction: (id, action, remindAt) => {
+  performCardAction: async (id, action, opts) => {
     const card = get().cards.find((c) => c.id === id)
     if (!card) return false
     if ((action === 'approve' || action === 'approve_as_precedent') && isApproveBlocked(card)) {
       return false
     }
     const now = new Date().toISOString()
+
+    if (hasElectronBridge()) {
+      set((s) => ({ actionPendingByCard: { ...s.actionPendingByCard, [id]: true } }))
+      try {
+        const res = await v2CardsAction({
+          id,
+          action,
+          remind_at: opts?.remindAt,
+          choice_id: opts?.choiceId,
+          choice_text: opts?.choiceText,
+          index: opts?.index,
+        })
+        const updatedRaw = res.card as Record<string, unknown> | undefined
+        const mapped = updatedRaw ? mapDaemonCard(updatedRaw) : null
+        if (mapped) {
+          set((s) => ({
+            cards: s.cards.map((c) => (c.id === id ? mapped : c)),
+            detailTab: action === 'ask_second_model' ? 'second_opinion' : s.detailTab,
+            actionPendingByCard: { ...s.actionPendingByCard, [id]: false },
+          }))
+          if (mapped.resolution?.status === 'revising') {
+            ensureDaemonPolling(get)
+          }
+        } else {
+          set((s) => ({
+            actionPendingByCard: { ...s.actionPendingByCard, [id]: false },
+          }))
+          void get().refreshFromDaemon()
+        }
+        return Boolean(res.ok !== false)
+      } catch {
+        set((s) => ({
+          actionPendingByCard: { ...s.actionPendingByCard, [id]: false },
+        }))
+        return false
+      }
+    }
+
     set((s) => ({
       cards: s.cards.map((c) => {
         if (c.id !== id) return c
         if (action === 'flag') return { ...c, is_flagged: !c.is_flagged, updated_at: now }
-        if (action === 'remind_later') return { ...c, remind_at: remindAt ?? new Date(Date.now() + 3600_000).toISOString(), updated_at: now }
-        if (action === 'reject') return { ...c, mailbox_folder: 'archive', status: 'rejected', is_read: true, updated_at: now }
-        if (action === 'archive') return { ...c, mailbox_folder: 'archive', status: 'archived', is_read: true, updated_at: now }
+        if (action === 'remind_later') return { ...c, remind_at: opts?.remindAt ?? new Date(Date.now() + 3600_000).toISOString(), updated_at: now }
+        if (action === 'toggle_obligation' && typeof opts?.index === 'number') {
+          const prev = c.checked_obligations ?? []
+          const next = prev.includes(opts.index) ? prev.filter((i) => i !== opts.index) : [...prev, opts.index]
+          return { ...c, checked_obligations: next, updated_at: now }
+        }
+        if (action === 'reopen') {
+          return {
+            ...c,
+            mailbox_folder: 'inbox',
+            status: 'inbox',
+            resolution: c.resolution ? { ...c.resolution, reopened_at: now } : null,
+            updated_at: now,
+          }
+        }
+        if (action === 'revert') {
+          return {
+            ...c,
+            resolution: c.resolution
+              ? {
+                  ...c.resolution,
+                  status: 'reverted',
+                  action: 'revert',
+                  revert_sha: 'b7e20c4',
+                  at: now,
+                  summary: `Reverted merge ${c.resolution.commit_sha ?? ''} via b7e20c4.`,
+                }
+              : null,
+            updated_at: now,
+          }
+        }
+        if (action === 'reject') {
+          return {
+            ...c,
+            mailbox_folder: 'archive',
+            status: 'rejected',
+            is_read: true,
+            resolution: {
+              status: 'discarded',
+              action: 'reject',
+              at: now,
+              task_branch: c.task_branch,
+              worktree_cleaned: Boolean(c.isolated_worktree),
+              summary: c.isolated_worktree
+                ? `Discarded ${c.task_branch ?? 'branch'} and removed isolated worktree.`
+                : 'Declined / discarded.',
+            },
+            updated_at: now,
+          }
+        }
+        if (action === 'archive') {
+          return {
+            ...c,
+            mailbox_folder: 'archive',
+            status: 'archived',
+            is_read: true,
+            resolution: c.resolution ?? {
+              status: 'archived',
+              action: 'archive',
+              at: now,
+              summary: 'Archived without merging.',
+            },
+            updated_at: now,
+          }
+        }
         if (action === 'approve' || action === 'approve_as_precedent') {
-          return { ...c, mailbox_folder: 'archive', status: 'approved', is_read: true, updated_at: now }
+          if (c.archetype === 'decision' && (opts?.choiceId || opts?.choiceText)) {
+            return {
+              ...c,
+              replies: [...c.replies, { text: `Decision: ${opts.choiceText ?? opts.choiceId}`, at: now, from: 'human' }],
+              resolution: {
+                status: 'revising',
+                action: 'approve_decision',
+                at: now,
+                summary: 'Decision sent to Helm — building in isolated worktree…',
+              },
+              updated_at: now,
+            }
+          }
+          return {
+            ...c,
+            mailbox_folder: 'archive',
+            status: 'approved',
+            is_read: true,
+            resolution: c.isolated_worktree
+              ? {
+                  status: 'merged',
+                  action,
+                  at: now,
+                  task_branch: c.task_branch,
+                  target_branch: c.base_branch ?? 'main',
+                  commit_sha: 'd91a4f8',
+                  worktree_cleaned: true,
+                  summary: `Merged ${c.task_branch ?? 'task branch'} into ${c.base_branch ?? 'main'} @ d91a4f8; worktree cleaned.`,
+                }
+              : {
+                  status: 'approved',
+                  action,
+                  at: now,
+                  worktree_cleaned: false,
+                  summary: 'Approved.',
+                },
+            updated_at: now,
+          }
         }
         if (action === 'ask_second_model') {
           const liveRoute = get().modelCatalog?.routes?.[c.summary.header.difficulty]
@@ -1073,9 +1269,6 @@ export const useV2Store = create<V2State>((set, get) => ({
       }),
       detailTab: action === 'ask_second_model' ? 'second_opinion' : s.detailTab,
     }))
-    if (hasElectronBridge()) {
-      void v2CardsAction({ id, action, remind_at: remindAt }).catch(() => {})
-    }
     return true
   },
 
@@ -1086,12 +1279,33 @@ export const useV2Store = create<V2State>((set, get) => ({
     set((s) => ({
       cards: s.cards.map((c) =>
         c.id === id
-          ? { ...c, replies: [...c.replies, { text: clean, at: now, from: 'human' }], is_read: true, updated_at: now }
+          ? {
+              ...c,
+              replies: [...c.replies, { text: clean, at: now, from: 'human' }],
+              resolution: {
+                status: 'revising',
+                action: 'reply',
+                at: now,
+                summary: 'Helm is revising this card in place…',
+                task_branch: c.task_branch,
+                target_branch: c.base_branch,
+              },
+              is_read: true,
+              updated_at: now,
+            }
           : c,
       ),
     }))
     if (hasElectronBridge()) {
-      void v2CardsReply({ id, text: clean }).catch(() => {})
+      void v2CardsReply({ id, text: clean })
+        .then((res) => {
+          const mapped = res.card ? mapDaemonCard(res.card) : null
+          if (mapped) {
+            set((s) => ({ cards: s.cards.map((c) => (c.id === id ? mapped : c)) }))
+          }
+          ensureDaemonPolling(get)
+        })
+        .catch(() => {})
     }
   },
 

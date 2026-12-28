@@ -142,6 +142,24 @@ export interface V2CardStory {
   obligations: string[]
 }
 
+export interface V2CardResolution {
+  status: 'merged' | 'approved' | 'discarded' | 'conflict' | 'revising' | 'revised' | 'reverted' | 'archived'
+  action: string
+  at: string
+  summary: string
+  task_branch?: string | null
+  target_branch?: string | null
+  commit_sha?: string | null
+  revert_sha?: string | null
+  files_merged?: string[]
+  worktree_cleaned?: boolean
+  worktree_path?: string | null
+  precedent_id?: string | null
+  choice_label?: string | null
+  error?: string | null
+  reopened_at?: string | null
+}
+
 export interface V2CardRecord {
   id: string
   campaign_id: string | null
@@ -150,6 +168,12 @@ export interface V2CardRecord {
   run_id: string | null
   session_id?: string | null
   worktree_id?: string | null
+  worktree_path?: string | null
+  isolated_worktree?: boolean
+  task_branch?: string | null
+  base_branch?: string | null
+  resolution?: V2CardResolution | null
+  checked_obligations?: number[]
   mailbox_folder: Exclude<V2MailboxFolder, 'flagged' | 'reminders'>
   card_type: V2CardType
   severity: V2CardSeverity

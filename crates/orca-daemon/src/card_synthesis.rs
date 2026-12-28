@@ -916,7 +916,87 @@ fn extract_first_substantive_sentence(text: &str) -> String {
     String::new()
 }
 
+const MAX_SYNTHETIC_UNTRACKED_DIFF_BYTES: usize = 256 * 1024;
+const MAX_TOTAL_DIFF_BYTES: usize = 512 * 1024;
+
+/// Collects both tracked diff (`git diff <base>` or `git diff`) and untracked non-ignored files
+/// inside `worktree_path`, returning `(unified_diff, changed_file_stats)`.
+pub fn collect_worktree_diff_and_stats(
+    worktree_path: &Path,
+    base_sha: Option<&str>,
+) -> (String, Vec<ChangedFileStat>) {
+    let (mut diff, numstat) = match base_sha {
+        Some(base) => (
+            orca_workspace::git_ops::run_git(worktree_path, &["diff", "--no-color", base])
+                .unwrap_or_default(),
+            orca_workspace::git_ops::run_git(worktree_path, &["diff", "--numstat", base])
+                .unwrap_or_default(),
+        ),
+        None => (
+            orca_workspace::git_ops::run_git(worktree_path, &["diff", "--no-color"])
+                .unwrap_or_default(),
+            orca_workspace::git_ops::run_git(worktree_path, &["diff", "--numstat"])
+                .unwrap_or_default(),
+        ),
+    };
+
+    let mut stats = parse_git_numstat(&numstat);
+    let mut seen: HashSet<String> = stats
+        .iter()
+        .map(|s| s.path.to_ascii_lowercase())
+        .collect();
+
+    if let Ok(untracked_out) =
+        orca_workspace::git_ops::run_git(worktree_path, &["ls-files", "--others", "--exclude-standard"])
+    {
+        for raw in untracked_out.lines() {
+            let rel = raw.trim().replace('\\', "/");
+            if rel.is_empty()
+                || rel.starts_with("artifacts/visual-check/")
+                || !seen.insert(rel.to_ascii_lowercase())
+            {
+                continue;
+            }
+            let full = worktree_path.join(&rel);
+            let Ok(meta) = std::fs::metadata(&full) else { continue };
+            if !meta.is_file() || meta.len() > MAX_SYNTHETIC_UNTRACKED_DIFF_BYTES as u64 {
+                continue;
+            }
+            let Ok(bytes) = std::fs::read(&full) else { continue };
+            if bytes.contains(&0) {
+                continue;
+            }
+            let Ok(text) = std::str::from_utf8(&bytes) else { continue };
+            let line_count = text.lines().count().max(1);
+            stats.push(ChangedFileStat {
+                path: rel.clone(),
+                added: line_count,
+                removed: 0,
+            });
+            if diff.len() < MAX_TOTAL_DIFF_BYTES {
+                if !diff.is_empty() && !diff.ends_with('\n') {
+                    diff.push('\n');
+                }
+                diff.push_str(&format!(
+                    "diff --git a/{rel} b/{rel}\nnew file mode 100644\n--- /dev/null\n+++ b/{rel}\n@@ -0,0 +1,{line_count} @@\n"
+                ));
+                for line in text.lines() {
+                    if diff.len() >= MAX_TOTAL_DIFF_BYTES {
+                        break;
+                    }
+                    diff.push('+');
+                    diff.push_str(line);
+                    diff.push('\n');
+                }
+            }
+        }
+    }
+
+    (diff, stats)
+}
+
 /// Main deterministic synthesis entry point used by both live dispatch and `v2.cards.resynthesize`.
+#[allow(clippy::too_many_arguments)] // https://doc.rust-lang.org/clippy/
 pub fn synthesize_card_from_run(
     goal: &str,
     events: &[JournalEventRecord],
@@ -926,6 +1006,7 @@ pub fn synthesize_card_from_run(
     reviewer_label: &str,
     matzinger: &MatzingerReport,
     prompt_err: Option<&str>,
+    base_sha: Option<&str>,
 ) -> SynthesizedCard {
     let mut comp = MilestoneCompressor::new();
     let mut segments: Vec<String> = Vec::new();
@@ -1121,9 +1202,13 @@ pub fn synthesize_card_from_run(
         }
     }
 
-    // Scope git diff stats strictly to sessions that actually edited files (or named changed files).
+    // In an isolated worktree (base_sha is Some), diff against base_sha is strictly scoped to this run.
+    // On legacy non-isolated worktrees, scope only when the session mutated or named files.
     let session_mutated = had_mutation_tool || !parsed_changed.is_empty();
-    let changed_file_stats: Vec<ChangedFileStat> = if session_mutated {
+    let changed_file_stats: Vec<ChangedFileStat> = if base_sha.is_some() {
+        let (_diff, stats) = collect_worktree_diff_and_stats(worktree_path, base_sha);
+        stats
+    } else if session_mutated {
         let numstat = orca_workspace::git_ops::run_git(worktree_path, &["diff", "--numstat"])
             .unwrap_or_default();
         let all_stats = parse_git_numstat(&numstat);
@@ -1335,6 +1420,7 @@ mod tests {
             "DeepSeek",
             &matz,
             None,
+            None,
         );
 
         assert!(!card.done_line.to_lowercase().contains("i'll start by"));
@@ -1364,6 +1450,7 @@ mod tests {
             "Hy4.1",
             "DeepSeek",
             &matz,
+            None,
             None,
         );
 

@@ -67,7 +67,7 @@ pub async fn try_handle_v2_rpc(
 ) -> Option<Result<Value>> {
     let res = match method {
         "v2.dashboard.get" => handle_dashboard_get(v2).await,
-        "v2.first_mate.dispatch" => handle_first_mate_dispatch(v2, params).await,
+        "v2.helm.dispatch" | "v2.first_mate.dispatch" => handle_first_mate_dispatch(v2, params).await,
         "v2.cards.list" => handle_cards_list(v2, params),
         "v2.cards.get" => handle_cards_get(v2, params),
         "v2.cards.action" => handle_cards_action(v2, params).await,
@@ -186,7 +186,7 @@ async fn handle_first_mate_dispatch(v2: &V2Runtime, params: &Value) -> Result<Va
             "workstream_id": format!("ws:chat:{run_id}"),
             "goal": prompt,
             "completed": [],
-            "in_progress": ["Dispatched to First Mate"],
+            "in_progress": ["Dispatched to Helm"],
             "blockers": [],
             "open_questions": [],
             "next_step": "execute"
@@ -220,7 +220,7 @@ async fn handle_first_mate_dispatch(v2: &V2Runtime, params: &Value) -> Result<Va
         severity: severity.into(),
         header: CardHeader {
             title: prompt.chars().take(72).collect(),
-            breadcrumb: format!("{project_id} > First Mate > {run_id}"),
+            breadcrumb: format!("{project_id} > Helm > {run_id}"),
             executor_model: route.executor_model.clone(),
             reviewer_model: Some(route.reviewer_model.clone()),
             difficulty: route.difficulty.as_str().into(),

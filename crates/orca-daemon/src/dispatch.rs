@@ -631,8 +631,11 @@ async fn dispatch_inner(
     if let Some(mcp_res) = try_handle_mcp(state, method, params.clone()).await {
         return mcp_res;
     }
-    if method == "v2.first_mate.dispatch" {
-        return handle_v2_first_mate_dispatch_live(state, &params).await;
+    if method == "v2.helm.dispatch" || method == "v2.first_mate.dispatch" {
+        return handle_v2_helm_dispatch_live(state, &params).await;
+    }
+    if method == "v2.cards.action" {
+        return handle_v2_cards_action_live(state, &params).await;
     }
     if method == "v2.cards.reply" {
         return handle_v2_cards_reply_live(state, &params).await;
@@ -3128,7 +3131,111 @@ fn summarize_first_line(text: &str, max_chars: usize, fallback: &str) -> String 
     }
 }
 
-async fn handle_v2_first_mate_dispatch_live(
+fn is_reparse_or_symlink(path: &Path) -> bool {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+/// Safely removes materialized directory junctions/symlinks inside an isolated worktree
+/// without traversing into or deleting target directories in the main repo.
+fn unlink_shared_junctions(wt_path: &Path, shared_rels: &[String]) {
+    for rel in shared_rels {
+        let p = wt_path.join(rel);
+        if is_reparse_or_symlink(&p) {
+            let _ = orca_workspace::fs_ops::remove_symlink_or_junction(&p);
+        }
+    }
+}
+
+fn cleanup_isolated_worktree(
+    repo_root: &Path,
+    wt_path: &Path,
+    task_branch: &str,
+    shared_rels: &[String],
+) {
+    unlink_shared_junctions(wt_path, shared_rels);
+    let _ = remove_worktree(repo_root, wt_path, true);
+    let _ = orca_workspace::git_ops::delete_branch_force(repo_root, task_branch);
+}
+
+fn git_has_user_identity(cwd: &Path) -> bool {
+    let name = orca_workspace::git_ops::run_git(cwd, &["config", "user.name"]).unwrap_or_default();
+    let email = orca_workspace::git_ops::run_git(cwd, &["config", "user.email"]).unwrap_or_default();
+    !name.trim().is_empty() && !email.trim().is_empty()
+}
+
+fn single_line_commit_msg(prefix: &str, title: &str) -> String {
+    let clean: String = title
+        .lines()
+        .next()
+        .unwrap_or("task")
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(72)
+        .collect();
+    let trimmed = clean.trim();
+    if trimmed.is_empty() {
+        prefix.to_string()
+    } else {
+        format!("{prefix}: {trimmed}")
+    }
+}
+
+fn parse_porcelain_paths(porcelain: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for line in porcelain.lines() {
+        // `run_git` trims stdout, so the leading space on `" M path"` may be stripped.
+        let trimmed = line.trim();
+        let Some((_status, rest)) = trimmed.split_once(char::is_whitespace) else {
+            continue;
+        };
+        let rest = rest.trim();
+        if rest.is_empty() {
+            continue;
+        }
+        if let Some((a, b)) = rest.split_once(" -> ") {
+            out.push(a.trim().trim_matches('"').replace('\\', "/"));
+            out.push(b.trim().trim_matches('"').replace('\\', "/"));
+        } else {
+            out.push(rest.trim_matches('"').replace('\\', "/"));
+        }
+    }
+    out
+}
+
+fn extract_shared_junctions(payload: &Value) -> Vec<String> {
+    payload
+        .get("shared_junctions")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_else(|| {
+            vec![
+                "node_modules".into(),
+                "desktop/node_modules".into(),
+                "apps/web/node_modules".into(),
+            ]
+        })
+}
+
+async fn handle_v2_helm_dispatch_live(
     state: &Arc<DaemonState>,
     params: &Value,
 ) -> Result<Value, (i32, String)> {
@@ -3168,34 +3275,135 @@ async fn handle_v2_first_mate_dispatch_live(
             .ok_or_else(|| (-32004, "No project registered yet. Click + Add Project first.".into()))?,
     };
 
-    let req_wt_id = params
-        .get("worktree_id")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-    let worktree = match req_wt_id {
-        Some(wid) => state
-            .core_db
-            .get_worktree(wid)
-            .map_err(internal)?
-            .ok_or_else(|| (-32004, format!("worktree not found: {wid}")))?,
-        None => {
-            let wts = state
-                .core_db
-                .list_worktrees(Some(&project.id))
+    let run_id = format!("run-{}", &Uuid::new_v4().simple().to_string()[..8]);
+    let group_id = format!("grp-{}", &Uuid::new_v4().simple().to_string()[..8]);
+    let repo_root = PathBuf::from(&project.root_path);
+    let is_git = repo_root.join(".git").exists();
+
+    let (worktree, isolated_worktree, task_branch, base_branch, base_sha, shared_junctions) =
+        if is_git {
+            use sha2::{Digest, Sha256};
+            let base_branch = orca_workspace::git_ops::run_git(
+                &repo_root,
+                &["rev-parse", "--abbrev-ref", "HEAD"],
+            )
+            .unwrap_or_else(|_| "HEAD".into());
+            let base_sha =
+                orca_workspace::git_ops::run_git(&repo_root, &["rev-parse", "HEAD"])
+                    .map_err(internal)?;
+            let task_branch = format!("helm/{run_id}");
+            let proj_hash = hex::encode(Sha256::digest(project.id.as_bytes()));
+            let proj_hash8 = &proj_hash[..8];
+            let proj_slug: String = project
+                .name
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+                .take(16)
+                .collect();
+            let proj_ns = if proj_slug.is_empty() {
+                format!("proj-{proj_hash8}")
+            } else {
+                format!("{proj_slug}-{proj_hash8}")
+            };
+            let parent_dir = repo_root
+                .parent()
+                .map(|p| p.join(".orca-task-worktrees").join(&proj_ns))
+                .unwrap_or_else(|| {
+                    std::env::temp_dir()
+                        .join("orca-task-worktrees")
+                        .join(&proj_ns)
+                });
+            let wt_path = parent_dir.join(&run_id);
+            add_worktree(&repo_root, &wt_path, &task_branch, Some(&base_sha))
                 .map_err(internal)?;
-            wts.iter()
-                .find(|w| w.archived_at.is_none())
-                .cloned()
-                .or_else(|| wts.into_iter().next())
-                .ok_or_else(|| {
-                    (
-                        -32004,
-                        format!("Project '{}' has no worktree yet.", project.name),
-                    )
-                })?
-        }
-    };
+
+            let mut shared_rels: Vec<String> = project.config.symlink_paths.clone();
+            let mut mat_spec = build_materialize_spec(
+                &repo_root,
+                &wt_path,
+                project.config.symlink_paths.clone(),
+            )
+            .unwrap_or_default();
+            for dep_dir in ["node_modules", "desktop/node_modules", "apps/web/node_modules"] {
+                let already_listed = mat_spec.symlink_paths.iter().any(|s| s == dep_dir)
+                    || mat_spec.shared_directories.iter().any(|s| s == dep_dir);
+                if !already_listed
+                    && repo_root.join(dep_dir).is_dir()
+                    && !wt_path.join(dep_dir).exists()
+                {
+                    mat_spec.shared_directories.push(dep_dir.to_string());
+                    shared_rels.push(dep_dir.to_string());
+                }
+            }
+            for sd in &mat_spec.shared_directories {
+                if !shared_rels.iter().any(|s| s == sd) {
+                    shared_rels.push(sd.clone());
+                }
+            }
+            if let Err(err) = materialize_worktree_content(&repo_root, &wt_path, &mat_spec) {
+                tracing::warn!(
+                    "helm worktree materialization partial for {}: {err}",
+                    wt_path.display()
+                );
+            }
+
+            let wt = WorktreeRecord {
+                id: format!("{}::{}", project.id, wt_path.to_string_lossy()),
+                project_id: project.id.clone(),
+                kind: WorktreeKind::GitWorktree,
+                path: wt_path.to_string_lossy().into_owned(),
+                branch: Some(task_branch.clone()),
+                members: vec![],
+                archived_at: None,
+                created_at: Utc::now().timestamp_millis(),
+            };
+            if let Err(e) = state.core_db.upsert_worktree(&wt) {
+                cleanup_isolated_worktree(&repo_root, &wt_path, &task_branch, &shared_rels);
+                return Err(internal(e));
+            }
+            state
+                .watchers
+                .watch_worktree(wt.id.clone(), wt_path, state.event_bus.clone())
+                .await;
+            (
+                wt,
+                true,
+                Some(task_branch),
+                Some(base_branch),
+                Some(base_sha),
+                shared_rels,
+            )
+        } else {
+            let req_wt_id = params
+                .get("worktree_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let wt = match req_wt_id {
+                Some(wid) => state
+                    .core_db
+                    .get_worktree(wid)
+                    .map_err(internal)?
+                    .ok_or_else(|| (-32004, format!("worktree not found: {wid}")))?,
+                None => {
+                    let wts = state
+                        .core_db
+                        .list_worktrees(Some(&project.id))
+                        .map_err(internal)?;
+                    wts.iter()
+                        .find(|w| w.archived_at.is_none())
+                        .cloned()
+                        .or_else(|| wts.into_iter().next())
+                        .ok_or_else(|| {
+                            (
+                                -32004,
+                                format!("Project '{}' has no worktree yet.", project.name),
+                            )
+                        })?
+                }
+            };
+            (wt, false, None, None, None, Vec::new())
+        };
 
     let dispatch_mode = params
         .get("dispatch_mode")
@@ -3346,8 +3554,6 @@ async fn handle_v2_first_mate_dispatch_live(
     spawn_acp_event_pump(Arc::clone(state), session_id.clone(), ev_rx);
 
     let now_rfc = Utc::now().to_rfc3339();
-    let run_id = format!("run-{}", &Uuid::new_v4().simple().to_string()[..8]);
-    let group_id = format!("grp-{}", &Uuid::new_v4().simple().to_string()[..8]);
     let campaign_id = if dispatch_mode == "campaign_pilot" {
         Some(format!("camp-{}", &Uuid::new_v4().simple().to_string()[..6]))
     } else {
@@ -3367,6 +3573,10 @@ async fn handle_v2_first_mate_dispatch_live(
         "project_name": project.name,
         "session_id": session_id,
         "worktree_id": worktree.id,
+        "worktree_path": worktree.path,
+        "isolated_worktree": isolated_worktree,
+        "task_branch": task_branch,
+        "base_branch": base_branch,
         "goal": prompt,
         "completed": [],
         "in_progress": ["Running Copilot worker…"],
@@ -3418,6 +3628,11 @@ async fn handle_v2_first_mate_dispatch_live(
     let bg_executor_label = executor_label.clone();
     let bg_reviewer_label = reviewer_label.clone();
     let bg_actual_model = actual_model.clone();
+    let bg_isolated_worktree = isolated_worktree;
+    let bg_task_branch = task_branch.clone();
+    let bg_base_branch = base_branch.clone();
+    let bg_base_sha = base_sha.clone();
+    let bg_shared_junctions = shared_junctions.clone();
 
     tokio::spawn(async move {
         let turn_id = Uuid::new_v4().to_string();
@@ -3469,8 +3684,10 @@ async fn handle_v2_first_mate_dispatch_live(
             .list_journal_events(&bg_session_id, 0)
             .unwrap_or_default();
         let wt_path = Path::new(&bg_worktree.path);
-        let raw_diff = orca_workspace::git_ops::run_git(wt_path, &["diff", "--no-color"])
-            .unwrap_or_default();
+        let (raw_diff, _wt_stats) = crate::card_synthesis::collect_worktree_diff_and_stats(
+            wt_path,
+            bg_base_sha.as_deref(),
+        );
         let diff_preview = truncate_utf8_bytes(&raw_diff, MAX_LIVE_TOOL_DIFF_BYTES);
         let matzinger = crate::gate::analyze_matzinger_diff(&raw_diff, true, false);
         let prompt_err_str = prompt_res.as_ref().err().map(|e| e.to_string());
@@ -3484,6 +3701,7 @@ async fn handle_v2_first_mate_dispatch_live(
             &bg_reviewer_label,
             &matzinger,
             prompt_err_str.as_deref(),
+            bg_base_sha.as_deref(),
         );
         let changed_files: Vec<String> = synth
             .changed_file_stats
@@ -3523,6 +3741,10 @@ async fn handle_v2_first_mate_dispatch_live(
             "project_name": bg_project.name,
             "session_id": bg_session_id,
             "worktree_id": bg_worktree.id,
+            "worktree_path": bg_worktree.path,
+            "isolated_worktree": bg_isolated_worktree,
+            "task_branch": bg_task_branch,
+            "base_branch": bg_base_branch,
             "goal": bg_prompt,
             "completed": [synth.done_line.clone()],
             "in_progress": [],
@@ -3547,8 +3769,8 @@ async fn handle_v2_first_mate_dispatch_live(
             card_type: card_type.into(),
             severity: severity.into(),
             header: crate::store::CardHeader {
-                title: summarize_first_line(&bg_prompt, 72, "First Mate task"),
-                breadcrumb: format!("{} > First Mate > {}", bg_project.name, bg_dispatch_mode),
+                title: summarize_first_line(&bg_prompt, 72, "Helm task"),
+                breadcrumb: format!("{} > Helm > {}", bg_project.name, bg_dispatch_mode),
                 executor_model: bg_actual_model.clone(),
                 reviewer_model: Some(bg_reviewer_model.clone()),
                 difficulty: bg_run.difficulty.clone(),
@@ -3568,7 +3790,10 @@ async fn handle_v2_first_mate_dispatch_live(
             compressed_milestones: synth.milestones.clone(),
             attachments: crate::store::CardAttachments {
                 review_html_path: None,
-                diff_ref: None,
+                diff_ref: bg_task_branch
+                    .as_ref()
+                    .zip(bg_base_branch.as_ref())
+                    .map(|(t, b)| format!("{b}...{t}")),
                 tournament_gems: vec![],
                 second_opinion: None,
             },
@@ -3593,6 +3818,13 @@ async fn handle_v2_first_mate_dispatch_live(
             payload_json: json!({
                 "session_id": bg_session_id,
                 "worktree_id": bg_worktree.id,
+                "worktree_path": bg_worktree.path,
+                "isolated_worktree": bg_isolated_worktree,
+                "task_branch": bg_task_branch,
+                "base_branch": bg_base_branch,
+                "base_sha": bg_base_sha,
+                "shared_junctions": bg_shared_junctions,
+                "checked_obligations": [],
                 "project_id": bg_project.id,
                 "project_name": bg_project.name,
                 "diff_preview": scoped_diff_preview,
@@ -3629,6 +3861,10 @@ async fn handle_v2_first_mate_dispatch_live(
         "run": run,
         "session_id": session_id,
         "worktree_id": worktree.id,
+        "worktree_path": worktree.path,
+        "isolated_worktree": isolated_worktree,
+        "task_branch": task_branch,
+        "base_branch": base_branch,
         "project_id": project.id,
         "project_name": project.name,
         "route": route,
@@ -3636,17 +3872,1008 @@ async fn handle_v2_first_mate_dispatch_live(
     }))
 }
 
+async fn resynthesize_card_in_place(
+    state: &Arc<DaemonState>,
+    card_id: &str,
+    mark_revised: bool,
+) -> Result<Option<Value>, (i32, String)> {
+    let Some(card) = state.v2.store.get_card(card_id).map_err(internal)? else {
+        return Ok(None);
+    };
+    let mut payload: Value =
+        serde_json::from_str(&card.payload_json).unwrap_or_else(|_| json!({}));
+    let Some(session_id) = payload
+        .get("session_id")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+    else {
+        return Ok(None);
+    };
+    let events = state
+        .core_db
+        .list_journal_events(&session_id, 0)
+        .unwrap_or_default();
+    if events.is_empty() {
+        return Ok(None);
+    }
+    let worktree_path = payload
+        .get("worktree_path")
+        .and_then(Value::as_str)
+        .map(PathBuf::from)
+        .filter(|p| p.is_dir())
+        .or_else(|| {
+            payload
+                .get("worktree_id")
+                .and_then(Value::as_str)
+                .and_then(|wid| state.core_db.get_worktree(wid).ok().flatten())
+                .map(|w| PathBuf::from(w.path))
+                .filter(|p| p.is_dir())
+        })
+        .or_else(|| {
+            state
+                .core_db
+                .get_project(&card.project_id)
+                .ok()
+                .flatten()
+                .map(|p| PathBuf::from(p.root_path))
+        });
+    let Some(wt_path) = worktree_path else {
+        return Ok(None);
+    };
+    let mut summary: crate::store::CardSummary = match serde_json::from_str(&card.summary_json) {
+        Ok(s) => s,
+        Err(_) => return Ok(None),
+    };
+    let base_sha = payload
+        .get("base_sha")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let (raw_diff, _wt_stats) =
+        crate::card_synthesis::collect_worktree_diff_and_stats(&wt_path, base_sha.as_deref());
+    let diff_preview = truncate_utf8_bytes(&raw_diff, MAX_LIVE_TOOL_DIFF_BYTES);
+    let matzinger = crate::gate::analyze_matzinger_diff(&raw_diff, true, false);
+    let mode = summary
+        .header
+        .breadcrumb
+        .split('>')
+        .last()
+        .map(str::trim)
+        .unwrap_or("direct");
+    let exec_label = summary.header.executor_model.clone();
+    let rev_label = summary
+        .header
+        .reviewer_model
+        .clone()
+        .unwrap_or_else(|| "orthogonal".into());
+
+    let synth = crate::card_synthesis::synthesize_card_from_run(
+        &card.title,
+        &events,
+        &wt_path,
+        mode,
+        &exec_label,
+        &rev_label,
+        &matzinger,
+        None,
+        base_sha.as_deref(),
+    );
+    let changed_files: Vec<String> = synth
+        .changed_file_stats
+        .iter()
+        .map(|s| s.path.clone())
+        .collect();
+    let (kripke, severity) = if !matzinger.danger_flags.is_empty() {
+        ("ungrounded", "red")
+    } else if mode == "campaign_pilot" {
+        ("true", "blue")
+    } else if mode == "tournament" {
+        ("true", "purple")
+    } else if synth.archetype == "decision" {
+        ("true", "yellow")
+    } else {
+        ("true", "green")
+    };
+    summary.severity = severity.into();
+    summary.gates.kripke = kripke.into();
+    summary.gates.danger_flags = matzinger.danger_flags.clone();
+    summary.gates.can_quick_approve = kripke == "true" && matzinger.danger_flags.is_empty();
+    summary.ten_second_box.done = synth.done_line.clone();
+    summary.ten_second_box.proof = synth.proof_line.clone();
+    summary.ten_second_box.unproven = synth.unproven.clone();
+    summary.ten_second_box.silent_decisions = synth.silent_decisions.clone();
+    summary.compressed_milestones = synth.milestones.clone();
+    summary = summary.normalize();
+
+    if let Some(obj) = payload.as_object_mut() {
+        obj.insert(
+            "diff_preview".into(),
+            json!(if changed_files.is_empty() { String::new() } else { diff_preview }),
+        );
+        obj.insert("assistant_summary".into(), json!(synth.final_report));
+        obj.insert("raw_log".into(), json!(synth.raw_log));
+        obj.insert("changed_files".into(), json!(changed_files));
+        obj.insert("changed_file_stats".into(), json!(synth.changed_file_stats));
+        obj.insert("archetype".into(), json!(synth.archetype));
+        obj.insert("story".into(), json!(synth.story));
+        obj.insert("risk_profile".into(), json!(synth.risk_profile));
+        obj.insert("verification_rows".into(), json!(synth.verification_rows));
+        obj.insert("visual_proof".into(), json!(synth.visual_proof));
+        obj.insert("choices".into(), json!(synth.choices));
+        obj.insert("obligations".into(), json!(synth.story.obligations));
+        obj.insert("time_breakdown".into(), json!(synth.time_breakdown));
+        if mark_revised {
+            let task_branch = obj.get("task_branch").cloned().unwrap_or(Value::Null);
+            let target_branch = obj.get("base_branch").cloned().unwrap_or(Value::Null);
+            obj.insert(
+                "resolution".into(),
+                json!({
+                    "status": "revised",
+                    "action": "revised",
+                    "at": Utc::now().to_rfc3339(),
+                    "summary": "Card updated in place by Helm — ready for review.",
+                    "task_branch": task_branch,
+                    "target_branch": target_branch,
+                }),
+            );
+        }
+    }
+
+    let mut next_card = card.clone();
+    next_card.severity = severity.into();
+    next_card.kripke = kripke.into();
+    next_card.danger_flags_json =
+        serde_json::to_string(&matzinger.danger_flags).unwrap_or_else(|_| "[]".into());
+    next_card.summary_json = serde_json::to_string(&summary).map_err(internal)?;
+    next_card.payload_json = serde_json::to_string(&payload).map_err(internal)?;
+    next_card.updated_at = Utc::now().to_rfc3339();
+    state.v2.store.upsert_card(&next_card).map_err(internal)?;
+
+    Ok(Some(json!({
+        "id": next_card.id,
+        "archetype": synth.archetype,
+        "done": summary.ten_second_box.done,
+        "proof": summary.ten_second_box.proof,
+        "what_changed_count": synth.story.what_changed.len(),
+        "changed_files": changed_files,
+        "verification_rows": synth.verification_rows.len(),
+        "choices": synth.choices.len(),
+        "obligations": synth.story.obligations,
+        "visual_proof": synth.visual_proof.len(),
+    })))
+}
+
+fn spawn_card_followup_turn(
+    state: Arc<DaemonState>,
+    card_id: String,
+    session_id: String,
+    message: String,
+) {
+    tokio::spawn(async move {
+        let turn_id = Uuid::new_v4().to_string();
+        let _ = state.core_db.append_journal_event(
+            &session_id,
+            1,
+            Some(&turn_id),
+            "user.prompt",
+            &json!({ "text": message }),
+            None,
+        );
+        if let Ok(acp) = ensure_live_session(&state, &session_id).await {
+            let wire = format!("{message}{}", crate::card_synthesis::SUMMARY_CONTRACT_FOOTER);
+            let _ = acp.prompt_with_images(&wire, &[]).await;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        let _ = state.core_db.compact_session_deltas(&session_id);
+        let _ = resynthesize_card_in_place(&state, &card_id, true).await;
+    });
+}
+
+fn execute_isolated_merge_or_conflict(
+    repo_root: &Path,
+    wt_path: &Path,
+    task_branch: &str,
+    base_sha: &str,
+    run_id: &str,
+    title: &str,
+    shared_rels: &[String],
+) -> Result<(String, String, Vec<String>), String> {
+    let wt_status = orca_workspace::git_ops::run_git(wt_path, &["status", "--porcelain"])
+        .map_err(|e| e.to_string())?;
+    let has_uncommitted = !wt_status.trim().is_empty();
+    let ahead_count = orca_workspace::git_ops::run_git(
+        wt_path,
+        &["rev-list", "--count", &format!("{base_sha}..HEAD")],
+    )
+    .ok()
+    .and_then(|s| s.trim().parse::<usize>().ok())
+    .unwrap_or(0);
+
+    if !has_uncommitted && ahead_count == 0 {
+        cleanup_isolated_worktree(repo_root, wt_path, task_branch, shared_rels);
+        return Ok((String::new(), String::new(), Vec::new()));
+    }
+
+    if has_uncommitted {
+        orca_workspace::git_ops::run_git(wt_path, &["add", "-A"]).map_err(|e| e.to_string())?;
+        let msg = single_line_commit_msg(&format!("helm({run_id})"), title);
+        if git_has_user_identity(wt_path) {
+            orca_workspace::git_ops::run_git(wt_path, &["commit", "-m", &msg])
+                .map_err(|e| e.to_string())?;
+        } else {
+            orca_workspace::git_ops::run_git(
+                wt_path,
+                &[
+                    "-c",
+                    "user.name=Helm",
+                    "-c",
+                    "user.email=helm@orca-slim.local",
+                    "commit",
+                    "-m",
+                    &msg,
+                ],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+    }
+
+    let target_branch =
+        orca_workspace::git_ops::run_git(repo_root, &["rev-parse", "--abbrev-ref", "HEAD"])
+            .unwrap_or_else(|_| "HEAD".into());
+    let files_out = orca_workspace::git_ops::run_git(
+        repo_root,
+        &["diff", "--name-only", &format!("{base_sha}..{task_branch}")],
+    )
+    .map_err(|e| e.to_string())?;
+    let files_merged: Vec<String> = files_out
+        .lines()
+        .map(|l| l.trim().replace('\\', "/"))
+        .filter(|l| !l.is_empty())
+        .collect();
+
+    // Fail-closed pre-merge safety checks on repo_root (never mutates main checkout on error).
+    let staged = orca_workspace::git_ops::run_git(repo_root, &["diff", "--cached", "--name-only"])
+        .unwrap_or_default();
+    if !staged.trim().is_empty() {
+        return Err(
+            "Main checkout has staged changes; commit or unstage them before merging.".into(),
+        );
+    }
+
+    let main_status =
+        orca_workspace::git_ops::run_git(repo_root, &["status", "--porcelain"]).unwrap_or_default();
+    let dirty_paths = parse_porcelain_paths(&main_status);
+    let overlapping: Vec<String> = files_merged
+        .iter()
+        .filter(|f| {
+            let fl = f.to_ascii_lowercase();
+            dirty_paths.iter().any(|d| d.to_ascii_lowercase() == fl)
+        })
+        .cloned()
+        .collect();
+    if !overlapping.is_empty() {
+        return Err(format!(
+            "Uncommitted edits in main checkout overlap with this task: {}",
+            overlapping.join(", ")
+        ));
+    }
+
+    // Dry-run conflict check via git merge-tree (Git 2.38+).
+    if let Err(err) =
+        orca_workspace::git_ops::run_git(repo_root, &["merge-tree", "--write-tree", "HEAD", task_branch])
+    {
+        return Err(format!("Merge conflict detected against {target_branch}: {err}"));
+    }
+
+    let merge_msg = single_line_commit_msg(&format!("Merge {task_branch}"), title);
+    let merge_res = if git_has_user_identity(repo_root) {
+        orca_workspace::git_ops::run_git(
+            repo_root,
+            &["merge", "--no-ff", task_branch, "-m", &merge_msg],
+        )
+    } else {
+        orca_workspace::git_ops::run_git(
+            repo_root,
+            &[
+                "-c",
+                "user.name=Helm",
+                "-c",
+                "user.email=helm@orca-slim.local",
+                "merge",
+                "--no-ff",
+                task_branch,
+                "-m",
+                &merge_msg,
+            ],
+        )
+    };
+    if let Err(err) = merge_res {
+        if repo_root.join(".git").join("MERGE_HEAD").exists() {
+            let _ = orca_workspace::git_ops::run_git(repo_root, &["merge", "--abort"]);
+        }
+        return Err(format!("Merge into {target_branch} failed: {err}"));
+    }
+
+    let commit_sha =
+        orca_workspace::git_ops::run_git(repo_root, &["rev-parse", "--short", "HEAD"])
+            .map_err(|e| e.to_string())?;
+    cleanup_isolated_worktree(repo_root, wt_path, task_branch, shared_rels);
+    Ok((target_branch, commit_sha, files_merged))
+}
+
+async fn handle_v2_cards_action_live(
+    state: &Arc<DaemonState>,
+    params: &Value,
+) -> Result<Value, (i32, String)> {
+    let id = req_str(params, "id")?;
+    let action = req_str(params, "action")?;
+    let card = state
+        .v2
+        .store
+        .get_card(&id)
+        .map_err(internal)?
+        .ok_or_else(|| (-32004, format!("card '{id}' not found")))?;
+    let danger_flags: Vec<String> =
+        serde_json::from_str(&card.danger_flags_json).unwrap_or_default();
+
+    if matches!(action.as_str(), "approve" | "approve_as_precedent")
+        && (card.kripke == "ungrounded" || !danger_flags.is_empty())
+    {
+        return Err((
+            -32003,
+            "Anti-rubber-stamp lock: cannot approve ungrounded card or card with danger_flags"
+                .into(),
+        ));
+    }
+
+    let mut payload: Value =
+        serde_json::from_str(&card.payload_json).unwrap_or_else(|_| json!({}));
+    let now_rfc = Utc::now().to_rfc3339();
+    let now_ms = Utc::now().timestamp_millis();
+    let isolated = payload
+        .get("isolated_worktree")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let wt_id = payload
+        .get("worktree_id")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let wt_path_opt = payload
+        .get("worktree_path")
+        .and_then(Value::as_str)
+        .map(PathBuf::from)
+        .or_else(|| {
+            wt_id
+                .as_deref()
+                .and_then(|wid| state.core_db.get_worktree(wid).ok().flatten())
+                .map(|w| PathBuf::from(w.path))
+        });
+    let task_branch = payload
+        .get("task_branch")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let base_branch = payload
+        .get("base_branch")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let base_sha = payload
+        .get("base_sha")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let shared_rels = extract_shared_junctions(&payload);
+    let repo_root_opt = state
+        .core_db
+        .get_project(&card.project_id)
+        .ok()
+        .flatten()
+        .map(|p| PathBuf::from(p.root_path));
+
+    match action.as_str() {
+        "approve" | "approve_as_precedent" => {
+            if card.card_type == "sleep_proposal" {
+                let written = crate::clerk::approve_sleep_proposal(
+                    &state.v2.store,
+                    &id,
+                    &state.v2.ledger_lessons_path,
+                )
+                .map_err(internal)?;
+                let resolution = json!({
+                    "status": "approved",
+                    "action": action,
+                    "at": now_rfc,
+                    "summary": "Appended rule to lessons.md.",
+                });
+                if let Some(obj) = payload.as_object_mut() {
+                    obj.insert("resolution".into(), resolution.clone());
+                }
+                let _ = state.v2.store.update_card(
+                    &card.project_id,
+                    &id,
+                    None,
+                    None,
+                    Some(1),
+                    None,
+                    None,
+                    None,
+                    Some(payload.to_string()),
+                );
+                let updated = state.v2.store.get_card(&id).map_err(internal)?;
+                return Ok(json!({ "ok": true, "written_lesson": written, "card": updated, "resolution": resolution }));
+            }
+
+            // Decision cards with an explicit choice send a live follow-up build turn instead of archiving.
+            let archetype = payload
+                .get("archetype")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let choice_id = params
+                .get("choice_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let choice_text = params
+                .get("choice_text")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if archetype == "decision" && (choice_id.is_some() || choice_text.is_some()) {
+                let choice_label = choice_id
+                    .and_then(|cid| {
+                        payload
+                            .get("choices")
+                            .and_then(Value::as_array)
+                            .and_then(|arr| {
+                                arr.iter()
+                                    .find(|c| c.get("id").and_then(Value::as_str) == Some(cid))
+                            })
+                            .and_then(|c| c.get("label").and_then(Value::as_str))
+                    })
+                    .unwrap_or("Selected option")
+                    .to_string();
+                let reply_msg = match choice_text {
+                    Some(txt) => format!("Decision: {choice_label} — {txt}"),
+                    None => format!("Decision: {choice_label}"),
+                };
+                if let Some(arr) = payload
+                    .as_object_mut()
+                    .and_then(|o| o.entry("replies").or_insert_with(|| json!([])).as_array_mut())
+                {
+                    arr.push(json!({ "text": reply_msg, "at": now_rfc, "from": "human" }));
+                }
+                let resolution = json!({
+                    "status": "revising",
+                    "action": "approve_decision",
+                    "at": now_rfc,
+                    "choice_label": choice_label,
+                    "task_branch": task_branch,
+                    "target_branch": base_branch,
+                    "summary": "Decision sent to Helm — building in isolated worktree…",
+                });
+                if let Some(obj) = payload.as_object_mut() {
+                    obj.insert("resolution".into(), resolution.clone());
+                }
+                state
+                    .v2
+                    .store
+                    .update_card(
+                        &card.project_id,
+                        &id,
+                        Some("inbox".into()),
+                        Some("inbox".into()),
+                        Some(1),
+                        None,
+                        None,
+                        None,
+                        Some(payload.to_string()),
+                    )
+                    .map_err(internal)?;
+                if let Some(session_id) = payload
+                    .get("session_id")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+                {
+                    spawn_card_followup_turn(
+                        Arc::clone(state),
+                        id.clone(),
+                        session_id,
+                        reply_msg,
+                    );
+                }
+                let updated = state.v2.store.get_card(&id).map_err(internal)?;
+                return Ok(json!({ "ok": true, "revising": true, "card": updated, "resolution": resolution }));
+            }
+
+            let mut precedent_id: Option<String> = None;
+            let resolution = if isolated
+                && wt_path_opt.as_ref().is_some_and(|p| p.exists())
+                && task_branch.is_some()
+                && base_sha.is_some()
+                && repo_root_opt.is_some()
+            {
+                let repo_root = repo_root_opt.unwrap();
+                let wt_path = wt_path_opt.unwrap();
+                let t_branch = task_branch.unwrap();
+                let b_sha = base_sha.unwrap();
+                let run_id = card.run_id.as_deref().unwrap_or("task");
+                match execute_isolated_merge_or_conflict(
+                    &repo_root,
+                    &wt_path,
+                    &t_branch,
+                    &b_sha,
+                    run_id,
+                    &card.title,
+                    &shared_rels,
+                ) {
+                    Ok((target_branch, commit_sha, files_merged)) => {
+                        if let Some(wid) = wt_id.as_deref() {
+                            state.watchers.unwatch_worktree(wid).await;
+                            let _ = state.core_db.mark_worktree_archived(wid, Some(now_ms));
+                        }
+                        if action == "approve_as_precedent" {
+                            precedent_id = create_precedent_from_card(&state.v2.store, &card, params).ok();
+                        }
+                        if commit_sha.is_empty() {
+                            json!({
+                                "status": "approved",
+                                "action": action,
+                                "at": now_rfc,
+                                "task_branch": t_branch,
+                                "target_branch": base_branch,
+                                "worktree_cleaned": true,
+                                "precedent_id": precedent_id,
+                                "summary": "Approved (no code changes; isolated worktree removed).",
+                            })
+                        } else {
+                            json!({
+                                "status": "merged",
+                                "action": action,
+                                "at": now_rfc,
+                                "task_branch": t_branch,
+                                "target_branch": target_branch,
+                                "commit_sha": commit_sha,
+                                "files_merged": files_merged,
+                                "worktree_cleaned": true,
+                                "precedent_id": precedent_id,
+                                "summary": format!("Merged {t_branch} into {target_branch} @ {commit_sha} ({} file(s)); worktree cleaned.", files_merged.len()),
+                            })
+                        }
+                    }
+                    Err(err) => {
+                        let conflict_res = json!({
+                            "status": "conflict",
+                            "action": "merge_failed",
+                            "at": now_rfc,
+                            "task_branch": t_branch,
+                            "target_branch": base_branch,
+                            "worktree_path": wt_path.to_string_lossy(),
+                            "worktree_cleaned": false,
+                            "error": err,
+                            "summary": format!("Merge into {} blocked — isolated worktree preserved.", base_branch.as_deref().unwrap_or("main branch")),
+                        });
+                        if let Some(obj) = payload.as_object_mut() {
+                            obj.insert("resolution".into(), conflict_res.clone());
+                        }
+                        state
+                            .v2
+                            .store
+                            .update_card(
+                                &card.project_id,
+                                &id,
+                                Some("inbox".into()),
+                                Some("inbox".into()),
+                                Some(1),
+                                None,
+                                None,
+                                None,
+                                Some(payload.to_string()),
+                            )
+                            .map_err(internal)?;
+                        let updated = state.v2.store.get_card(&id).map_err(internal)?;
+                        return Ok(json!({
+                            "ok": false,
+                            "conflict": true,
+                            "error": err,
+                            "card": updated,
+                            "resolution": conflict_res,
+                        }));
+                    }
+                }
+            } else {
+                if action == "approve_as_precedent" {
+                    precedent_id = create_precedent_from_card(&state.v2.store, &card, params).ok();
+                }
+                let summary_text = if let Some(ref root) = repo_root_opt {
+                    if !root.join(".git").exists() {
+                        "Approved (folder workspace — edits already in place)."
+                    } else {
+                        let changed = payload
+                            .get("changed_files")
+                            .and_then(Value::as_array)
+                            .map(|a| !a.is_empty())
+                            .unwrap_or(false);
+                        let dirty = !orca_workspace::git_ops::run_git(root, &["status", "--porcelain"])
+                            .unwrap_or_default()
+                            .trim()
+                            .is_empty();
+                        if changed && dirty {
+                            "Approved (legacy in-place run — changes remain uncommitted in your working tree)."
+                        } else {
+                            "Approved."
+                        }
+                    }
+                } else {
+                    "Approved."
+                };
+                json!({
+                    "status": "approved",
+                    "action": action,
+                    "at": now_rfc,
+                    "worktree_cleaned": false,
+                    "precedent_id": precedent_id,
+                    "summary": summary_text,
+                })
+            };
+
+            if let Some(obj) = payload.as_object_mut() {
+                obj.insert("resolution".into(), resolution.clone());
+            }
+            state
+                .v2
+                .store
+                .update_card(
+                    &card.project_id,
+                    &id,
+                    Some("archive".into()),
+                    Some("approved".into()),
+                    Some(1),
+                    None,
+                    None,
+                    None,
+                    Some(payload.to_string()),
+                )
+                .map_err(internal)?;
+            let updated = state.v2.store.get_card(&id).map_err(internal)?;
+            Ok(json!({
+                "ok": true,
+                "precedent_id": precedent_id,
+                "card": updated,
+                "resolution": resolution,
+            }))
+        }
+        "reject" => {
+            let mut cleaned = false;
+            let summary_text = if isolated
+                && wt_path_opt.as_ref().is_some_and(|p| p.exists())
+                && task_branch.is_some()
+                && repo_root_opt.is_some()
+            {
+                let repo_root = repo_root_opt.unwrap();
+                let wt_path = wt_path_opt.unwrap();
+                let t_branch = task_branch.clone().unwrap();
+                if let Some(wid) = wt_id.as_deref() {
+                    state.watchers.unwatch_worktree(wid).await;
+                    let _ = state.core_db.mark_worktree_archived(wid, Some(now_ms));
+                }
+                cleanup_isolated_worktree(&repo_root, &wt_path, &t_branch, &shared_rels);
+                cleaned = true;
+                if let Some(rid) = card.run_id.as_deref() {
+                    let _ = state
+                        .v2
+                        .store
+                        .seal_run(&card.project_id, rid, "discarded", &card.kripke);
+                }
+                format!("Discarded {t_branch} and removed isolated worktree.")
+            } else {
+                "Declined / discarded.".to_string()
+            };
+            let resolution = json!({
+                "status": "discarded",
+                "action": "reject",
+                "at": now_rfc,
+                "task_branch": task_branch,
+                "worktree_cleaned": cleaned,
+                "summary": summary_text,
+            });
+            if let Some(obj) = payload.as_object_mut() {
+                obj.insert("resolution".into(), resolution.clone());
+            }
+            state
+                .v2
+                .store
+                .update_card(
+                    &card.project_id,
+                    &id,
+                    Some("archive".into()),
+                    Some("rejected".into()),
+                    Some(1),
+                    None,
+                    None,
+                    None,
+                    Some(payload.to_string()),
+                )
+                .map_err(internal)?;
+            let updated = state.v2.store.get_card(&id).map_err(internal)?;
+            Ok(json!({ "ok": true, "card": updated, "resolution": resolution }))
+        }
+        "revert" => {
+            let Some(repo_root) = repo_root_opt else {
+                return Err((-32004, "project root not found".into()));
+            };
+            let Some(commit_sha) = payload
+                .get("resolution")
+                .and_then(|r| r.get("commit_sha"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+            else {
+                return Err((-32602, "card has no recorded merge commit_sha to revert".into()));
+            };
+            let staged =
+                orca_workspace::git_ops::run_git(&repo_root, &["diff", "--cached", "--name-only"])
+                    .unwrap_or_default();
+            if !staged.trim().is_empty() {
+                return Ok(json!({
+                    "ok": false,
+                    "error": "Main checkout has staged changes; commit or unstage them before reverting.",
+                    "card": card,
+                }));
+            }
+            let revert_res = if git_has_user_identity(&repo_root) {
+                orca_workspace::git_ops::run_git(
+                    &repo_root,
+                    &["revert", "-m", "1", "--no-edit", &commit_sha],
+                )
+                .or_else(|_| {
+                    orca_workspace::git_ops::run_git(
+                        &repo_root,
+                        &["revert", "--no-edit", &commit_sha],
+                    )
+                })
+            } else {
+                orca_workspace::git_ops::run_git(
+                    &repo_root,
+                    &[
+                        "-c",
+                        "user.name=Helm",
+                        "-c",
+                        "user.email=helm@orca-slim.local",
+                        "revert",
+                        "-m",
+                        "1",
+                        "--no-edit",
+                        &commit_sha,
+                    ],
+                )
+                .or_else(|_| {
+                    orca_workspace::git_ops::run_git(
+                        &repo_root,
+                        &[
+                            "-c",
+                            "user.name=Helm",
+                            "-c",
+                            "user.email=helm@orca-slim.local",
+                            "revert",
+                            "--no-edit",
+                            &commit_sha,
+                        ],
+                    )
+                })
+            };
+            if let Err(err) = revert_res {
+                if repo_root.join(".git").join("REVERT_HEAD").exists() {
+                    let _ = orca_workspace::git_ops::run_git(&repo_root, &["revert", "--abort"]);
+                }
+                return Ok(json!({
+                    "ok": false,
+                    "error": err.to_string(),
+                    "card": card,
+                }));
+            }
+            let revert_sha =
+                orca_workspace::git_ops::run_git(&repo_root, &["rev-parse", "--short", "HEAD"])
+                    .unwrap_or_default();
+            let mut res_obj = payload
+                .get("resolution")
+                .cloned()
+                .unwrap_or_else(|| json!({}));
+            if let Some(ro) = res_obj.as_object_mut() {
+                ro.insert("status".into(), json!("reverted"));
+                ro.insert("action".into(), json!("revert"));
+                ro.insert("revert_sha".into(), json!(revert_sha));
+                ro.insert("at".into(), json!(now_rfc));
+                ro.insert(
+                    "summary".into(),
+                    json!(format!("Reverted merge {commit_sha} via {revert_sha}.")),
+                );
+            }
+            if let Some(obj) = payload.as_object_mut() {
+                obj.insert("resolution".into(), res_obj.clone());
+            }
+            state
+                .v2
+                .store
+                .update_card(
+                    &card.project_id,
+                    &id,
+                    None,
+                    None,
+                    Some(1),
+                    None,
+                    None,
+                    None,
+                    Some(payload.to_string()),
+                )
+                .map_err(internal)?;
+            let updated = state.v2.store.get_card(&id).map_err(internal)?;
+            Ok(json!({ "ok": true, "card": updated, "resolution": res_obj }))
+        }
+        "reopen" => {
+            if let Some(obj) = payload.as_object_mut() {
+                if let Some(res_obj) = obj.get_mut("resolution").and_then(Value::as_object_mut) {
+                    res_obj.insert("reopened_at".into(), json!(now_rfc));
+                }
+            }
+            state
+                .v2
+                .store
+                .update_card(
+                    &card.project_id,
+                    &id,
+                    Some("inbox".into()),
+                    Some("inbox".into()),
+                    Some(1),
+                    None,
+                    None,
+                    None,
+                    Some(payload.to_string()),
+                )
+                .map_err(internal)?;
+            let updated = state.v2.store.get_card(&id).map_err(internal)?;
+            Ok(json!({ "ok": true, "card": updated }))
+        }
+        "toggle_obligation" => {
+            let idx = params
+                .get("index")
+                .and_then(Value::as_u64)
+                .ok_or_else(|| (-32602, "obligation index required".into()))?
+                as usize;
+            if let Some(obj) = payload.as_object_mut() {
+                let arr = obj
+                    .entry("checked_obligations")
+                    .or_insert_with(|| json!([]))
+                    .as_array_mut()
+                    .unwrap();
+                let pos = arr.iter().position(|v| v.as_u64() == Some(idx as u64));
+                if let Some(p) = pos {
+                    arr.remove(p);
+                } else {
+                    arr.push(json!(idx));
+                }
+            }
+            state
+                .v2
+                .store
+                .update_card(
+                    &card.project_id,
+                    &id,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    Some(payload.to_string()),
+                )
+                .map_err(internal)?;
+            let updated = state.v2.store.get_card(&id).map_err(internal)?;
+            Ok(json!({ "ok": true, "card": updated }))
+        }
+        "archive" => {
+            if payload.get("resolution").is_none() {
+                if let Some(obj) = payload.as_object_mut() {
+                    obj.insert(
+                        "resolution".into(),
+                        json!({
+                            "status": "archived",
+                            "action": "archive",
+                            "at": now_rfc,
+                            "summary": "Archived without merging.",
+                        }),
+                    );
+                }
+            }
+            state
+                .v2
+                .store
+                .update_card(
+                    &card.project_id,
+                    &id,
+                    Some("archive".into()),
+                    Some("archived".into()),
+                    Some(1),
+                    None,
+                    None,
+                    None,
+                    Some(payload.to_string()),
+                )
+                .map_err(internal)?;
+            let updated = state.v2.store.get_card(&id).map_err(internal)?;
+            Ok(json!({ "ok": true, "card": updated }))
+        }
+        _ => {
+            let mut res = crate::v2_rpc::try_handle_v2_rpc(&state.v2, "v2.cards.action", params)
+                .await
+                .ok_or_else(|| (-32601, "v2.cards.action unavailable".into()))?
+                .map_err(internal)?;
+            if let Ok(Some(updated)) = state.v2.store.get_card(&id) {
+                if let Some(obj) = res.as_object_mut() {
+                    obj.insert("card".into(), serde_json::to_value(updated).unwrap_or(Value::Null));
+                }
+            }
+            Ok(res)
+        }
+    }
+}
+
+fn create_precedent_from_card(
+    store: &crate::store::V2Store,
+    card: &crate::store::CardRow,
+    params: &Value,
+) -> anyhow::Result<String> {
+    let campaign_id = card.campaign_id.clone().unwrap_or_else(|| card.project_id.clone());
+    let allowed_prefixes = params
+        .get("allowed_prefixes")
+        .and_then(Value::as_array)
+        .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect::<Vec<_>>())
+        .unwrap_or_default();
+    let allowed_suffixes = params
+        .get("allowed_suffixes")
+        .and_then(Value::as_array)
+        .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect::<Vec<_>>())
+        .unwrap_or_default();
+    let prec_id = format!("prec-{}", &Uuid::new_v4().simple().to_string()[..8]);
+    store.create_precedent(
+        &card.project_id,
+        &crate::store::NoteRow {
+            id: prec_id.clone(),
+            scope: format!("campaign:{campaign_id}"),
+            run_id: card.run_id.clone(),
+            kind: "precedent".into(),
+            subject: format!("Precedent from {}", card.title),
+            body: "Approved via Mailbox [P]".into(),
+            meta_json: json!({
+                "allowed_prefixes": allowed_prefixes,
+                "allowed_suffixes": allowed_suffixes,
+                "pilot_run_id": card.run_id.clone().unwrap_or_default(),
+                "target_branch": null,
+            })
+            .to_string(),
+            disposition: "active".into(),
+            kripke: "true".into(),
+            valid_to: None,
+            superseded_by: None,
+            expires_at: Some((Utc::now() + chrono::Duration::days(14)).to_rfc3339()),
+            decay: 1.0,
+            pinned: 0,
+            cluster_key: None,
+            source_event_id: format!("card-p-{}", card.id),
+            created_at: Utc::now().to_rfc3339(),
+        },
+    )?;
+    Ok(prec_id)
+}
+
 async fn handle_v2_cards_reply_live(
     state: &Arc<DaemonState>,
     params: &Value,
 ) -> Result<Value, (i32, String)> {
+    let id = req_str(params, "id")?;
     let reply_text = params
         .get("text")
         .and_then(Value::as_str)
         .unwrap_or("")
         .trim()
         .to_string();
-    let res = crate::v2_rpc::try_handle_v2_rpc(&state.v2, "v2.cards.reply", params)
+    let mut res = crate::v2_rpc::try_handle_v2_rpc(&state.v2, "v2.cards.reply", params)
         .await
         .ok_or_else(|| (-32601, "v2.cards.reply unavailable".into()))?
         .map_err(internal)?;
@@ -3658,12 +4885,42 @@ async fn handle_v2_cards_reply_live(
             .and_then(Value::as_str)
             .map(str::to_string)
         {
-            let bg_state = Arc::clone(state);
-            tokio::spawn(async move {
-                if let Ok(acp) = ensure_live_session(&bg_state, &session_id).await {
-                    let _ = acp.prompt_with_images(&reply_text, &[]).await;
+            if let Ok(Some(card)) = state.v2.store.get_card(&id) {
+                let mut payload: Value =
+                    serde_json::from_str(&card.payload_json).unwrap_or_else(|_| json!({}));
+                let task_branch = payload.get("task_branch").cloned().unwrap_or(Value::Null);
+                let target_branch = payload.get("base_branch").cloned().unwrap_or(Value::Null);
+                if let Some(obj) = payload.as_object_mut() {
+                    obj.insert(
+                        "resolution".into(),
+                        json!({
+                            "status": "revising",
+                            "action": "reply",
+                            "at": Utc::now().to_rfc3339(),
+                            "summary": "Helm is revising this card in place…",
+                            "task_branch": task_branch,
+                            "target_branch": target_branch,
+                        }),
+                    );
                 }
-            });
+                let _ = state.v2.store.update_card(
+                    &card.project_id,
+                    &id,
+                    None,
+                    None,
+                    Some(1),
+                    None,
+                    None,
+                    None,
+                    Some(payload.to_string()),
+                );
+                if let Ok(Some(updated)) = state.v2.store.get_card(&id) {
+                    if let Some(obj) = res.as_object_mut() {
+                        obj.insert("card".into(), serde_json::to_value(updated).unwrap_or(Value::Null));
+                    }
+                }
+            }
+            spawn_card_followup_turn(Arc::clone(state), id, session_id, reply_text);
         }
     }
     Ok(res)
@@ -3798,132 +5055,114 @@ async fn handle_v2_cards_resynthesize(
 
     let mut updated = Vec::new();
     for card in cards {
-        let mut payload: Value = serde_json::from_str(&card.payload_json).unwrap_or_else(|_| json!({}));
-        let Some(session_id) = payload
-            .get("session_id")
-            .and_then(Value::as_str)
-            .map(str::to_string)
-        else {
-            continue;
-        };
-        let events = state
-            .core_db
-            .list_journal_events(&session_id, 0)
-            .unwrap_or_default();
-        if events.is_empty() {
-            continue;
+        if let Some(info) = resynthesize_card_in_place(state, &card.id, false).await? {
+            updated.push(info);
         }
-        let worktree_path = payload
-            .get("worktree_id")
-            .and_then(Value::as_str)
-            .and_then(|wid| state.core_db.get_worktree(wid).ok().flatten())
-            .map(|w| PathBuf::from(w.path))
-            .or_else(|| {
-                state
-                    .core_db
-                    .get_project(&card.project_id)
-                    .ok()
-                    .flatten()
-                    .map(|p| PathBuf::from(p.root_path))
-            });
-        let Some(wt_path) = worktree_path else {
-            continue;
-        };
-        let mut summary: crate::store::CardSummary = match serde_json::from_str(&card.summary_json) {
-            Ok(s) => s,
-            Err(_) => continue,
-        };
-        let raw_diff = orca_workspace::git_ops::run_git(&wt_path, &["diff", "--no-color"])
-            .unwrap_or_default();
-        let diff_preview = truncate_utf8_bytes(&raw_diff, MAX_LIVE_TOOL_DIFF_BYTES);
-        let matzinger = crate::gate::analyze_matzinger_diff(&raw_diff, true, false);
-        let mode = summary
-            .header
-            .breadcrumb
-            .split('>')
-            .last()
-            .map(str::trim)
-            .unwrap_or("direct");
-        let exec_label = summary.header.executor_model.clone();
-        let rev_label = summary
-            .header
-            .reviewer_model
-            .clone()
-            .unwrap_or_else(|| "orthogonal".into());
-
-        let synth = crate::card_synthesis::synthesize_card_from_run(
-            &card.title,
-            &events,
-            &wt_path,
-            mode,
-            &exec_label,
-            &rev_label,
-            &matzinger,
-            None,
-        );
-        let changed_files: Vec<String> = synth
-            .changed_file_stats
-            .iter()
-            .map(|s| s.path.clone())
-            .collect();
-        let severity = if !matzinger.danger_flags.is_empty() {
-            "red"
-        } else if mode == "campaign_pilot" {
-            "blue"
-        } else if mode == "tournament" {
-            "purple"
-        } else if synth.archetype == "decision" {
-            "yellow"
-        } else {
-            "green"
-        };
-        summary.severity = severity.into();
-        summary.ten_second_box.done = synth.done_line.clone();
-        summary.ten_second_box.proof = synth.proof_line.clone();
-        summary.ten_second_box.unproven = synth.unproven.clone();
-        summary.ten_second_box.silent_decisions = synth.silent_decisions.clone();
-        summary.compressed_milestones = synth.milestones.clone();
-        summary = summary.normalize();
-
-        if let Some(obj) = payload.as_object_mut() {
-            obj.insert(
-                "diff_preview".into(),
-                json!(if changed_files.is_empty() { String::new() } else { diff_preview }),
-            );
-            obj.insert("assistant_summary".into(), json!(synth.final_report));
-            obj.insert("raw_log".into(), json!(synth.raw_log));
-            obj.insert("changed_files".into(), json!(changed_files));
-            obj.insert("changed_file_stats".into(), json!(synth.changed_file_stats));
-            obj.insert("archetype".into(), json!(synth.archetype));
-            obj.insert("story".into(), json!(synth.story));
-            obj.insert("risk_profile".into(), json!(synth.risk_profile));
-            obj.insert("verification_rows".into(), json!(synth.verification_rows));
-            obj.insert("visual_proof".into(), json!(synth.visual_proof));
-            obj.insert("choices".into(), json!(synth.choices));
-            obj.insert("obligations".into(), json!(synth.story.obligations));
-            obj.insert("time_breakdown".into(), json!(synth.time_breakdown));
-        }
-
-        let mut next_card = card.clone();
-        next_card.severity = severity.into();
-        next_card.summary_json = serde_json::to_string(&summary).map_err(internal)?;
-        next_card.payload_json = serde_json::to_string(&payload).map_err(internal)?;
-        next_card.updated_at = Utc::now().to_rfc3339();
-        state.v2.store.upsert_card(&next_card).map_err(internal)?;
-
-        updated.push(json!({
-            "id": next_card.id,
-            "archetype": synth.archetype,
-            "done": summary.ten_second_box.done,
-            "proof": summary.ten_second_box.proof,
-            "what_changed_count": synth.story.what_changed.len(),
-            "changed_files": changed_files,
-            "verification_rows": synth.verification_rows.len(),
-            "choices": synth.choices.len(),
-            "obligations": synth.story.obligations,
-            "visual_proof": synth.visual_proof.len(),
-        }));
     }
 
     Ok(json!({ "updated": updated }))
+}
+
+#[cfg(test)]
+mod v2_helm_worktree_tests {
+    use super::*;
+    use orca_workspace::git_ops::{add_worktree, run_git};
+
+    fn init_temp_git_repo() -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        run_git(&repo, &["init", "-b", "main"]).unwrap();
+        run_git(&repo, &["config", "user.name", "Test User"]).unwrap();
+        run_git(&repo, &["config", "user.email", "test@example.com"]).unwrap();
+        std::fs::write(repo.join("README.md"), "# Hello\nline two\n").unwrap();
+        run_git(&repo, &["add", "."]).unwrap();
+        run_git(&repo, &["commit", "-m", "initial"]).unwrap();
+        (dir, repo)
+    }
+
+    #[test]
+    fn isolated_worktree_merge_lands_tracked_and_untracked_files_and_cleans_up() {
+        let (dir, repo) = init_temp_git_repo();
+        let base_sha = run_git(&repo, &["rev-parse", "HEAD"]).unwrap();
+        let wt = dir.path().join("wt-merge");
+        let branch = "helm/run-merge1";
+        add_worktree(&repo, &wt, branch, Some(&base_sha)).unwrap();
+
+        std::fs::write(wt.join("README.md"), "# Hello\nupdated line\n").unwrap();
+        std::fs::write(wt.join("added.txt"), "brand new\nfile line\n").unwrap();
+
+        let (diff, stats) =
+            crate::card_synthesis::collect_worktree_diff_and_stats(&wt, Some(&base_sha));
+        assert!(diff.contains("updated line"));
+        assert!(diff.contains("brand new"));
+        assert!(stats.iter().any(|s| s.path == "README.md"));
+        assert!(stats.iter().any(|s| s.path == "added.txt" && s.added == 2));
+
+        let (target, sha, files) = execute_isolated_merge_or_conflict(
+            &repo,
+            &wt,
+            branch,
+            &base_sha,
+            "run-merge1",
+            "Update README and add file",
+            &[],
+        )
+        .unwrap();
+
+        assert_eq!(target, "main");
+        assert!(!sha.is_empty());
+        assert!(files.contains(&"README.md".to_string()));
+        assert!(files.contains(&"added.txt".to_string()));
+        assert!(!wt.exists(), "merged isolated worktree should be removed");
+        assert!(std::fs::read_to_string(repo.join("README.md")).unwrap().contains("updated line"));
+        assert!(repo.join("added.txt").is_file());
+        assert!(run_git(&repo, &["rev-parse", "--verify", branch]).is_err());
+    }
+
+    #[test]
+    fn isolated_worktree_merge_blocks_on_overlapping_dirty_file_and_preserves_worktree() {
+        let (dir, repo) = init_temp_git_repo();
+        let base_sha = run_git(&repo, &["rev-parse", "HEAD"]).unwrap();
+        let wt = dir.path().join("wt-conflict");
+        let branch = "helm/run-conf1";
+        add_worktree(&repo, &wt, branch, Some(&base_sha)).unwrap();
+
+        std::fs::write(wt.join("README.md"), "# Worker edit\n").unwrap();
+        std::fs::write(repo.join("README.md"), "# Local uncommitted edit\n").unwrap();
+
+        let err = execute_isolated_merge_or_conflict(
+            &repo,
+            &wt,
+            branch,
+            &base_sha,
+            "run-conf1",
+            "Conflicting README edit",
+            &[],
+        )
+        .unwrap_err();
+
+        assert!(err.contains("overlap"), "unexpected error: {err}");
+        assert!(wt.exists(), "worktree MUST be preserved on conflict");
+        assert!(std::fs::read_to_string(repo.join("README.md")).unwrap().contains("Local uncommitted edit"));
+        cleanup_isolated_worktree(&repo, &wt, branch, &[]);
+    }
+
+    #[test]
+    fn discard_cleans_isolated_worktree_and_branch_without_touching_main_repo() {
+        let (dir, repo) = init_temp_git_repo();
+        let base_sha = run_git(&repo, &["rev-parse", "HEAD"]).unwrap();
+        let wt = dir.path().join("wt-discard");
+        let branch = "helm/run-disc1";
+        add_worktree(&repo, &wt, branch, Some(&base_sha)).unwrap();
+
+        std::fs::write(wt.join("README.md"), "# Throw away\n").unwrap();
+        std::fs::write(wt.join("junk.txt"), "discard me\n").unwrap();
+
+        cleanup_isolated_worktree(&repo, &wt, branch, &[]);
+        assert!(!wt.exists());
+        assert!(!repo.join("junk.txt").exists());
+        assert!(std::fs::read_to_string(repo.join("README.md")).unwrap().contains("line two"));
+        assert!(run_git(&repo, &["rev-parse", "--verify", branch]).is_err());
+    }
 }
