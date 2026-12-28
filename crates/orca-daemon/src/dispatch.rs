@@ -3261,22 +3261,31 @@ async fn handle_v2_first_mate_dispatch_live(
         }
     }
 
+    // Tier-appropriate reasoning effort so Easy/Medium tasks don't burn time on high hidden reasoning.
+    let requested_effort = match route.difficulty {
+        crate::run::Difficulty::Easy => Some("low".to_string()),
+        crate::run::Difficulty::Medium => Some("medium".to_string()),
+        crate::run::Difficulty::Difficult => Some("high".to_string()),
+    };
+
     // Start a real Copilot ACP worker session bound to this dispatch.
     let session_id = Uuid::new_v4().to_string();
     let (ev_tx, ev_rx) = mpsc::unbounded_channel();
-    let launch_opts = build_interactive_launch_options(
+    let mut launch_opts = build_interactive_launch_options(
         state,
         &session_id,
         &project,
         &worktree,
         AgentKind::Copilot,
-        PermissionMode::Auto,
+        PermissionMode::FullAccess,
         Some(route.executor_model.clone()),
-        None,
+        requested_effort.clone(),
         None,
         None,
     )
     .await;
+    // Stamp ORCA_BOT_ROLE=worker so local red-line guards remain active while skipping interactive-only hooks.
+    launch_opts.bot_role = Some("worker".to_string());
 
     let acp = AcpTransportSession::start(launch_opts, ev_tx)
         .await
@@ -3295,7 +3304,7 @@ async fn handle_v2_first_mate_dispatch_live(
         agent_kind: AgentKind::Copilot,
         native_session_id: Some(acp.native_session_id.clone()),
         model: Some(actual_model.clone()),
-        permission_mode: PermissionMode::Auto,
+        permission_mode: PermissionMode::FullAccess,
         context_epoch: 1,
         compaction_deadline_at: None,
         last_usage: initial_caps.current_context_window.map(|cw| {
@@ -3309,6 +3318,13 @@ async fn handle_v2_first_mate_dispatch_live(
         updated_at: now_ms,
     };
     state.core_db.upsert_agent_session(&rec).map_err(internal)?;
+    if let Some(eff) = initial_caps
+        .current_effort
+        .as_deref()
+        .or(requested_effort.as_deref())
+    {
+        let _ = state.core_db.set_session_effort(&session_id, Some(eff));
+    }
     let acp_native_id = acp.native_session_id.clone();
     state
         .active_sessions
