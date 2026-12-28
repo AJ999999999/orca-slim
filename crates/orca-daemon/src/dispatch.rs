@@ -51,6 +51,7 @@ pub struct DaemonState {
     pub consult_semaphores: [Arc<Semaphore>; 2],
     pub consult_counts: Mutex<HashMap<String, u32>>,
     pub acp_pool: Arc<WarmAcpPool>,
+    pub v2: Arc<crate::v2_rpc::V2Runtime>,
     pub shutdown: Arc<Notify>,
 }
 
@@ -629,6 +630,9 @@ async fn dispatch_inner(
 ) -> Result<Value, (i32, String)> {
     if let Some(mcp_res) = try_handle_mcp(state, method, params.clone()).await {
         return mcp_res;
+    }
+    if let Some(v2_res) = crate::v2_rpc::try_handle_v2_rpc(&state.v2, method, &params).await {
+        return v2_res.map_err(internal);
     }
     if let Some(fs_res) = crate::dispatch_fs::try_handle_fs(state, method, params.clone()).await {
         return fs_res;

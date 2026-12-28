@@ -1,5 +1,6 @@
 mod autonomy;
 mod circuit_breakers;
+mod clerk;
 mod compaction_loop;
 mod consolidator;
 mod copilot_brain;
@@ -11,14 +12,18 @@ mod dispatch_work;
 mod dream_court;
 mod eval_toolchain;
 mod events;
+mod gate;
 mod ledger;
 mod memory_lifecycle;
 mod native_sync;
+mod run;
 mod scheduler_loop;
 mod server;
 mod solver;
 mod stc;
+mod store;
 mod trajectory_harvester;
+mod v2_rpc;
 mod watchers;
 mod work_engine;
 mod work_executor;
@@ -51,6 +56,10 @@ struct Cli {
     /// RPC endpoint (Windows Named Pipe or Unix Domain Socket)
     #[arg(long)]
     endpoint: Option<String>,
+
+    /// Deterministic crash-recovery rebuild of orca.db from projects/*/events.jsonl and exit.
+    #[arg(long, default_value_t = false)]
+    rebuild_db: bool,
 }
 
 fn default_data_dir() -> PathBuf {
@@ -74,6 +83,12 @@ async fn main() -> Result<()> {
     let data_dir = cli.data_dir.unwrap_or_else(default_data_dir);
     let endpoint = cli.endpoint.unwrap_or_else(default_rpc_endpoint);
 
+    if cli.rebuild_db {
+        let report = store::rebuild_db(&data_dir)?;
+        println!("{}", serde_json::to_string_pretty(&report)?);
+        return Ok(());
+    }
+
     std::fs::create_dir_all(&data_dir)?;
     let core_db_path = data_dir.join("orca-core.db");
     let index_db_path = data_dir.join("orca-index.db");
@@ -91,6 +106,10 @@ async fn main() -> Result<()> {
     if let Err(err) = ledger::ensure_ledger_bootstrapped(&ledger_dir) {
         tracing::warn!("ledger bootstrap skipped for {}: {err}", ledger_dir.display());
     }
+    let config_root = std::env::var("ORCA_CONFIG_ROOT")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+    let v2 = Arc::new(v2_rpc::V2Runtime::init(&data_dir, &config_root, &ledger_dir)?);
 
     let state = Arc::new(DaemonState {
         endpoint,
@@ -114,6 +133,7 @@ async fn main() -> Result<()> {
         ],
         consult_counts: Mutex::new(HashMap::new()),
         acp_pool: Arc::new(orca_acp::WarmAcpPool::default()),
+        v2,
         shutdown: Arc::new(Notify::new()),
     });
 

@@ -18,6 +18,82 @@ pub const PTY_COALESCE_INTERVAL: Duration = Duration::from_millis(16);
 pub const PTY_COALESCE_MAX_BYTES: usize = 16 * 1024;
 pub const PTY_BROADCAST_CAPACITY: usize = 512;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Osc133Kind {
+    PromptStart,
+    CommandStart,
+    CommandExecuted,
+    CommandFinished,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Osc133Event {
+    pub kind: Osc133Kind,
+    pub exit_code: Option<i32>,
+}
+
+/// Extract OSC 133 shell integration markers (`\x1b]133;A|B|C|D[;exit]\x07|\x1b\\`).
+pub fn extract_osc133_markers(chunk: &[u8]) -> Vec<Osc133Event> {
+    let mut events = Vec::new();
+    let mut i = 0;
+    while i + 6 <= chunk.len() {
+        if chunk[i] == 0x1b && chunk[i + 1] == b']' && chunk[i + 2..].starts_with(b"133;") {
+            let payload_start = i + 6;
+            let mut end = None;
+            let mut next_i = payload_start;
+            let mut j = payload_start;
+            while j < chunk.len() {
+                if chunk[j] == 0x07 {
+                    end = Some(j);
+                    next_i = j + 1;
+                    break;
+                }
+                if chunk[j] == 0x1b && j + 1 < chunk.len() && chunk[j + 1] == b'\\' {
+                    end = Some(j);
+                    next_i = j + 2;
+                    break;
+                }
+                if j - payload_start > 128 {
+                    break;
+                }
+                j += 1;
+            }
+            if let Some(payload_end) = end {
+                let payload = String::from_utf8_lossy(&chunk[payload_start..payload_end]);
+                let mut parts = payload.split(';');
+                if let Some(tag) = parts.next() {
+                    match tag {
+                        "A" => events.push(Osc133Event {
+                            kind: Osc133Kind::PromptStart,
+                            exit_code: None,
+                        }),
+                        "B" => events.push(Osc133Event {
+                            kind: Osc133Kind::CommandStart,
+                            exit_code: None,
+                        }),
+                        "C" => events.push(Osc133Event {
+                            kind: Osc133Kind::CommandExecuted,
+                            exit_code: None,
+                        }),
+                        "D" => {
+                            let exit_code = parts.next().and_then(|s| s.trim().parse::<i32>().ok());
+                            events.push(Osc133Event {
+                                kind: Osc133Kind::CommandFinished,
+                                exit_code,
+                            });
+                        }
+                        _ => {}
+                    }
+                }
+                i = next_i;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    events
+}
+
 #[derive(Debug, Clone)]
 pub struct SpawnPtyOptions {
     pub worktree_id: Option<String>,
@@ -494,5 +570,21 @@ mod tests {
             Err(broadcast::error::TryRecvError::Lagged(skipped)) => assert!(skipped > 0),
             other => panic!("expected Lagged error for slow subscriber, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn extracts_osc133_markers_with_bel_and_st_terminators() {
+        let stream = b"\x1b]133;A\x07PS> \x1b]133;B\x07cargo test\x1b]133;C\x1b\\ok\x1b]133;D;0\x07\x1b]133;D;2\x1b\\";
+        let events = extract_osc133_markers(stream);
+        assert_eq!(
+            events,
+            vec![
+                Osc133Event { kind: Osc133Kind::PromptStart, exit_code: None },
+                Osc133Event { kind: Osc133Kind::CommandStart, exit_code: None },
+                Osc133Event { kind: Osc133Kind::CommandExecuted, exit_code: None },
+                Osc133Event { kind: Osc133Kind::CommandFinished, exit_code: Some(0) },
+                Osc133Event { kind: Osc133Kind::CommandFinished, exit_code: Some(2) },
+            ]
+        );
     }
 }

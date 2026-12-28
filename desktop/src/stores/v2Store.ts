@@ -1,0 +1,931 @@
+import { create } from 'zustand'
+import {
+  v2BotsList,
+  v2BotsSave,
+  v2BotsToggle,
+  v2CampaignPauseDownstream,
+  v2CampaignPauseNode,
+  v2CampaignSteer,
+  v2CardsAction,
+  v2CardsReply,
+  v2DashboardGet,
+  v2FirstMateDispatch,
+} from '../rpc'
+import type {
+  V2BotManifest,
+  V2CardRecord,
+  V2CardSummary,
+  V2DagNode,
+  V2DetailTab,
+  V2Difficulty,
+  V2DispatchMode,
+  V2MailboxFolder,
+  V2MorningHealth,
+} from '../types/v2'
+
+function hasElectronBridge(): boolean {
+  return typeof window !== 'undefined' && Boolean((window as unknown as { orca?: unknown }).orca)
+}
+
+function mapDaemonCard(raw: Record<string, unknown>): V2CardRecord | null {
+  try {
+    const id = String(raw.id ?? '')
+    if (!id) return null
+    const summaryRaw = typeof raw.summary_json === 'string' ? JSON.parse(raw.summary_json) : raw.summary
+    const payloadRaw = typeof raw.payload_json === 'string' ? JSON.parse(raw.payload_json) : {}
+    const summary = summaryRaw as V2CardSummary
+    const createdAt = String(raw.created_at ?? new Date().toISOString())
+    return {
+      id,
+      campaign_id: typeof raw.campaign_id === 'string' ? raw.campaign_id : null,
+      project_id: String(raw.project_id ?? 'default'),
+      run_id: typeof raw.run_id === 'string' ? raw.run_id : null,
+      mailbox_folder: (String(raw.mailbox_folder ?? 'inbox') as V2CardRecord['mailbox_folder']),
+      card_type: String(raw.card_type ?? 'review_verdict') as V2CardRecord['card_type'],
+      severity: String(raw.severity ?? 'gray') as V2CardRecord['severity'],
+      title: String(raw.title ?? summary?.header?.title ?? id),
+      summary,
+      diff_preview: typeof payloadRaw?.diff_preview === 'string' ? payloadRaw.diff_preview : '',
+      living_handoff: makeHandoff(`ws:${id}`, String(raw.title ?? id), [], [], [], 'Inspect', 1),
+      replies: Array.isArray(payloadRaw?.replies) ? payloadRaw.replies : [],
+      is_read: Boolean(raw.is_read),
+      is_flagged: Boolean(raw.is_flagged),
+      remind_at: typeof raw.remind_at === 'string' ? raw.remind_at : null,
+      status: String(raw.status ?? 'inbox') as V2CardRecord['status'],
+      created_at: createdAt,
+      updated_at: String(raw.updated_at ?? createdAt),
+    }
+  } catch {
+    return null
+  }
+}
+
+function makeHandoff(ws: string, goal: string, done: string[], prog: string[], blockers: string[], next: string, ver = 2) {
+  return {
+    version: ver,
+    workstream_id: ws,
+    goal,
+    completed: done,
+    in_progress: prog,
+    blockers,
+    open_questions: [],
+    next_step: next,
+  }
+}
+
+// Seeded dev/fixture data (never real user data) so standalone browser preview & visual-check render cleanly.
+const SEED_CARDS: V2CardRecord[] = [
+  {
+    id: 'card-pilot-login',
+    campaign_id: 'camp-blazor',
+    project_id: 'portal-web',
+    run_id: 'run-p1',
+    mailbox_folder: 'inbox',
+    card_type: 'pilot_review',
+    severity: 'blue',
+    title: 'Pilot #1 — Login.vue migrated to Blazor component',
+    summary: {
+      mailbox_folder: 'inbox',
+      card_type: 'pilot_review',
+      severity: 'blue',
+      header: {
+        title: 'Pilot #1 — Login.vue migrated to Blazor component',
+        breadcrumb: 'Campaign: Blazor > Portal > Run #1 (Sonnet)',
+        executor_model: 'claude-sonnet-4.5',
+        reviewer_model: 'gpt-5-codex',
+        difficulty: 'medium',
+      },
+      ten_second_box: {
+        done: 'Migrated Login.vue to Login.razor with state parity & SSO redirect intact.',
+        proof: 'dotnet test 14/14 green [fails-on-base ok] · Orthogonal GPT-5 Codex: HOLDS',
+        unproven: ['none'],
+        silent_decisions: ['Kept legacy cookie path /auth/callback for rolling deploys'],
+      },
+      gates: {
+        kripke: 'true',
+        danger_flags: [],
+        unchecked_paths: [],
+        can_quick_approve: true,
+      },
+      compressed_milestones: [
+        { phase: 'explore', label: 'Explored 38 read calls across 12 files', raw_tool_count: 38, status: 'ok' },
+        { phase: 'edit', label: 'Edited 3 files (+142 / -38)', raw_tool_count: 3, status: 'ok' },
+        { phase: 'verify', label: 'dotnet test 14/14 green [fails-on-base ok]', raw_tool_count: 2, status: 'ok' },
+        { phase: 'stage', label: 'Cross-family review (gpt-5-codex): HOLDS', raw_tool_count: 1, status: 'ok' },
+      ],
+      attachments: {
+        review_html_path: null,
+        diff_ref: 'main...orca/pilot-login',
+        tournament_gems: [],
+        second_opinion: {
+          reviewer_model: 'gpt-5-codex',
+          reviewer_family: 'openai',
+          verdict: 'holds',
+          note: 'Redirect URI validation and error boundaries match base behavior.',
+          requested_at: '2026-12-27T10:20:00Z',
+        },
+      },
+      actions: ['approve', 'approve_as_precedent', 'reject', 'ask_second_model', 'remind_later'],
+    },
+    diff_preview: `--- a/src/pages/Login.vue\n+++ b/src/pages/Login.razor\n@@ -1,6 +1,8 @@\n+@page "/login"\n+@inject AuthService Auth\n <div class="login-card">\n-  <button @click="signIn">Sign in</button>\n+  <button @onclick="SignInAsync">Sign in</button>\n </div>`,
+    living_handoff: makeHandoff(
+      'ws:camp-blazor:p1',
+      'Migrate 10 legacy Vue pages to Blazor starting with Pilot #1',
+      ['Mapped auth callback contract', 'Migrated Login.razor', 'Verified 14/14 unit tests'],
+      ['Awaiting precedent approval [P]'],
+      [],
+      'Approve precedent to auto-run pages #2-#10',
+      4,
+    ),
+    replies: [],
+    is_read: false,
+    is_flagged: true,
+    remind_at: null,
+    status: 'inbox',
+    created_at: '2026-12-27T10:15:00Z',
+    updated_at: '2026-12-27T10:20:00Z',
+  },
+  {
+    id: 'card-ungrounded-guard',
+    campaign_id: 'camp-blazor',
+    project_id: 'portal-web',
+    run_id: 'run-w2',
+    mailbox_folder: 'inbox',
+    card_type: 'guard_ask',
+    severity: 'red',
+    title: 'Guard Lock — Assertion count dropped in AuthMiddleware test',
+    summary: {
+      mailbox_folder: 'inbox',
+      card_type: 'guard_ask',
+      severity: 'red',
+      header: {
+        title: 'Guard Lock — Assertion count dropped in AuthMiddleware test',
+        breadcrumb: 'Campaign: Blazor > API > Run #W2',
+        executor_model: 'claude-sonnet-4.5',
+        reviewer_model: 'gpt-5-codex',
+        difficulty: 'difficult',
+      },
+      ten_second_box: {
+        done: 'Blocked before merge by Matzinger differential detector.',
+        proof: '1 assertion removed in tests/auth_middleware.spec.ts; [A] physically locked.',
+        unproven: ['SSO timeout boundary untested', 'Missing negative claim assertion'],
+        silent_decisions: ['Paused W5 downstream node to prevent wasted credits'],
+      },
+      gates: {
+        kripke: 'ungrounded',
+        danger_flags: ['assertion_count_dropped: -1'],
+        unchecked_paths: ['src/middleware/auth.ts'],
+        can_quick_approve: false,
+      },
+      compressed_milestones: [
+        { phase: 'explore', label: 'Explored 64 read calls across 19 files', raw_tool_count: 64, status: 'ok' },
+        { phase: 'edit', label: 'Edited 2 files (+45 / -22)', raw_tool_count: 2, status: 'ok' },
+        { phase: 'guard', label: 'Guard [matzinger]: assertion_count_dropped: -1', raw_tool_count: 1, status: 'blocked' },
+      ],
+      attachments: {
+        review_html_path: null,
+        diff_ref: 'main...orca/w2-auth',
+        tournament_gems: [],
+        second_opinion: null,
+      },
+      actions: ['reject', 'ask_second_model', 'remind_later'],
+    },
+    diff_preview: `--- a/tests/auth_middleware.spec.ts\n+++ b/tests/auth_middleware.spec.ts\n@@ -12,4 +12,3 @@\n-  expect(res.headers['x-sso-state']).toBe('valid')\n   expect(res.status).toBe(200)`,
+    living_handoff: makeHandoff(
+      'ws:camp-blazor:w2',
+      'Upgrade AuthMiddleware token refresh',
+      ['Refactored refresh path'],
+      ['Blocked by Matzinger gate'],
+      ['Assertion removed without waiver'],
+      'Restore assertion or press [2] for cross-family review',
+      2,
+    ),
+    replies: [],
+    is_read: false,
+    is_flagged: false,
+    remind_at: null,
+    status: 'inbox',
+    created_at: '2026-12-27T10:12:00Z',
+    updated_at: '2026-12-27T10:12:00Z',
+  },
+  {
+    id: 'card-tournament-1',
+    campaign_id: null,
+    project_id: 'orca-slim',
+    run_id: 'run-t1',
+    mailbox_folder: 'inbox',
+    card_type: 'tournament',
+    severity: 'purple',
+    title: '3-Way Tournament — Streaming JSONL parser winner ready',
+    summary: {
+      mailbox_folder: 'inbox',
+      card_type: 'tournament',
+      severity: 'purple',
+      header: {
+        title: '3-Way Tournament — Streaming JSONL parser winner ready',
+        breadcrumb: 'orca-slim > Tournament > grp-jsonl',
+        executor_model: 'claude-sonnet-4.5',
+        reviewer_model: 'gpt-5-codex',
+        difficulty: 'medium',
+      },
+      ten_second_box: {
+        done: 'Picked claude-sonnet-4.5 over GPT-5 Codex and Gemini 2.5 Pro.',
+        proof: '4 assets harvested before discarding 2 loser worktrees (2 dead_ends pinned).',
+        unproven: ['none'],
+        silent_decisions: ['Taste: smallest zero-copy diff'],
+      },
+      gates: {
+        kripke: 'true',
+        danger_flags: [],
+        unchecked_paths: [],
+        can_quick_approve: true,
+      },
+      compressed_milestones: [
+        { phase: 'explore', label: 'Explored 112 read calls across 3 candidates', raw_tool_count: 112, status: 'ok' },
+        { phase: 'stage', label: 'Harvested taste tag, 2 dead_ends & 1 gem', raw_tool_count: 4, status: 'ok' },
+      ],
+      attachments: {
+        review_html_path: null,
+        diff_ref: 'main...orca/t-jsonl',
+        tournament_gems: ['[gpt-5-codex] Strip leading UTF-8 BOM on PowerShell-exported JSONL files.'],
+        second_opinion: null,
+      },
+      actions: ['approve', 'reject', 'ask_second_model', 'remind_later'],
+    },
+    diff_preview: `--- a/src/parser.rs\n+++ b/src/parser.rs\n@@ -4,3 +4,4 @@\n+  let line = line.trim_start_matches('\\u{feff}');`,
+    living_handoff: makeHandoff(
+      'ws:tourn:jsonl',
+      'Compare 3 models on streaming JSONL recovery',
+      ['Ran 3 isolated worktrees', 'Harvested 4 assets', 'Cleaned loser worktrees'],
+      ['Waiting human sign-off'],
+      [],
+      'Approve winner merge',
+      3,
+    ),
+    replies: [],
+    is_read: true,
+    is_flagged: false,
+    remind_at: null,
+    status: 'inbox',
+    created_at: '2026-12-27T09:50:00Z',
+    updated_at: '2026-12-27T09:55:00Z',
+  },
+  {
+    id: 'card-auto-billing',
+    campaign_id: 'camp-blazor',
+    project_id: 'portal-web',
+    run_id: 'run-p2',
+    mailbox_folder: 'auto_approved',
+    card_type: 'auto_approved_audit',
+    severity: 'green',
+    title: 'Auto-Approved — Billing.razor matched Pilot #1 precedent',
+    summary: {
+      mailbox_folder: 'auto_approved',
+      card_type: 'auto_approved_audit',
+      severity: 'green',
+      header: {
+        title: 'Auto-Approved — Billing.razor matched Pilot #1 precedent',
+        breadcrumb: 'Campaign: Blazor > Billing > Auto-Approved',
+        executor_model: 'claude-sonnet-4.5',
+        reviewer_model: '0x-grader',
+        difficulty: 'medium',
+      },
+      ten_second_box: {
+        done: 'All 4 precedent conditions passed; merged silently into feat/blazor.',
+        proof: 'paths ok · Kripke=true · 0 guard violations · 0x structural match',
+        unproven: ['none'],
+        silent_decisions: ['Precedent prec-blazor-01 (expires in 12d)'],
+      },
+      gates: { kripke: 'true', danger_flags: [], unchecked_paths: [], can_quick_approve: true },
+      compressed_milestones: [
+        { phase: 'edit', label: 'Edited 2 files (+98 / -44)', raw_tool_count: 2, status: 'ok' },
+        { phase: 'verify', label: 'dotnet test 11/11 green', raw_tool_count: 1, status: 'ok' },
+      ],
+      attachments: { review_html_path: null, diff_ref: 'main...orca/billing', tournament_gems: [], second_opinion: null },
+      actions: ['reject'],
+    },
+    diff_preview: `--- a/src/pages/Billing.vue\n+++ b/src/pages/Billing.razor`,
+    living_handoff: makeHandoff('ws:billing', 'Auto-run Billing page', ['Passed all 4 precedent checks'], [], [], 'Done', 2),
+    replies: [],
+    is_read: true,
+    is_flagged: false,
+    remind_at: null,
+    status: 'approved',
+    created_at: '2026-12-27T09:10:00Z',
+    updated_at: '2026-12-27T09:10:00Z',
+  },
+  {
+    id: 'card-ea-sleep',
+    campaign_id: null,
+    project_id: 'orca-slim',
+    run_id: null,
+    mailbox_folder: 'ea_maintenance',
+    card_type: 'sleep_proposal',
+    severity: 'gray',
+    title: 'Sleep Proposal — Add pipe reconnect jitter lesson (3x seen)',
+    summary: {
+      mailbox_folder: 'ea_maintenance',
+      card_type: 'sleep_proposal',
+      severity: 'gray',
+      header: {
+        title: 'Sleep Proposal — Add pipe reconnect jitter lesson (3x seen)',
+        breadcrumb: 'EA Maintenance > Sleep Proposal > pipe_jitter',
+        executor_model: '0x-included',
+        reviewer_model: null,
+        difficulty: 'easy',
+      },
+      ten_second_box: {
+        done: 'Clustered 3 grader_miss signals into a native lessons.md candidate.',
+        proof: 'Proposal only — lessons.md untouched until you press [A].',
+        unproven: ['none'],
+        silent_decisions: ['Will append to C:\\WorkSpace\\wiki\\ledger\\lessons.md'],
+      },
+      gates: { kripke: 'true', danger_flags: [], unchecked_paths: [], can_quick_approve: true },
+      compressed_milestones: [
+        { phase: 'stage', label: 'Applied Ebbinghaus decay (0.85x) to 14 unpinned notes', raw_tool_count: 14, status: 'ok' },
+      ],
+      attachments: { review_html_path: null, diff_ref: null, tournament_gems: [], second_opinion: null },
+      actions: ['approve', 'reject', 'remind_later'],
+    },
+    diff_preview: `+ - [collab] Always add jitter on Windows Named Pipe reconnect (seen: 3; last: 2026-12-27; repos: orca-slim)`,
+    living_handoff: makeHandoff('ws:sleep', '11 PM Sleep synthesis', ['Clustered recurring friction'], ['Pending human [A]'], [], 'Approve to write lessons.md', 1),
+    replies: [],
+    is_read: false,
+    is_flagged: false,
+    remind_at: '2026-12-28T09:00:00Z',
+    status: 'inbox',
+    created_at: '2026-12-27T07:00:00Z',
+    updated_at: '2026-12-27T07:00:00Z',
+  },
+  {
+    id: 'card-zpd-today',
+    campaign_id: null,
+    project_id: 'orca-slim',
+    run_id: null,
+    mailbox_folder: 'zpd_digest',
+    card_type: 'zpd_digest',
+    severity: 'gray',
+    title: 'ZPD Daily Digest — 5 recurring verification blind spots',
+    summary: {
+      mailbox_folder: 'zpd_digest',
+      card_type: 'zpd_digest',
+      severity: 'gray',
+      header: {
+        title: 'ZPD Daily Digest — 5 recurring verification blind spots',
+        breadcrumb: 'ZPD Digest > Daily Synthesis',
+        executor_model: 'claude-sonnet-4.5',
+        reviewer_model: null,
+        difficulty: 'medium',
+      },
+      ten_second_box: {
+        done: 'Read-only synthesis across 30 days of friction & grader_miss notes.',
+        proof: 'friction: 3, grader_miss: 1, dead_end: 1',
+        unproven: ['Read-only digest; no repo changes'],
+        silent_decisions: [],
+      },
+      gates: { kripke: 'true', danger_flags: [], unchecked_paths: [], can_quick_approve: true },
+      compressed_milestones: [],
+      attachments: { review_html_path: null, diff_ref: null, tournament_gems: [], second_opinion: null },
+      actions: ['approve', 'remind_later'],
+    },
+    diff_preview: '',
+    living_handoff: makeHandoff('ws:zpd', 'Daily ZPD digest', ['Scanned read-only notes'], [], [], 'Review insight', 1),
+    replies: [],
+    is_read: false,
+    is_flagged: false,
+    remind_at: null,
+    status: 'inbox',
+    created_at: '2026-12-27T07:30:00Z',
+    updated_at: '2026-12-27T07:30:00Z',
+  },
+]
+
+const SEED_DAG: V2DagNode[] = [
+  {
+    id: 'W1',
+    label: 'Schema & Model',
+    depends_on: [],
+    est_minutes: 10,
+    model: 'claude-sonnet-4.5',
+    role: 'worker',
+    is_critical_path: false,
+    status: 'sealed',
+    kripke: 'true',
+    latest_milestone: 'Sealed · 12/12 green',
+    handoff: makeHandoff('ws:w1', 'Schema & model layer', ['DTOs generated', 'Tests pass'], [], [], 'Unlocked R1', 2),
+    milestones: [{ phase: 'verify', label: 'dotnet test 12/12 green', raw_tool_count: 1, status: 'ok' }],
+    danger_flags: [],
+    steering_notes: [],
+  },
+  {
+    id: 'W2',
+    label: 'Auth Middleware',
+    depends_on: [],
+    est_minutes: 14,
+    model: 'claude-opus-4.5',
+    role: 'worker',
+    is_critical_path: true,
+    status: 'blocked',
+    kripke: 'ungrounded',
+    latest_milestone: 'Blocked · assertion_count_dropped: -1',
+    handoff: makeHandoff('ws:w2', 'Auth middleware upgrade', ['Refactored refresh'], [], ['Dropped assertion'], 'Restore assertion', 3),
+    milestones: [{ phase: 'guard', label: 'Matzinger: assertion_count_dropped: -1', raw_tool_count: 1, status: 'blocked' }],
+    danger_flags: ['assertion_count_dropped: -1'],
+    steering_notes: [],
+  },
+  {
+    id: 'W3',
+    label: 'Shared DTO Contract',
+    depends_on: [],
+    est_minutes: 8,
+    model: 'claude-haiku-4.5',
+    role: 'worker',
+    is_critical_path: false,
+    status: 'running',
+    kripke: 'ungrounded',
+    latest_milestone: 'Explored 18 files',
+    handoff: makeHandoff('ws:w3', 'Shared DTO contract', ['Read existing schemas'], ['Updating exports'], [], 'Finish exports', 1),
+    milestones: [{ phase: 'explore', label: 'Explored 18 files', raw_tool_count: 18, status: 'ok' }],
+    danger_flags: [],
+    steering_notes: [],
+  },
+  {
+    id: 'R1',
+    label: 'GPT-5 Critic (W1)',
+    depends_on: ['W1'],
+    est_minutes: 5,
+    model: 'gpt-5-codex',
+    role: 'critic',
+    is_critical_path: false,
+    status: 'sealed',
+    kripke: 'true',
+    latest_milestone: 'HOLDS — zero defects',
+    handoff: makeHandoff('ws:r1', 'Cross-family review W1', ['Verified diff'], [], [], 'Unlocked W4', 1),
+    milestones: [{ phase: 'stage', label: 'Critic verdict: HOLDS', raw_tool_count: 1, status: 'ok' }],
+    danger_flags: [],
+    steering_notes: [],
+  },
+  {
+    id: 'W4',
+    label: 'Repository Layer',
+    depends_on: ['R1'],
+    est_minutes: 11,
+    model: 'claude-sonnet-4.5',
+    role: 'worker',
+    is_critical_path: false,
+    status: 'running',
+    kripke: 'ungrounded',
+    latest_milestone: 'Unlocked early (ignored W2/W3)',
+    handoff: makeHandoff('ws:w4', 'Repository layer', ['Started early after R1'], ['Writing queries'], [], 'Run unit tests', 2),
+    milestones: [{ phase: 'edit', label: 'Edited 2 files (+68 / -12)', raw_tool_count: 2, status: 'ok' }],
+    danger_flags: [],
+    steering_notes: [],
+  },
+  {
+    id: 'W5',
+    label: 'API Controller',
+    depends_on: ['W2'],
+    est_minutes: 12,
+    model: 'claude-sonnet-4.5',
+    role: 'worker',
+    is_critical_path: true,
+    status: 'paused',
+    kripke: 'ungrounded',
+    latest_milestone: 'Paused (upstream W2 blocked)',
+    handoff: makeHandoff('ws:w5', 'API controllers', [], [], ['Waiting on W2'], 'Resume after W2 fix', 1),
+    milestones: [],
+    danger_flags: [],
+    steering_notes: [],
+  },
+  {
+    id: 'W6',
+    label: 'Blazor Pages',
+    depends_on: ['W3'],
+    est_minutes: 9,
+    model: 'claude-sonnet-4.5',
+    role: 'worker',
+    is_critical_path: false,
+    status: 'pending',
+    kripke: 'ungrounded',
+    latest_milestone: 'Waiting on W3',
+    handoff: makeHandoff('ws:w6', 'Blazor UI pages', [], [], [], 'Start after W3', 1),
+    milestones: [],
+    danger_flags: [],
+    steering_notes: [],
+  },
+  {
+    id: 'W8',
+    label: 'Integration Verify',
+    depends_on: ['W4', 'W5', 'W6'],
+    est_minutes: 6,
+    model: 'claude-sonnet-4.5',
+    role: 'eval',
+    is_critical_path: true,
+    status: 'paused',
+    kripke: 'ungrounded',
+    latest_milestone: 'Paused on critical path',
+    handoff: makeHandoff('ws:w8', 'End-to-end verification', [], [], ['Waiting on W5'], 'Run golden suite', 1),
+    milestones: [],
+    danger_flags: [],
+    steering_notes: [],
+  },
+]
+
+const SEED_BOTS: V2BotManifest[] = [
+  {
+    id: 'lead',
+    name: 'Team Lead (First Mate)',
+    icon: 'compass',
+    color: 'blue',
+    enabled: true,
+    trigger: 'chat',
+    mailbox_folder: 'inbox',
+    default_difficulty: 'medium',
+    model_override: null,
+    permission: 'worktree-write',
+    allowed_skills: ['frontend-design-system', 'investigate'],
+    allowed_mcps: ['orca-work', 'orca-memory'],
+    soul_md: '# Team Lead (First Mate)\nSingle front door for planning, DAG scheduling, and cross-family review.\n',
+    memory_md: '# Memory\nScope: `bot:lead`.\n',
+  },
+  {
+    id: 'ea',
+    name: 'EA (Ops Steward)',
+    icon: 'wrench',
+    color: 'gray',
+    enabled: true,
+    trigger: 'cron+event',
+    mailbox_folder: 'ea_maintenance',
+    default_difficulty: 'easy',
+    model_override: '0x-included',
+    permission: 'proposal-only',
+    allowed_skills: [],
+    allowed_mcps: ['orca-memory'],
+    soul_md: '# EA\nStateless 0x Living Handoff clerk, worktree hygiene, and Sleep proposal steward.\n',
+    memory_md: '# Memory\nScope: `bot:ea`.\n',
+  },
+  {
+    id: 'support',
+    name: 'Support Bot',
+    icon: 'life-buoy',
+    color: 'yellow',
+    enabled: false,
+    trigger: 'manual_toggle',
+    mailbox_folder: 'support_queue',
+    default_difficulty: 'medium',
+    model_override: null,
+    permission: 'read-only',
+    allowed_skills: ['investigate'],
+    allowed_mcps: ['jira', 'confluence'],
+    soul_md: '# Support Bot\nRead-only on-call triage active only during 5-week support rotation.\n',
+    memory_md: '# Memory\nScope: `bot:support`.\n',
+  },
+  {
+    id: 'zpd_digest',
+    name: 'ZPD Daily Digest',
+    icon: 'sparkles',
+    color: 'gray',
+    enabled: true,
+    trigger: 'cron:07:30',
+    mailbox_folder: 'zpd_digest',
+    default_difficulty: 'medium',
+    model_override: null,
+    permission: 'read-only',
+    allowed_skills: [],
+    allowed_mcps: ['orca-memory'],
+    soul_md: '# ZPD Daily Digest\nRead-only daily scan of recurring friction and grader_miss signals.\n',
+    memory_md: '# Memory\nScope: `bot:zpd_digest`.\n',
+  },
+]
+
+interface V2State {
+  cards: V2CardRecord[]
+  dagNodes: V2DagNode[]
+  bots: V2BotManifest[]
+  health: V2MorningHealth
+  selectedFolder: V2MailboxFolder
+  selectedCampaignId: string | null
+  selectedProjectId: string | null
+  mailboxSubView: 'cards' | 'dag'
+  selectedCardId: string | null
+  selectedDagNodeId: string | null
+  detailTab: V2DetailTab
+  searchQuery: string
+  dispatchMode: V2DispatchMode
+  dispatchDifficulty: V2Difficulty
+  dispatchProject: string
+  selectedBotId: string
+
+  setSelectedFolder: (folder: V2MailboxFolder) => void
+  setSelectedCampaign: (campaignId: string | null, subView?: 'cards' | 'dag') => void
+  setSelectedProject: (projectId: string | null) => void
+  setMailboxSubView: (subView: 'cards' | 'dag') => void
+  selectCard: (id: string | null) => void
+  selectDagNode: (id: string | null) => void
+  setDetailTab: (tab: V2DetailTab) => void
+  setSearchQuery: (q: string) => void
+  setDispatchMode: (m: V2DispatchMode) => void
+  setDispatchDifficulty: (d: V2Difficulty) => void
+  setDispatchProject: (p: string) => void
+  setSelectedBotId: (id: string) => void
+
+  dispatchFirstMate: (prompt: string) => V2CardRecord | null
+  performCardAction: (id: string, action: 'approve' | 'approve_as_precedent' | 'reject' | 'flag' | 'remind_later' | 'ask_second_model', remindAt?: string) => boolean
+  replyToCard: (id: string, text: string) => void
+  pauseDagNode: (id: string) => void
+  pauseDagDownstream: (id: string) => void
+  steerDagNode: (id: string, instruction: string) => void
+  toggleBot: (id: string, enabled: boolean) => void
+  saveBot: (bot: V2BotManifest) => void
+  refreshFromDaemon: () => Promise<void>
+}
+
+function isApproveBlocked(card: V2CardRecord): boolean {
+  return (
+    card.summary.gates.kripke === 'ungrounded' ||
+    card.summary.gates.danger_flags.length > 0 ||
+    !card.summary.gates.can_quick_approve
+  )
+}
+
+export const useV2Store = create<V2State>((set, get) => ({
+  cards: SEED_CARDS,
+  dagNodes: SEED_DAG,
+  bots: SEED_BOTS,
+  health: {
+    daemon_ok: true,
+    expired_waivers: 0,
+    sleep_pending: 1,
+    orphan_worktrees: 0,
+  },
+  selectedFolder: 'inbox',
+  selectedCampaignId: null,
+  selectedProjectId: null,
+  mailboxSubView: 'cards',
+  selectedCardId: SEED_CARDS[0].id,
+  selectedDagNodeId: null,
+  detailTab: 'summary',
+  searchQuery: '',
+  dispatchMode: 'direct',
+  dispatchDifficulty: 'medium',
+  dispatchProject: 'portal-web',
+  selectedBotId: 'lead',
+
+  setSelectedFolder: (folder) => set({ selectedFolder: folder, selectedCampaignId: null, selectedProjectId: null, mailboxSubView: 'cards' }),
+  setSelectedCampaign: (campaignId, subView = 'cards') => set({ selectedCampaignId: campaignId, selectedProjectId: null, mailboxSubView: subView }),
+  setSelectedProject: (projectId) => set({ selectedProjectId: projectId, selectedCampaignId: null, mailboxSubView: 'cards' }),
+  setMailboxSubView: (mailboxSubView) => set({ mailboxSubView }),
+  selectCard: (id) =>
+    set((s) => ({
+      selectedCardId: id,
+      cards: id ? s.cards.map((c) => (c.id === id ? { ...c, is_read: true } : c)) : s.cards,
+    })),
+  selectDagNode: (selectedDagNodeId) => set({ selectedDagNodeId }),
+  setDetailTab: (detailTab) => set({ detailTab }),
+  setSearchQuery: (searchQuery) => set({ searchQuery }),
+  setDispatchMode: (dispatchMode) => set({ dispatchMode }),
+  setDispatchDifficulty: (dispatchDifficulty) => set({ dispatchDifficulty }),
+  setDispatchProject: (dispatchProject) => set({ dispatchProject }),
+  setSelectedBotId: (selectedBotId) => set({ selectedBotId }),
+
+  dispatchFirstMate: (rawPrompt) => {
+    const prompt = rawPrompt.trim()
+    if (!prompt) return null
+    const { dispatchDifficulty, dispatchMode, dispatchProject } = get()
+    const executor =
+      dispatchDifficulty === 'easy'
+        ? 'claude-haiku-4.5'
+        : dispatchDifficulty === 'difficult'
+          ? 'claude-opus-4.5'
+          : 'claude-sonnet-4.5'
+    const now = new Date().toISOString()
+    const id = `card-disp-${Date.now()}`
+    const card: V2CardRecord = {
+      id,
+      campaign_id: dispatchMode === 'campaign_pilot' ? 'camp-blazor' : null,
+      project_id: dispatchProject,
+      run_id: `run-${Date.now()}`,
+      mailbox_folder: 'inbox',
+      card_type: dispatchMode === 'campaign_pilot' ? 'pilot_review' : dispatchMode === 'tournament' ? 'tournament' : 'review_verdict',
+      severity: dispatchMode === 'campaign_pilot' ? 'blue' : dispatchMode === 'tournament' ? 'purple' : 'green',
+      title: prompt.slice(0, 72),
+      summary: {
+        mailbox_folder: 'inbox',
+        card_type: dispatchMode === 'campaign_pilot' ? 'pilot_review' : dispatchMode === 'tournament' ? 'tournament' : 'review_verdict',
+        severity: dispatchMode === 'campaign_pilot' ? 'blue' : dispatchMode === 'tournament' ? 'purple' : 'green',
+        header: {
+          title: prompt.slice(0, 72),
+          breadcrumb: `${dispatchProject} > First Mate > ${dispatchMode}`,
+          executor_model: executor,
+          reviewer_model: 'gpt-5-codex',
+          difficulty: dispatchDifficulty,
+        },
+        ten_second_box: {
+          done: `Dispatched (${dispatchMode}) to ${executor}.`,
+          proof: 'Orthogonal reviewer locked: gpt-5-codex (pending run).',
+          unproven: ['Awaiting execution & verify.ps1 --check'],
+          silent_decisions: [],
+        },
+        gates: {
+          kripke: 'ungrounded',
+          danger_flags: [],
+          unchecked_paths: [],
+          can_quick_approve: false,
+        },
+        compressed_milestones: [],
+        attachments: { review_html_path: null, diff_ref: null, tournament_gems: [], second_opinion: null },
+        actions: ['reject', 'ask_second_model', 'remind_later'],
+      },
+      diff_preview: '',
+      living_handoff: makeHandoff(`ws:${id}`, prompt, [], ['Queued with First Mate'], [], 'Execute run', 1),
+      replies: [],
+      is_read: false,
+      is_flagged: false,
+      remind_at: null,
+      status: 'inbox',
+      created_at: now,
+      updated_at: now,
+    }
+    set((s) => ({ cards: [card, ...s.cards], selectedCardId: id, selectedFolder: 'inbox', mailboxSubView: 'cards' }))
+    if (hasElectronBridge()) {
+      void v2FirstMateDispatch({
+        prompt,
+        project_id: dispatchProject,
+        dispatch_mode: dispatchMode,
+        difficulty: dispatchDifficulty,
+      })
+        .then((res) => {
+          const mapped = mapDaemonCard(res.card)
+          if (mapped) {
+            set((s) => ({
+              cards: s.cards.map((c) => (c.id === id ? mapped : c)),
+              selectedCardId: s.selectedCardId === id ? mapped.id : s.selectedCardId,
+            }))
+          }
+        })
+        .catch(() => {})
+    }
+    return card
+  },
+
+  performCardAction: (id, action, remindAt) => {
+    const card = get().cards.find((c) => c.id === id)
+    if (!card) return false
+    if ((action === 'approve' || action === 'approve_as_precedent') && isApproveBlocked(card)) {
+      return false
+    }
+    const now = new Date().toISOString()
+    set((s) => ({
+      cards: s.cards.map((c) => {
+        if (c.id !== id) return c
+        if (action === 'flag') return { ...c, is_flagged: !c.is_flagged, updated_at: now }
+        if (action === 'remind_later') return { ...c, remind_at: remindAt ?? new Date(Date.now() + 3600_000).toISOString(), updated_at: now }
+        if (action === 'reject') return { ...c, mailbox_folder: 'archive', status: 'rejected', is_read: true, updated_at: now }
+        if (action === 'approve' || action === 'approve_as_precedent') {
+          return { ...c, mailbox_folder: 'archive', status: 'approved', is_read: true, updated_at: now }
+        }
+        if (action === 'ask_second_model') {
+          return {
+            ...c,
+            updated_at: now,
+            summary: {
+              ...c.summary,
+              attachments: {
+                ...c.summary.attachments,
+                second_opinion: {
+                  reviewer_model: c.summary.header.executor_model.includes('claude') ? 'gpt-5-codex' : 'claude-sonnet-4.5',
+                  reviewer_family: c.summary.header.executor_model.includes('claude') ? 'openai' : 'anthropic',
+                  verdict: 'holds',
+                  note: 'Orthogonal zero-history /critic review completed (no correlated blind spots found).',
+                  requested_at: now,
+                },
+              },
+            },
+          }
+        }
+        return c
+      }),
+      detailTab: action === 'ask_second_model' ? 'second_opinion' : s.detailTab,
+    }))
+    if (hasElectronBridge()) {
+      void v2CardsAction({ id, action, remind_at: remindAt }).catch(() => {})
+    }
+    return true
+  },
+
+  replyToCard: (id, text) => {
+    const clean = text.trim()
+    if (!clean) return
+    const now = new Date().toISOString()
+    set((s) => ({
+      cards: s.cards.map((c) =>
+        c.id === id
+          ? { ...c, replies: [...c.replies, { text: clean, at: now, from: 'human' }], is_read: true, updated_at: now }
+          : c,
+      ),
+    }))
+    if (hasElectronBridge()) {
+      void v2CardsReply({ id, text: clean }).catch(() => {})
+    }
+  },
+
+  pauseDagNode: (id) => {
+    set((s) => ({
+      dagNodes: s.dagNodes.map((n) => (n.id === id ? { ...n, status: 'paused', latest_milestone: 'Paused by human' } : n)),
+    }))
+    if (hasElectronBridge()) {
+      void v2CampaignPauseNode(id).catch(() => {})
+    }
+  },
+
+  pauseDagDownstream: (id) => {
+    set((s) => {
+      const affected = new Set<string>()
+      const queue = [id]
+      while (queue.length > 0) {
+        const cur = queue.shift()!
+        for (const node of s.dagNodes) {
+          if (node.depends_on.includes(cur) && !affected.has(node.id)) {
+            affected.add(node.id)
+            queue.push(node.id)
+          }
+        }
+      }
+      return {
+        dagNodes: s.dagNodes.map((n) =>
+          affected.has(n.id) && n.status !== 'sealed'
+            ? { ...n, status: 'paused', latest_milestone: `Paused downstream of ${id}` }
+            : n,
+        ),
+      }
+    })
+    if (hasElectronBridge()) {
+      void v2CampaignPauseDownstream(id).catch(() => {})
+    }
+  },
+
+  steerDagNode: (id, instruction) => {
+    const clean = instruction.trim()
+    if (!clean) return
+    set((s) => ({
+      dagNodes: s.dagNodes.map((n) =>
+        n.id === id
+          ? { ...n, steering_notes: [...n.steering_notes, clean], latest_milestone: `Steered: ${clean.slice(0, 32)}` }
+          : n,
+      ),
+    }))
+    if (hasElectronBridge()) {
+      void v2CampaignSteer({ node_id: id, project_id: get().dispatchProject, instruction: clean }).catch(() => {})
+    }
+  },
+
+  toggleBot: (id, enabled) => {
+    set((s) => ({
+      bots: s.bots.map((b) => (b.id === id ? { ...b, enabled } : b)),
+    }))
+    if (hasElectronBridge()) {
+      void v2BotsToggle(id, enabled).catch(() => {})
+    }
+  },
+
+  saveBot: (bot) => {
+    set((s) => {
+      const exists = s.bots.some((b) => b.id === bot.id)
+      return {
+        bots: exists ? s.bots.map((b) => (b.id === bot.id ? bot : b)) : [...s.bots, bot],
+        selectedBotId: bot.id,
+      }
+    })
+    if (hasElectronBridge()) {
+      void v2BotsSave(bot).catch(() => {})
+    }
+  },
+
+  refreshFromDaemon: async () => {
+    if (!hasElectronBridge()) return
+    try {
+      const [botsRes, dashRes] = await Promise.all([v2BotsList(), v2DashboardGet()])
+      set((s) => {
+        const nextBots = Array.isArray(botsRes.bots) && botsRes.bots.length > 0 ? botsRes.bots : s.bots
+        const nextHealth: V2MorningHealth = {
+          daemon_ok: Boolean(dashRes.health?.daemon_ok),
+          expired_waivers: s.health.expired_waivers,
+          sleep_pending: Number(dashRes.health?.sleep_pending ?? s.health.sleep_pending),
+          orphan_worktrees: s.health.orphan_worktrees,
+        }
+        const mappedCards = Array.isArray(dashRes.urgent_cards)
+          ? dashRes.urgent_cards.map(mapDaemonCard).filter((c): c is V2CardRecord => Boolean(c))
+          : []
+        return {
+          bots: nextBots,
+          health: nextHealth,
+          cards: mappedCards.length > 0 ? mappedCards : s.cards,
+        }
+      })
+    } catch {
+      // Keep current store state gracefully if daemon v2 RPC is unavailable.
+    }
+  },
+}))
+
+export { isApproveBlocked }

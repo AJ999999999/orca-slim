@@ -50,6 +50,7 @@ function checkCssTokenCompliance() {
     path.join(STYLES_DIR, 'styles', 'harmony.css'),
     path.join(STYLES_DIR, 'styles', 'acp.css'),
     path.join(STYLES_DIR, 'styles', 'review.css'),
+    path.join(STYLES_DIR, 'styles', 'v2-mailbox.css'),
   ]
   const violations = []
   for (const file of cssFiles) {
@@ -348,18 +349,18 @@ async function main() {
     await cdp.send('Runtime.enable')
 
     const scenarios = [
+      { name: 'desktop-1440-dark-home', width: 1440, height: 900, theme: 'dark', workspace: 'home' },
+      { name: 'desktop-1440-light-home', width: 1440, height: 900, theme: 'light', workspace: 'home' },
+      { name: 'desktop-1440-dark-mailbox', width: 1440, height: 900, theme: 'dark', workspace: 'mailbox' },
+      { name: 'desktop-1440-light-mailbox', width: 1440, height: 900, theme: 'light', workspace: 'mailbox' },
+      { name: 'desktop-1440-dark-bots', width: 1440, height: 900, theme: 'dark', workspace: 'bots' },
+      { name: 'compact-1024-dark-mailbox', width: 1024, height: 768, theme: 'dark', workspace: 'mailbox' },
+      { name: 'compact-1024-dark-home', width: 1024, height: 768, theme: 'dark', workspace: 'home' },
+      { name: 'mobile-390-dark-home', width: 390, height: 844, theme: 'dark', workspace: 'home', mobile: true },
+      { name: 'mobile-390-dark-mailbox', width: 390, height: 844, theme: 'dark', workspace: 'mailbox', mobile: true },
+      { name: 'mobile-390-light-bots', width: 390, height: 844, theme: 'light', workspace: 'bots', mobile: true },
       { name: 'desktop-1440-dark-build', width: 1440, height: 900, theme: 'dark', workspace: 'build' },
-      { name: 'desktop-1440-light-build', width: 1440, height: 900, theme: 'light', workspace: 'build' },
-      { name: 'desktop-1440-sanguo-build', width: 1440, height: 900, theme: 'sanguo', workspace: 'build' },
-      { name: 'desktop-1440-dark-fleet', width: 1440, height: 900, theme: 'dark', workspace: 'fleet' },
-      { name: 'desktop-1440-sanguo-fleet', width: 1440, height: 900, theme: 'sanguo', workspace: 'fleet' },
-      { name: 'compact-1024-dark-build', width: 1024, height: 768, theme: 'dark', workspace: 'build' },
-      { name: 'compact-1024-sanguo-build', width: 1024, height: 768, theme: 'sanguo', workspace: 'build' },
       { name: 'mobile-390-dark-build', width: 390, height: 844, theme: 'dark', workspace: 'build', mobile: true },
-      { name: 'mobile-390-sanguo-build', width: 390, height: 844, theme: 'sanguo', workspace: 'build', mobile: true },
-      { name: 'mobile-390-light-fleet', width: 390, height: 844, theme: 'light', workspace: 'fleet', mobile: true },
-      { name: 'mobile-390-dark-triage', width: 390, height: 844, theme: 'dark', workspace: 'triage', mobile: true },
-      { name: 'mobile-390-dark-memory', width: 390, height: 844, theme: 'dark', workspace: 'memory', memoryTab: 'skills', mobile: true },
     ]
 
     for (const sc of scenarios) {

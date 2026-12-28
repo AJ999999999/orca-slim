@@ -1,7 +1,7 @@
 pub mod host;
 pub mod scrollback;
 
-pub use host::{PtyHost, SpawnPtyOptions};
+pub use host::{extract_osc133_markers, Osc133Event, Osc133Kind, PtyHost, SpawnPtyOptions};
 pub use scrollback::{read_scrollback_checkpoint, write_scrollback_checkpoint, ScrollbackCheckpoint};
 
 use thiserror::Error;

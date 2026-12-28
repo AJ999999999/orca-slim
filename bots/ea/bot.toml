@@ -1,0 +1,12 @@
+id = "ea"
+name = "EA (Ops Steward)"
+icon = "wrench"
+color = "gray"
+enabled = true
+trigger = "cron+event"
+mailbox_folder = "ea_maintenance"
+default_difficulty = "easy"
+model_override = "0x-included"
+permission = "proposal-only"
+allowed_skills = []
+allowed_mcps = ["orca-memory"]

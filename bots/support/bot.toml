@@ -1,0 +1,11 @@
+id = "support"
+name = "Support Bot"
+icon = "life-buoy"
+color = "yellow"
+enabled = false
+trigger = "manual_toggle"
+mailbox_folder = "support_queue"
+default_difficulty = "medium"
+permission = "read-only"
+allowed_skills = ["investigate"]
+allowed_mcps = ["jira", "confluence"]

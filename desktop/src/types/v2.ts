@@ -1,0 +1,167 @@
+export type V2MailboxFolder =
+  | 'inbox'
+  | 'flagged'
+  | 'reminders'
+  | 'auto_approved'
+  | 'ea_maintenance'
+  | 'support_queue'
+  | 'zpd_digest'
+  | 'archive'
+
+export type V2CardSeverity = 'red' | 'yellow' | 'blue' | 'purple' | 'green' | 'gray'
+
+export type V2CardType =
+  | 'pilot_review'
+  | 'guard_ask'
+  | 'pushback'
+  | 'review_verdict'
+  | 'tournament'
+  | 'waiver_reminder'
+  | 'sleep_proposal'
+  | 'auto_approved_audit'
+  | 'ea_maintenance'
+  | 'support_triage'
+  | 'zpd_digest'
+
+export type V2Difficulty = 'easy' | 'medium' | 'difficult'
+export type V2DispatchMode = 'direct' | 'campaign_pilot' | 'tournament' | 'terminal'
+export type V2DetailTab = 'summary' | 'diff' | 'milestones' | 'handoff' | 'second_opinion'
+export type V2BotPermission = 'read-only' | 'proposal-only' | 'worktree-write'
+
+export interface V2CardHeader {
+  title: string
+  breadcrumb: string
+  executor_model: string
+  reviewer_model: string | null
+  difficulty: V2Difficulty
+}
+
+export interface V2TenSecondBox {
+  done: string
+  proof: string
+  unproven: string[]
+  silent_decisions: string[]
+}
+
+export interface V2CardGates {
+  kripke: 'true' | 'false' | 'ungrounded'
+  danger_flags: string[]
+  unchecked_paths: string[]
+  can_quick_approve: boolean
+}
+
+export interface V2CompressedMilestone {
+  phase: string
+  label: string
+  raw_tool_count: number
+  status: string
+}
+
+export interface V2SecondOpinion {
+  reviewer_model: string
+  reviewer_family: string
+  verdict: string
+  note: string
+  requested_at: string
+}
+
+export interface V2CardAttachments {
+  review_html_path: string | null
+  diff_ref: string | null
+  tournament_gems: string[]
+  second_opinion: V2SecondOpinion | null
+}
+
+export interface V2CardSummary {
+  mailbox_folder: string
+  card_type: V2CardType
+  severity: V2CardSeverity
+  header: V2CardHeader
+  ten_second_box: V2TenSecondBox
+  gates: V2CardGates
+  compressed_milestones: V2CompressedMilestone[]
+  attachments: V2CardAttachments
+  actions: string[]
+}
+
+export interface V2CardReply {
+  text: string
+  at: string
+  from: 'human' | 'bot'
+}
+
+export interface V2CardRecord {
+  id: string
+  campaign_id: string | null
+  project_id: string
+  run_id: string | null
+  mailbox_folder: Exclude<V2MailboxFolder, 'flagged' | 'reminders'>
+  card_type: V2CardType
+  severity: V2CardSeverity
+  title: string
+  summary: V2CardSummary
+  diff_preview: string
+  review_html?: string
+  living_handoff: V2LivingHandoff
+  replies: V2CardReply[]
+  is_read: boolean
+  is_flagged: boolean
+  remind_at: string | null
+  status: 'inbox' | 'approved' | 'rejected' | 'archived'
+  created_at: string
+  updated_at: string
+}
+
+export interface V2LivingHandoff {
+  version: number
+  workstream_id: string
+  goal: string
+  completed: string[]
+  in_progress: string[]
+  blockers: string[]
+  open_questions: string[]
+  next_step: string
+}
+
+export type V2DagNodeStatus = 'pending' | 'ready' | 'running' | 'sealed' | 'paused' | 'blocked'
+
+export interface V2DagNode {
+  id: string
+  label: string
+  depends_on: string[]
+  est_minutes: number
+  model: string
+  role: string
+  is_critical_path: boolean
+  status: V2DagNodeStatus
+  kripke: 'true' | 'false' | 'ungrounded'
+  latest_milestone: string
+  handoff: V2LivingHandoff
+  milestones: V2CompressedMilestone[]
+  danger_flags: string[]
+  steering_notes: string[]
+}
+
+export interface V2BotManifest {
+  id: string
+  name: string
+  icon: string
+  color: string
+  enabled: boolean
+  trigger: string
+  mailbox_folder: string
+  default_difficulty: V2Difficulty
+  model_override: string | null
+  permission: V2BotPermission
+  allowed_skills: string[]
+  allowed_mcps: string[]
+  soul_md: string
+  memory_md: string
+}
+
+export interface V2MorningHealth {
+  daemon_ok: boolean
+  expired_waivers: number
+  sleep_pending: number
+  orphan_worktrees: number
+}

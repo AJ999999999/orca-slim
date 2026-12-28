@@ -40,7 +40,7 @@ export interface PersistedLayoutV2 {
 }
 
 export const DEFAULT_LAYOUT_V2: PersistedLayoutV2 = {
-  activeWorkspace: 'build',
+  activeWorkspace: 'home',
   triageTab: 'gates',
   memoryTab: 'rules',
   fleetOverviewTab: 'bots',
@@ -53,7 +53,15 @@ export const DEFAULT_LAYOUT_V2: PersistedLayoutV2 = {
 }
 
 function isWorkspaceMode(v: unknown): v is WorkspaceMode {
-  return v === 'build' || v === 'triage' || v === 'fleet' || v === 'memory'
+  return (
+    v === 'home' ||
+    v === 'mailbox' ||
+    v === 'bots' ||
+    v === 'build' ||
+    v === 'triage' ||
+    v === 'fleet' ||
+    v === 'memory'
+  )
 }
 
 function isTriageTab(v: unknown): v is TriageTab {

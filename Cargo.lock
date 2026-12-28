@@ -752,6 +752,7 @@ dependencies = [
  "orca-pty",
  "orca-storage",
  "orca-workspace",
+ "rusqlite",
  "serde",
  "serde_json",
  "sha2",

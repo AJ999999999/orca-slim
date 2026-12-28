@@ -103,6 +103,11 @@ enum Commands {
         action: ReviewAction,
     },
     ChaosDrill,
+    /// Deterministically rebuild orca.db from append-only projects/*/events.jsonl.
+    RebuildDb {
+        #[arg(long)]
+        data_dir: Option<std::path::PathBuf>,
+    },
     CleanupAudit {
         #[arg(long, default_value = ".")]
         root: std::path::PathBuf,
@@ -354,6 +359,33 @@ async fn main() -> Result<()> {
         return Ok(());
     }
 
+    if let Commands::RebuildDb { data_dir } = cli.command {
+        if let Ok(res) = call_daemon(&endpoint, "v2.store.rebuild", json!({})).await {
+            println!("{}", serde_json::to_string_pretty(&res)?);
+            return Ok(());
+        }
+        let exe_name = if cfg!(windows) { "orca-daemon.exe" } else { "orca-daemon" };
+        let sibling = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(|d| d.join(exe_name)))
+            .filter(|p| p.is_file())
+            .unwrap_or_else(|| std::path::PathBuf::from(exe_name));
+        let mut cmd = std::process::Command::new(sibling);
+        cmd.arg("--rebuild-db");
+        if let Some(dir) = data_dir {
+            cmd.arg("--data-dir").arg(dir);
+        }
+        let out = cmd.output()?;
+        if !out.status.success() {
+            return Err(anyhow!(
+                "orca-daemon --rebuild-db failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            ));
+        }
+        print!("{}", String::from_utf8_lossy(&out.stdout));
+        return Ok(());
+    }
+
     if let Commands::McpMemory = cli.command {
         return mcp_memory::serve_memory_mcp_stdio(endpoint).await;
     }
@@ -382,6 +414,7 @@ async fn main() -> Result<()> {
     let (method, params) = match cli.command {
         Commands::Stream { .. }
         | Commands::CleanupAudit { .. }
+        | Commands::RebuildDb { .. }
         | Commands::McpServe { .. }
         | Commands::McpMemory => {
             unreachable!()

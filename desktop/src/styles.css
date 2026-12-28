@@ -2,6 +2,7 @@
 @import './styles/acp.css';
 @import './styles/review.css';
 @import './styles/harmony.css';
+@import './styles/v2-mailbox.css';
 
 * {
   box-sizing: border-box;

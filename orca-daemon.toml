@@ -1,0 +1,21 @@
+# orca-slim v2 deterministic routing & runtime configuration
+
+[routing]
+easy = "claude-haiku-4.5"
+medium = "claude-sonnet-4.5"
+difficult = "claude-opus-4.5"
+
+[orthogonal_review]
+anthropic = "gpt-5-codex"
+anthropic_difficult = "gpt-5"
+openai = "claude-sonnet-4.5"
+openai_difficult = "claude-opus-4.5"
+google = "claude-sonnet-4.5"
+
+[scheduler]
+max_concurrent_worktrees = 4
+clerk_concurrency = 2
+sleep_hour_local = 23
+
+[paths]
+ledger_lessons = "C:/WorkSpace/wiki/ledger/lessons.md"

@@ -20,6 +20,7 @@ import { initLayoutBridgeSync, useLayoutStore } from './stores/layoutStore'
 import { initReviewInboxSync, useReviewInboxStore } from './stores/reviewInboxStore'
 import { initSchedulerEventSync, useSchedulerStore } from './stores/schedulerStore'
 import { useTerminalStore } from './stores/terminalStore'
+import { useV2Store } from './stores/v2Store'
 import { initWorkspaceEventSync, useWorkspaceStore } from './stores/workspaceStore'
 
 export function App() {
@@ -55,6 +56,7 @@ export function App() {
       void useReviewInboxStore.getState().refreshListOnly()
       void useSchedulerStore.getState().refreshMetrics()
       void useAmbientStore.getState().refreshLightCounts()
+      void useV2Store.getState().refreshFromDaemon()
     }
     const win = window as Window & {
       requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number
@@ -88,12 +90,39 @@ export function App() {
   useEffect(() => {
     const unregister = registerCommands([
       {
-        id: 'workspace.build',
-        title: 'Switch to Build Workspace',
-        subtitle: 'Agent chat, diffs, file editor & terminal dock',
+        id: 'workspace.home',
+        title: 'Switch to Launch Home / Ask First Mate',
+        subtitle: 'Command deck, health bar, priority inbox & resume context',
         category: 'Workspace',
         shortcut: 'Ctrl+1',
-        keywords: ['build', 'chat', 'code', 'home', 'workspace'],
+        keywords: ['home', 'first mate', 'launch', 'dispatch'],
+        run: () => useLayoutStore.getState().setActiveWorkspace('home'),
+      },
+      {
+        id: 'workspace.mailbox',
+        title: 'Switch to Email Mailbox',
+        subtitle: '3-column decision mailbox, proof cards & Live DAG',
+        category: 'Workspace',
+        shortcut: 'Ctrl+2',
+        keywords: ['mailbox', 'inbox', 'cards', 'dag', 'precedent'],
+        run: () => useLayoutStore.getState().setActiveWorkspace('mailbox'),
+      },
+      {
+        id: 'workspace.bots',
+        title: 'Switch to Bot Studio',
+        subtitle: 'Declarative bots/{id}/ config, SOUL & MEMORY',
+        category: 'Workspace',
+        shortcut: 'Ctrl+3',
+        keywords: ['bots', 'studio', 'support', 'ea', 'zpd'],
+        run: () => useLayoutStore.getState().setActiveWorkspace('bots'),
+      },
+      {
+        id: 'workspace.build',
+        title: 'Switch to Live Chat / Terminal',
+        subtitle: 'Agent chat, diffs, file editor & terminal dock',
+        category: 'Workspace',
+        shortcut: 'Ctrl+4',
+        keywords: ['build', 'chat', 'code', 'live', 'terminal'],
         run: () => useLayoutStore.getState().setActiveWorkspace('build'),
       },
       {
@@ -101,7 +130,6 @@ export function App() {
         title: 'Switch to Triage Workspace',
         subtitle: 'Decision Gates, Action Outbox & Live Queue',
         category: 'Workspace',
-        shortcut: 'Ctrl+2',
         keywords: ['triage', 'inbox', 'outbox', 'review', 'decision', 'gate', 'queue'],
         run: () => useLayoutStore.getState().openTriage(),
       },
@@ -110,7 +138,6 @@ export function App() {
         title: 'Switch to Fleet Workspace',
         subtitle: 'Standing bots, War Room, scorecards & campaigns',
         category: 'Workspace',
-        shortcut: 'Ctrl+3',
         keywords: ['fleet', 'bots', 'warroom', 'scorecard', 'apps', 'campaigns'],
         run: () => useLayoutStore.getState().openFleet(),
       },
@@ -119,7 +146,7 @@ export function App() {
         title: 'Switch to Memory Workspace',
         subtitle: 'Ledger rules, AI Vault, 9–5 briefings & Watchdog health',
         category: 'Workspace',
-        shortcut: 'Ctrl+4',
+        shortcut: 'Ctrl+5',
         keywords: ['memory', 'ledger', 'vault', 'briefings', 'watchdog', 'knowledge'],
         run: () => useLayoutStore.getState().openMemory(),
       },
@@ -380,20 +407,25 @@ export function App() {
       if (!e.shiftKey && !e.altKey) {
         if (key === '1') {
           e.preventDefault()
-          useLayoutStore.getState().setActiveWorkspace('build')
+          useLayoutStore.getState().setActiveWorkspace('home')
           return
         }
         if (key === '2') {
           e.preventDefault()
-          useLayoutStore.getState().openTriage()
+          useLayoutStore.getState().setActiveWorkspace('mailbox')
           return
         }
         if (key === '3') {
           e.preventDefault()
-          useLayoutStore.getState().openFleet()
+          useLayoutStore.getState().setActiveWorkspace('bots')
           return
         }
         if (key === '4') {
+          e.preventDefault()
+          useLayoutStore.getState().setActiveWorkspace('build')
+          return
+        }
+        if (key === '5') {
           e.preventDefault()
           useLayoutStore.getState().openMemory()
           return

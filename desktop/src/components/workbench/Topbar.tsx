@@ -30,7 +30,10 @@ const modKey = isMac ? '⌘' : 'Ctrl+'
 const shiftKey = isMac ? '⇧' : 'Shift+'
 
 const WORKSPACE_LABELS: Record<string, string> = {
-  build: 'Build',
+  home: 'Launch Home',
+  mailbox: 'Email Mailbox',
+  bots: 'Bot Studio',
+  build: 'Live Chat',
   triage: 'Triage',
   fleet: 'Fleet',
   memory: 'Memory',

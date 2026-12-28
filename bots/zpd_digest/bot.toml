@@ -1,0 +1,11 @@
+id = "zpd_digest"
+name = "ZPD Daily Digest"
+icon = "sparkles"
+color = "gray"
+enabled = true
+trigger = "cron:07:30"
+mailbox_folder = "zpd_digest"
+default_difficulty = "medium"
+permission = "read-only"
+allowed_skills = []
+allowed_mcps = ["orca-memory"]

@@ -1217,3 +1217,71 @@ export function toRepoRelativePath(repoRoot: string, fullPath: string): string {
   }
   return fullPath
 }
+
+// ---------------------------------------------------------------------------
+// Orca Slim v2 RPC wrappers
+// ---------------------------------------------------------------------------
+
+export const v2DashboardGet = () =>
+  daemonRpc<{
+    health: {
+      daemon_ok: boolean
+      inbox_count: number
+      sleep_pending: number
+      runs_count: number
+      notes_count: number
+      cards_count: number
+    }
+    urgent_cards: Record<string, unknown>[]
+    recent_runs: Record<string, unknown>[]
+    bots: import('./types/v2').V2BotManifest[]
+  }>('v2.dashboard.get', {})
+
+export const v2FirstMateDispatch = (params: {
+  prompt: string
+  project_id: string
+  dispatch_mode: import('./types/v2').V2DispatchMode
+  difficulty?: import('./types/v2').V2Difficulty
+  model_override?: string
+  campaign_id?: string
+}) =>
+  daemonRpc<{
+    run: Record<string, unknown>
+    card: Record<string, unknown>
+    route: Record<string, unknown>
+  }>('v2.first_mate.dispatch', params)
+
+export const v2CardsList = (params: { folder?: string; flagged_only?: boolean } = {}) =>
+  daemonRpc<{ cards: Record<string, unknown>[] }>('v2.cards.list', params)
+
+export const v2CardsAction = (params: {
+  id: string
+  action: 'approve' | 'approve_as_precedent' | 'reject' | 'flag' | 'remind_later' | 'mark_read' | 'ask_second_model'
+  remind_at?: string
+  allowed_prefixes?: string[]
+  allowed_suffixes?: string[]
+}) => daemonRpc<Record<string, unknown>>('v2.cards.action', params)
+
+export const v2CardsReply = (params: { id: string; text: string }) =>
+  daemonRpc<{ ok: boolean; payload: Record<string, unknown> }>('v2.cards.reply', params)
+
+export const v2CampaignDag = () =>
+  daemonRpc<{ nodes: Record<string, unknown>[]; counts: Record<string, number> }>('v2.campaign.dag', {})
+
+export const v2CampaignPauseNode = (node_id: string) =>
+  daemonRpc<{ ok: boolean; node_id: string }>('v2.campaign.pause_node', { node_id })
+
+export const v2CampaignPauseDownstream = (node_id: string) =>
+  daemonRpc<{ ok: boolean; affected: string[] }>('v2.campaign.pause_downstream', { node_id })
+
+export const v2CampaignSteer = (params: { node_id: string; project_id?: string; instruction: string }) =>
+  daemonRpc<{ ok: boolean }>('v2.campaign.steer', params)
+
+export const v2BotsList = () =>
+  daemonRpc<{ bots: import('./types/v2').V2BotManifest[] }>('v2.bots.list', {})
+
+export const v2BotsToggle = (id: string, enabled: boolean) =>
+  daemonRpc<{ bot: import('./types/v2').V2BotManifest }>('v2.bots.toggle', { id, enabled })
+
+export const v2BotsSave = (bot: import('./types/v2').V2BotManifest) =>
+  daemonRpc<{ bot: import('./types/v2').V2BotManifest }>('v2.bots.save', { bot })

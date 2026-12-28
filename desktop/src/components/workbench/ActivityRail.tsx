@@ -1,14 +1,12 @@
-import { BookOpen, Bot, Inbox, Layers, Moon, Settings, Sun } from 'lucide-react'
+import { BookOpen, Bot, Home, Layers, Mail, Moon, Settings, Sun } from 'lucide-react'
 import { useAmbientStore } from '../../stores/ambientStore'
 import { useLayoutStore } from '../../stores/layoutStore'
 import { useReviewInboxStore } from '../../stores/reviewInboxStore'
 import { useSchedulerStore } from '../../stores/schedulerStore'
 import type { WorkspaceMode } from '../../types/workbench'
 import {
-  loadFleetWorkspace,
   loadMemoryWorkspace,
   loadSettingsModal,
-  loadTriageWorkspace,
   prefetchChunk,
 } from './lazyChunks'
 import {
@@ -59,39 +57,45 @@ export function ActivityRail() {
     onHover?: () => void
   }> = [
     {
-      id: 'build',
-      label: 'Build',
-      sanguoLabel: '营盘 · Build',
+      id: 'home',
+      label: 'Home',
+      sanguoLabel: '中军 · Home',
       sanguoIcon: SanguoBuildIcon,
       shortcut: `${modKey}1`,
-      icon: Layers,
+      icon: Home,
     },
     {
-      id: 'triage',
-      label: 'Triage',
-      sanguoLabel: '虎符 · Triage',
+      id: 'mailbox',
+      label: 'Mailbox',
+      sanguoLabel: '驿站 · Mailbox',
       sanguoIcon: SanguoTriageIcon,
       shortcut: `${modKey}2`,
-      icon: Inbox,
+      icon: Mail,
       badge: triageAttentionCount > 0 ? triageAttentionCount : undefined,
-      onHover: () => prefetchChunk('triage', loadTriageWorkspace),
     },
     {
-      id: 'fleet',
-      label: 'Fleet',
-      sanguoLabel: '将台 · Fleet',
+      id: 'bots',
+      label: 'Bots',
+      sanguoLabel: '将台 · Bots',
       sanguoIcon: SanguoFleetIcon,
       shortcut: `${modKey}3`,
       icon: Bot,
       dotTone: fleetActive ? 'active' : null,
-      onHover: () => prefetchChunk('fleet', loadFleetWorkspace),
+    },
+    {
+      id: 'build',
+      label: 'Live',
+      sanguoLabel: '营盘 · Live',
+      sanguoIcon: SanguoBuildIcon,
+      shortcut: `${modKey}4`,
+      icon: Layers,
     },
     {
       id: 'memory',
       label: 'Memory',
       sanguoLabel: '兵书 · Memory',
       sanguoIcon: SanguoMemoryIcon,
-      shortcut: `${modKey}4`,
+      shortcut: `${modKey}5`,
       icon: BookOpen,
       dotTone: memoryAlert,
       onHover: () => prefetchChunk('memory', loadMemoryWorkspace),

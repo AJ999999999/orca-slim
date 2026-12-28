@@ -310,6 +310,7 @@ rl.on('line', (line) => {
             ],
             consult_counts: Mutex::new(HashMap::new()),
             acp_pool: Arc::new(orca_acp::WarmAcpPool::default()),
+            v2: Arc::new(crate::v2_rpc::V2Runtime::init(dir.path(), dir.path(), &dir.path().join("ledger")).unwrap()),
             shutdown: Arc::new(Notify::new()),
         });
 

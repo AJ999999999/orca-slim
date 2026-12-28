@@ -20,6 +20,9 @@ import {
   prefetchChunk,
 } from './lazyChunks'
 import { PanelErrorBoundary } from './PanelErrorBoundary'
+import { BotStudioPanel } from '../v2/BotStudioPanel'
+import { LaunchHomeView } from '../v2/LaunchHomeView'
+import { MailboxWorkspace } from '../v2/MailboxWorkspace'
 import { Sidebar } from './Sidebar'
 import { StatusBar } from './StatusBar'
 import { Topbar } from './Topbar'
@@ -383,7 +386,13 @@ export function WorkbenchLayout({
                 {sanguoWarMap}
                 <PanelErrorBoundary key={activeWorkspace} label={`${activeWorkspace} workspace`}>
                   <Suspense fallback={<PanelSkeleton variant="workspace" label={`Loading ${activeWorkspace}`} />}>
-                    {activeWorkspace === 'triage' ? (
+                    {activeWorkspace === 'home' ? (
+                      <LaunchHomeView />
+                    ) : activeWorkspace === 'mailbox' ? (
+                      <MailboxWorkspace />
+                    ) : activeWorkspace === 'bots' ? (
+                      <BotStudioPanel />
+                    ) : activeWorkspace === 'triage' ? (
                       <LazyTriageWorkspace />
                     ) : activeWorkspace === 'fleet' ? (
                       <LazyFleetWorkspace />

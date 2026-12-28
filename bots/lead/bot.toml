@@ -1,0 +1,11 @@
+id = "lead"
+name = "Team Lead (First Mate)"
+icon = "compass"
+color = "blue"
+enabled = true
+trigger = "chat"
+mailbox_folder = "inbox"
+default_difficulty = "medium"
+permission = "worktree-write"
+allowed_skills = ["frontend-design-system", "investigate"]
+allowed_mcps = ["orca-work", "orca-memory"]
