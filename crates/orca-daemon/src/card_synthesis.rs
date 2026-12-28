@@ -335,15 +335,20 @@ fn extract_labeled_fields(text: &str) -> (
         normalized = normalized.replace(&format!("。{tag}"), &format!("。\n{tag}"));
     }
 
-    let push_split = |target: &mut Vec<String>, val: &str| {
+    let push_split = |target: &mut Vec<String>, val: &str, dedup_ob: bool| {
         let clean = val.trim().trim_end_matches(['。', '.']).trim();
         if clean.is_empty() || clean.eq_ignore_ascii_case("none") || clean == "无" {
             return;
         }
         for part in clean.split([';', '；']) {
             let p = strip_markdown_decor(part);
-            if !p.is_empty() && !p.eq_ignore_ascii_case("none") && !target.contains(&p) {
-                target.push(truncate_chars(&p, 160));
+            if !p.is_empty() && !p.eq_ignore_ascii_case("none") {
+                let trunc = truncate_chars(&p, 160);
+                if dedup_ob {
+                    push_obligation_dedup(target, trunc);
+                } else if !target.contains(&trunc) {
+                    target.push(trunc);
+                }
             }
         }
     };
@@ -385,7 +390,7 @@ fn extract_labeled_fields(text: &str) -> (
         } else if let Some(val) =
             strip_prefix_ci(&line_plain, &["unproven:", "未验证:", "未验证："])
         {
-            push_split(&mut unproven, val);
+            push_split(&mut unproven, val, false);
         } else if let Some(val) = strip_prefix_ci(
             &line_plain,
             &[
@@ -395,7 +400,7 @@ fn extract_labeled_fields(text: &str) -> (
                 "静默决策：",
             ],
         ) {
-            push_split(&mut silent, val);
+            push_split(&mut silent, val, false);
         } else if let Some(val) = strip_prefix_ci(
             &line_plain,
             &[
@@ -407,19 +412,82 @@ fn extract_labeled_fields(text: &str) -> (
                 "待主公：",
             ],
         ) {
-            push_split(&mut obligations, val);
+            push_split(&mut obligations, val, true);
         } else if (line_plain.contains("不知主公可准许") || line_plain.contains("待主公准许"))
             && !lower.contains("出兵")
         {
             if let Some(pos) = line_plain.rfind("未将不敢擅专") {
-                push_split(&mut obligations, &line_plain[pos..]);
+                push_split(&mut obligations, &line_plain[pos..], true);
             } else {
-                push_split(&mut obligations, &line_plain);
+                push_split(&mut obligations, &line_plain, true);
             }
         }
     }
 
     (why, changed, proof, unproven, silent, obligations)
+}
+
+fn obligation_tokens(text: &str) -> HashSet<String> {
+    let mut out = HashSet::new();
+    let lower = text.to_ascii_lowercase();
+    let mut cur = String::new();
+    for ch in lower.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' || ch == '.' {
+            cur.push(ch);
+        } else {
+            if cur.len() >= 3 {
+                out.insert(cur.clone());
+            }
+            cur.clear();
+        }
+    }
+    if cur.len() >= 3 {
+        out.insert(cur);
+    }
+    let cjk: Vec<char> = text
+        .chars()
+        .filter(|c| ('\u{4E00}'..='\u{9FFF}').contains(c))
+        .collect();
+    for w in cjk.windows(2) {
+        out.insert(w.iter().collect());
+    }
+    out
+}
+
+fn is_overlapping_obligation(existing: &str, candidate: &str) -> bool {
+    let e_lower = existing.to_ascii_lowercase();
+    let c_lower = candidate.to_ascii_lowercase();
+    if e_lower.contains(&c_lower) || c_lower.contains(&e_lower) {
+        return true;
+    }
+    for marker in ["verify-bots", "artifacts/visual-check"] {
+        if e_lower.contains(marker) && c_lower.contains(marker) {
+            return true;
+        }
+    }
+    let ta = obligation_tokens(existing);
+    let tb = obligation_tokens(candidate);
+    if ta.is_empty() || tb.is_empty() {
+        return false;
+    }
+    let shared = ta.intersection(&tb).count();
+    let denom = ta.len().min(tb.len());
+    denom > 0 && shared * 100 >= denom * 45
+}
+
+fn push_obligation_dedup(target: &mut Vec<String>, candidate: String) {
+    if candidate.is_empty() || candidate.eq_ignore_ascii_case("none") {
+        return;
+    }
+    for existing in target.iter_mut() {
+        if is_overlapping_obligation(existing, &candidate) {
+            if existing.starts_with("末将不敢擅专") && !candidate.starts_with("末将不敢擅专") {
+                *existing = candidate;
+            }
+            return;
+        }
+    }
+    target.push(candidate);
 }
 
 fn strip_prefix_ci<'a>(line: &'a str, prefixes: &[&str]) -> Option<&'a str> {
@@ -1475,5 +1543,13 @@ mod tests {
         assert_eq!(find("dependencies"), "medium");
         assert_eq!(find("evidence"), "high");
         assert_eq!(find("blast_radius"), "medium");
+    }
+
+    #[test]
+    fn deduplicates_overlapping_cleanup_obligations() {
+        let report = "末将不敢擅专：清理守卫拦截了 artifacts/visual-check/ 下 4 张临时验证图（已 gitignore）：verify-bots-dropdown-open.png、verify-bots-doc-modal.png。不知主公可准许删除？\nStill blocked: 4 张临时验证图待主公准许删除（artifacts/visual-check/verify-bots-*.png，已 gitignore）";
+        let (_why, _chg, _proof, _unp, _sil, obs) = extract_labeled_fields(report);
+        assert_eq!(obs.len(), 1, "overlapping cleanup obligations must collapse to 1: {obs:?}");
+        assert!(!obs[0].starts_with("末将不敢擅专"), "should keep cleaner line: {:?}", obs[0]);
     }
 }

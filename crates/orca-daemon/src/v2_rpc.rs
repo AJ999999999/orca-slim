@@ -19,7 +19,8 @@ use tokio::sync::Mutex;
 
 pub struct V2Runtime {
     pub store: V2Store,
-    pub routing: RoutingConfig,
+    pub routing: Mutex<RoutingConfig>,
+    pub config_root: PathBuf,
     pub bots: Mutex<BotRegistry>,
     pub dag: Mutex<DagScheduler>,
     pub clerk: ClerkQueue,
@@ -40,7 +41,8 @@ impl V2Runtime {
         let ledger_lessons_path = ledger_dir.join("lessons.md");
         Ok(Self {
             store,
-            routing,
+            routing: Mutex::new(routing),
+            config_root: config_root.to_path_buf(),
             bots: Mutex::new(bots),
             dag: Mutex::new(dag),
             clerk,
@@ -54,7 +56,8 @@ impl V2Runtime {
         raw_models: &[(String, String)],
         source: &str,
     ) -> LiveModelCatalog {
-        let catalog = resolve_live_catalog(&self.routing, raw_models, source);
+        let routing = self.routing.lock().await.clone();
+        let catalog = resolve_live_catalog(&routing, raw_models, source);
         *self.live_catalog.lock().await = Some(catalog.clone());
         catalog
     }
@@ -133,7 +136,8 @@ async fn handle_first_mate_dispatch(v2: &V2Runtime, params: &Value) -> Result<Va
         .and_then(Value::as_str)
         .map(Difficulty::from_str_lossy);
     let model_override = params.get("model_override").and_then(Value::as_str);
-    let mut route = resolve_execution_model(&v2.routing, difficulty, model_override, prompt, 2);
+    let routing = v2.routing.lock().await.clone();
+    let mut route = resolve_execution_model(&routing, difficulty, model_override, prompt, 2);
     if model_override.is_none() {
         if let Some(cat) = v2.live_catalog.lock().await.as_ref() {
             if let Some(live) = cat.routes.get(route.difficulty.as_str()) {
@@ -379,10 +383,12 @@ async fn handle_cards_action(v2: &V2Runtime, params: &Value) -> Result<Value> {
                     if live.reviewer_family != exec_fam {
                         (live.reviewer_id.clone(), live.reviewer_family)
                     } else {
-                        crate::run::select_orthogonal_reviewer(&v2.routing, exec_fam, diff)
+                        let routing = v2.routing.lock().await.clone();
+                        crate::run::select_orthogonal_reviewer(&routing, exec_fam, diff)
                     }
                 } else {
-                    crate::run::select_orthogonal_reviewer(&v2.routing, exec_fam, diff)
+                    let routing = v2.routing.lock().await.clone();
+                    crate::run::select_orthogonal_reviewer(&routing, exec_fam, diff)
                 }
             };
             summary.attachments.second_opinion = Some(json!({

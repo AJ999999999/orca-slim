@@ -242,7 +242,10 @@ export function ProofCardView({ card, onMobileBack }: Props) {
   const statusTone =
     resolution?.status === 'merged' || resolution?.status === 'approved' || card.status === 'approved'
       ? 'tone-ok'
-      : resolution?.status === 'conflict' || resolution?.status === 'discarded' || card.status === 'rejected'
+      : resolution?.status === 'conflict' ||
+          resolution?.status === 'error' ||
+          resolution?.status === 'discarded' ||
+          card.status === 'rejected'
         ? 'tone-danger'
         : resolution?.status === 'revising' || resolution?.status === 'reverted' || resolution?.status === 'revised'
           ? 'tone-warn'
@@ -251,30 +254,34 @@ export function ProofCardView({ card, onMobileBack }: Props) {
   const statusTitle =
     resolution?.status === 'merged'
       ? `Merged into ${resolution.target_branch ?? card.base_branch ?? 'main'}`
-      : resolution?.status === 'reverted'
-        ? 'Merge Reverted'
-        : resolution?.status === 'conflict'
-          ? `Merge Blocked — Conflict`
-          : resolution?.status === 'revising'
-            ? 'Helm is revising in isolated worktree…'
-            : resolution?.status === 'revised'
-              ? 'Revised in place — ready for review'
-              : resolution?.status === 'discarded' || card.status === 'rejected'
-                ? 'Discarded'
-                : resolution?.status === 'approved' || card.status === 'approved'
-                  ? 'Approved'
-                  : 'Archived'
+      : resolution?.status === 'error'
+        ? 'Follow-up failed'
+        : resolution?.status === 'reverted'
+          ? 'Merge Reverted'
+          : resolution?.status === 'conflict'
+            ? 'Merge Blocked — Conflict'
+            : resolution?.status === 'revising'
+              ? 'Helm is revising in isolated worktree…'
+              : resolution?.status === 'revised'
+                ? 'Revised in place — ready for review'
+                : resolution?.status === 'discarded' || card.status === 'rejected'
+                  ? 'Discarded'
+                  : resolution?.status === 'approved' || card.status === 'approved'
+                    ? 'Approved'
+                    : 'Archived'
 
   const resolvedBadgeLabel =
     resolution?.status === 'merged'
       ? `Merged${resolution.commit_sha ? ` @ ${resolution.commit_sha}` : ''}`
-      : resolution?.status === 'reverted'
-        ? `Reverted${resolution.revert_sha ? ` @ ${resolution.revert_sha}` : ''}`
-        : card.status === 'approved'
-          ? 'Approved'
-          : card.status === 'rejected'
-            ? 'Discarded'
-            : 'Archived'
+      : resolution?.status === 'error'
+        ? 'Follow-up Error'
+        : resolution?.status === 'reverted'
+          ? `Reverted${resolution.revert_sha ? ` @ ${resolution.revert_sha}` : ''}`
+          : card.status === 'approved'
+            ? 'Approved'
+            : card.status === 'rejected'
+              ? 'Discarded'
+              : 'Archived'
 
   const diffLines = useMemo(() => (card.diff_preview ? card.diff_preview.split(/\r?\n/) : []), [card.diff_preview])
   const silentList = box.silent_decisions.filter((s) => s && s !== 'none')
@@ -618,7 +625,10 @@ export function ProofCardView({ card, onMobileBack }: Props) {
                 <div className="dc-resolution-icon">
                   {resolution?.status === 'revising' ? (
                     <Loader2 size={14} />
-                  ) : resolution?.status === 'conflict' || resolution?.status === 'discarded' || card.status === 'rejected' ? (
+                  ) : resolution?.status === 'conflict' ||
+                      resolution?.status === 'error' ||
+                      resolution?.status === 'discarded' ||
+                      card.status === 'rejected' ? (
                     <AlertTriangle size={14} />
                   ) : resolution?.status === 'merged' || resolution?.status === 'approved' || card.status === 'approved' ? (
                     <CheckCircle2 size={14} />
@@ -662,37 +672,76 @@ export function ProofCardView({ card, onMobileBack }: Props) {
               </div>
             )}
 
-            {/* Hoisted Top Obligation Banner (Trackable Checkboxes) */}
-            {vm.story.obligations.length > 0 && (
-              <div className="dc-obligation-banner" role="region" aria-label="Post-merge obligations">
-                <AlertTriangle size={14} className="dc-obligation-icon" />
-                <div className="dc-obligation-body">
-                  <div className="dc-obligation-title">
-                    {vm.archetype === 'merge' ? 'After merging, you need to…' : 'Needs you'} (
-                    {vm.story.obligations.filter((_, i) => checkedObligations.includes(i)).length}/
-                    {vm.story.obligations.length})
-                  </div>
-                  {vm.story.obligations.map((ob, i) => {
-                    const done = checkedObligations.includes(i)
-                    return (
-                      <label
-                        key={i}
-                        className={`dc-obligation-item dc-obligation-check ${done ? 'checked' : ''}`}
-                      >
-                        <input
-                          type="checkbox"
-                          checked={done}
-                          onChange={() =>
-                            void performCardAction(card.id, 'toggle_obligation', { index: i })
+            {/* Hoisted Top Obligation Banner (Trackable Checkboxes + Direct Push-to-Action) */}
+            {vm.story.obligations.length > 0 && (() => {
+              const uncheckedIndices = vm.story.obligations
+                .map((_, i) => i)
+                .filter((i) => !checkedObligations.includes(i))
+              const doneCount = vm.story.obligations.length - uncheckedIndices.length
+              return (
+                <div className="dc-obligation-banner" role="region" aria-label="Post-merge obligations">
+                  <AlertTriangle size={14} className="dc-obligation-icon" />
+                  <div className="dc-obligation-body">
+                    <div className="dc-obligation-head">
+                      <span className="dc-obligation-title">
+                        {vm.archetype === 'merge' ? 'After merging, you need to…' : 'Needs you'} (
+                        {doneCount}/{vm.story.obligations.length})
+                      </span>
+                      {uncheckedIndices.length > 1 && (
+                        <button
+                          type="button"
+                          className="v2-btn v2-btn-xs v2-btn-primary"
+                          disabled={isRevising || actionPending}
+                          onClick={() =>
+                            void performCardAction(card.id, 'run_obligation', {
+                              indices: uncheckedIndices,
+                            })
                           }
-                        />
-                        <span>{ob}</span>
-                      </label>
-                    )
-                  })}
+                        >
+                          <Zap size={11} />
+                          <span>Ask Helm to handle all ({uncheckedIndices.length})</span>
+                        </button>
+                      )}
+                    </div>
+                    <div className="dc-obligation-hint">
+                      Check off items you handled manually, or click Ask Helm to run them.
+                    </div>
+                    {vm.story.obligations.map((ob, i) => {
+                      const done = checkedObligations.includes(i)
+                      return (
+                        <div key={i} className={`dc-obligation-row ${done ? 'checked' : ''}`}>
+                          <label
+                            className={`dc-obligation-item dc-obligation-check ${done ? 'checked' : ''}`}
+                            title="Mark done manually"
+                          >
+                            <input
+                              type="checkbox"
+                              checked={done}
+                              onChange={() =>
+                                void performCardAction(card.id, 'toggle_obligation', { index: i })
+                              }
+                            />
+                            <span>{ob}</span>
+                          </label>
+                          {!done && (
+                            <button
+                              type="button"
+                              className="v2-btn v2-btn-xs dc-obligation-run-btn"
+                              disabled={isRevising || actionPending}
+                              onClick={() =>
+                                void performCardAction(card.id, 'run_obligation', { indices: [i] })
+                              }
+                            >
+                              <span>Ask Helm</span>
+                            </button>
+                          )}
+                        </div>
+                      )
+                    })}
+                  </div>
                 </div>
-              </div>
-            )}
+              )
+            })()}
 
             {/* 1. Why */}
             <section className="dc-section">

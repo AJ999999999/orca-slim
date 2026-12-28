@@ -226,6 +226,7 @@ pub async fn try_handle_work_with_roots(
         "skill.search" => Some(handle_skill_search(state, &params, config_root)),
         "skill.load" => Some(handle_skill_load(state, &params, config_root)),
         "skill.set_status" => Some(handle_skill_set_status(state, &params)),
+        "skill.save" => Some(handle_skill_save(state, &params, config_root)),
         "skill.health" => Some(handle_skill_health(state, &params)),
         "work_item.overrule" => Some(handle_work_item_overrule(state, &params)),
         "worktree.cleanup_bot_worktrees" => Some(handle_cleanup_bot_worktrees(state, &params).await),
@@ -4066,6 +4067,61 @@ fn handle_skill_set_status(
     serde_json::to_value(updated).map_err(internal)
 }
 
+fn handle_skill_save(
+    state: &Arc<DaemonState>,
+    params: &Value,
+    config_root: &Path,
+) -> Result<Value, (i32, String)> {
+    let skill_id = req_str(params, "skill_id")?;
+    validate_slug(&skill_id).map_err(|e| (-32602, format!("invalid skill_id: {e}")))?;
+    let content = params
+        .get("content")
+        .and_then(Value::as_str)
+        .ok_or_else(|| (-32602, "content string is required".into()))?;
+    if content.len() > orca_context::MAX_SKILL_FILE_BYTES {
+        return Err((
+            -32602,
+            format!("SKILL.md exceeds {} bytes limit", orca_context::MAX_SKILL_FILE_BYTES),
+        ));
+    }
+    let rec = state
+        .core_db
+        .get_skill(&skill_id)
+        .map_err(map_storage_err)?
+        .ok_or_else(|| (-32004, format!("skill not found: {skill_id}")))?;
+    if rec.dir_path.trim().is_empty() {
+        return Err((
+            -32003,
+            format!("skill '{skill_id}' is a draft candidate without a SKILL.md on disk yet"),
+        ));
+    }
+    let dir = Path::new(&rec.dir_path);
+    let dir_canon = dir
+        .canonicalize()
+        .map_err(|e| (-32004, format!("skill directory inaccessible: {e}")))?;
+    let target = dir_canon.join("SKILL.md");
+    if let Ok(meta) = std::fs::symlink_metadata(&target) {
+        if meta.file_type().is_symlink() {
+            return Err((-32003, "refusing to overwrite symlinked SKILL.md".into()));
+        }
+    }
+    if !target.starts_with(&dir_canon) {
+        return Err((-32003, "SKILL.md path escaped skill directory".into()));
+    }
+    let tmp = dir_canon.join(".SKILL.md.tmp");
+    std::fs::write(&tmp, content).map_err(internal)?;
+    std::fs::rename(&tmp, &target).map_err(internal)?;
+
+    let now_ms = Utc::now().timestamp_millis();
+    let _ = crate::work_executor::sync_skills_from_disk(state, config_root, &[], now_ms);
+    let updated = state
+        .core_db
+        .get_skill(&skill_id)
+        .map_err(map_storage_err)?
+        .unwrap_or(rec);
+    Ok(json!({ "ok": true, "skill": updated }))
+}
+
 fn handle_skill_health(
     state: &Arc<DaemonState>,
     params: &Value,
@@ -7554,6 +7610,38 @@ mod tests {
         .unwrap()
         .unwrap_err();
         assert_eq!(retired_err.0, -32003);
+
+        // 5. skill.save writes SKILL.md atomically and rejects traversal slugs!
+        let saved = try_handle_work_with_roots(
+            &state,
+            "skill.save",
+            json!({
+                "skill_id": "vue-pinia",
+                "content": "---\nname: Vue Pinia Guide\ndescription: Updated Pinia store rules\ntraits: [vue]\nbot_roles: [app]\n---\n# Playbook\nAlways use storeToRefs.\n"
+            }),
+            &config_root,
+            &runs_root,
+            &evals_root,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(saved["ok"], true);
+        let on_disk = std::fs::read_to_string(skill_dir.join("SKILL.md")).unwrap();
+        assert!(on_disk.contains("Always use storeToRefs."));
+
+        let bad_slug = try_handle_work_with_roots(
+            &state,
+            "skill.save",
+            json!({ "skill_id": "../escape", "content": "x" }),
+            &config_root,
+            &runs_root,
+            &evals_root,
+        )
+        .await
+        .unwrap()
+        .unwrap_err();
+        assert_eq!(bad_slug.0, -32602);
     }
 
     #[tokio::test]

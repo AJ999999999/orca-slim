@@ -4,8 +4,11 @@
 
 [routing]
 easy = "auto:easy"
-medium = "auto:medium"
-difficult = "auto:difficult"
+medium = "deepseek:latest"
+difficult = "deepseek:latest"
+easy_reviewer = "auto"
+medium_reviewer = "minimax:latest"
+difficult_reviewer = "minimax:latest"
 auto_upgrade_latest = true
 
 [orthogonal_review]

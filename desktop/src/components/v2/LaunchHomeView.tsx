@@ -12,6 +12,7 @@ import {
   Paperclip,
   RefreshCw,
   Send,
+  SlidersHorizontal,
   Swords,
   TerminalSquare,
   X,
@@ -84,6 +85,8 @@ export function LaunchHomeView() {
   const setSelectedCampaign = useV2Store((s) => s.setSelectedCampaign)
   const setActiveWorkspace = useLayoutStore((s) => s.setActiveWorkspace)
   const setTerminalDockOpen = useLayoutStore((s) => s.setTerminalDockOpen)
+  const setSettingsOpen = useLayoutStore((s) => s.setSettingsOpen)
+  const setSettingsTab = useLayoutStore((s) => s.setSettingsTab)
 
   const projects = useWorkspaceStore((s) => s.projects)
   const activeProjectId = useWorkspaceStore((s) => s.activeProjectId)
@@ -481,6 +484,18 @@ export function LaunchHomeView() {
                         onClick={() => void refreshModelCatalog(true)}
                       >
                         <RefreshCw size={13} />
+                      </button>
+                      <button
+                        type="button"
+                        className="v2-btn"
+                        title="Configure Model Routing"
+                        aria-label="Configure Model Routing"
+                        onClick={() => {
+                          setSettingsTab('routing')
+                          setSettingsOpen(true)
+                        }}
+                      >
+                        <SlidersHorizontal size={13} />
                       </button>
                     </div>
                   </div>

@@ -1,9 +1,11 @@
 import { useEffect } from 'react'
-import { FolderCog, Server, Terminal, X } from 'lucide-react'
+import { FolderCog, Server, SlidersHorizontal, Sparkles, Terminal, X } from 'lucide-react'
 import { useLayoutStore } from '../../stores/layoutStore'
 import { useSettingsStore } from '../../stores/settingsStore'
 import { useWorkspaceStore } from '../../stores/workspaceStore'
 import { ProjectConfigTab } from './ProjectConfigTab'
+import { ModelRoutingTab } from './ModelRoutingTab'
+import { SkillsTab } from './SkillsTab'
 import { McpServersTab } from './McpServersTab'
 import { HooksTab } from './HooksTab'
 
@@ -64,6 +66,20 @@ export function SettingsModal() {
             Project Config
           </button>
           <button
+            className={`settings-tab-btn ${tab === 'routing' ? 'active' : ''}`}
+            onClick={() => setTab('routing')}
+          >
+            <SlidersHorizontal size={14} />
+            Model Routing
+          </button>
+          <button
+            className={`settings-tab-btn ${tab === 'skills' ? 'active' : ''}`}
+            onClick={() => setTab('skills')}
+          >
+            <Sparkles size={14} />
+            Skills
+          </button>
+          <button
             className={`settings-tab-btn ${tab === 'mcp' ? 'active' : ''}`}
             onClick={() => setTab('mcp')}
           >
@@ -90,6 +106,8 @@ export function SettingsModal() {
 
         <div className="settings-content">
           {tab === 'project' && <ProjectConfigTab project={activeProject} />}
+          {tab === 'routing' && <ModelRoutingTab />}
+          {tab === 'skills' && <SkillsTab project={activeProject} />}
           {tab === 'mcp' && <McpServersTab projectId={activeProjectId} />}
           {tab === 'hooks' && (
             <HooksTab projectId={activeProjectId} worktreeId={activeWorktreeId} />

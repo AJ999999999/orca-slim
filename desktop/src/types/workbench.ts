@@ -443,7 +443,7 @@ export interface EvalReportResult {
 
 export type DiffViewMode = 'unified' | 'side-by-side' | 'combined'
 export type DiffScope = 'unstaged' | 'staged' | 'branch'
-export type SettingsTab = 'project' | 'mcp' | 'hooks'
+export type SettingsTab = 'project' | 'routing' | 'skills' | 'mcp' | 'hooks'
 
 export interface WorktreeGitSummary {
   dirtyCount: number

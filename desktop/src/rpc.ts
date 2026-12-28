@@ -972,6 +972,12 @@ export const skillSetStatus = (
     ...(manual_override !== undefined ? { manual_override } : {}),
   })
 
+export const skillSave = (skill_id: string, content: string) =>
+  daemonRpc<{ ok: boolean; skill: import('./types/workbench').SkillRecord }>('skill.save', {
+    skill_id,
+    content,
+  })
+
 export const skillHealth = (stale_days = 60) =>
   daemonRpc<{ alerts: import('./types/workbench').SkillHealthAlert[]; stale_days: number }>(
     'skill.health',
@@ -1283,13 +1289,39 @@ export const v2CardsAction = (params: {
     | 'revert'
     | 'reopen'
     | 'toggle_obligation'
+    | 'run_obligation'
   remind_at?: string
   allowed_prefixes?: string[]
   allowed_suffixes?: string[]
   choice_id?: string
   choice_text?: string
   index?: number
+  indices?: number[]
 }) => daemonRpc<Record<string, unknown>>('v2.cards.action', params)
+
+export const v2RoutingGet = () =>
+  daemonRpc<{
+    config: import('./types/v2').V2RoutingConfig
+    catalog: import('./types/v2').V2LiveModelCatalog | null
+    config_path: string
+  }>('v2.routing.get', {})
+
+export const v2RoutingSave = (params: {
+  easy_model: string
+  medium_model: string
+  difficult_model: string
+  easy_reviewer: string
+  medium_reviewer: string
+  difficult_reviewer: string
+  auto_upgrade_latest: boolean
+  review_preferences?: Record<string, string[]>
+}) =>
+  daemonRpc<{
+    ok: boolean
+    config: import('./types/v2').V2RoutingConfig
+    catalog: import('./types/v2').V2LiveModelCatalog | null
+    config_path: string
+  }>('v2.routing.save', params)
 
 export const v2CardsReply = (params: { id: string; text: string }) =>
   daemonRpc<{ ok: boolean; payload: Record<string, unknown>; card?: Record<string, unknown> }>('v2.cards.reply', params)

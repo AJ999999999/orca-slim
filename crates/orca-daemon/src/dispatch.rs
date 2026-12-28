@@ -2344,6 +2344,133 @@ async fn dispatch_inner(
                 .map_err(internal)?;
             Ok(serde_json::to_value(cps).map_err(internal)?)
         }
+        "v2.routing.get" => {
+            let cache_key = "agent_models:copilot";
+            let now = Utc::now().timestamp_millis();
+            let cached_pairs: Vec<(String, String)> = state
+                .index_db
+                .get_cache(cache_key, now)
+                .ok()
+                .flatten()
+                .and_then(|v| {
+                    v.get("models").and_then(Value::as_array).map(|arr| {
+                        arr.iter()
+                            .filter_map(|m| {
+                                let id = m.get("id").and_then(Value::as_str)?;
+                                let name = m.get("name").and_then(Value::as_str).unwrap_or(id);
+                                Some((id.to_string(), name.to_string()))
+                            })
+                            .collect()
+                    })
+                })
+                .unwrap_or_default();
+            if !cached_pairs.is_empty() {
+                let _ = state.v2.update_live_catalog(&cached_pairs, "copilot").await;
+            } else if state.v2.live_catalog.lock().await.is_none() {
+                if let Ok(caps) = discover_agent_capabilities(AgentKind::Copilot, None).await {
+                    auto_reconcile_copilot_models(state, &caps.models);
+                    if let Ok(val) = serde_json::to_value(&caps) {
+                        let _ = state.index_db.set_cache(cache_key, &val, now + 5 * 60 * 1000);
+                    }
+                    let pairs: Vec<(String, String)> =
+                        caps.models.into_iter().map(|m| (m.id, m.name)).collect();
+                    let _ = state.v2.update_live_catalog(&pairs, "copilot").await;
+                }
+            }
+            let config = state.v2.routing.lock().await.clone();
+            let catalog = state.v2.live_catalog.lock().await.clone();
+            let config_path = state.v2.config_root.join("orca-daemon.toml");
+            Ok(json!({
+                "config": config,
+                "catalog": catalog,
+                "config_path": config_path.to_string_lossy(),
+            }))
+        }
+        "v2.routing.save" => {
+            let mut next_cfg = state.v2.routing.lock().await.clone();
+            if let Some(v) = params.get("easy_model").and_then(Value::as_str) {
+                if !v.trim().is_empty() { next_cfg.easy_model = v.trim().to_string(); }
+            }
+            if let Some(v) = params.get("medium_model").and_then(Value::as_str) {
+                if !v.trim().is_empty() { next_cfg.medium_model = v.trim().to_string(); }
+            }
+            if let Some(v) = params.get("difficult_model").and_then(Value::as_str) {
+                if !v.trim().is_empty() { next_cfg.difficult_model = v.trim().to_string(); }
+            }
+            if let Some(v) = params.get("easy_reviewer").and_then(Value::as_str) {
+                if !v.trim().is_empty() { next_cfg.easy_reviewer = v.trim().to_string(); }
+            }
+            if let Some(v) = params.get("medium_reviewer").and_then(Value::as_str) {
+                if !v.trim().is_empty() { next_cfg.medium_reviewer = v.trim().to_string(); }
+            }
+            if let Some(v) = params.get("difficult_reviewer").and_then(Value::as_str) {
+                if !v.trim().is_empty() { next_cfg.difficult_reviewer = v.trim().to_string(); }
+            }
+            if let Some(b) = params.get("auto_upgrade_latest").and_then(Value::as_bool) {
+                next_cfg.auto_upgrade_latest = b;
+            }
+            if let Some(prefs) = params.get("review_preferences").and_then(Value::as_object) {
+                for (k, v) in prefs {
+                    if let Some(arr) = v.as_array() {
+                        let list: Vec<String> = arr
+                            .iter()
+                            .filter_map(Value::as_str)
+                            .map(|s| s.trim().to_ascii_lowercase())
+                            .filter(|s| !s.is_empty())
+                            .collect();
+                        if !list.is_empty() {
+                            next_cfg.review_preferences.insert(k.to_ascii_lowercase(), list);
+                        }
+                    }
+                }
+            }
+            let config_path = state.v2.config_root.join("orca-daemon.toml");
+            next_cfg.save_to_path(&config_path).map_err(internal)?;
+            *state.v2.routing.lock().await = next_cfg.clone();
+
+            // Immediately recompute live catalog from cached/live models so Ask Helm updates at once.
+            let existing_pairs: Vec<(String, String)> = state
+                .v2
+                .live_catalog
+                .lock()
+                .await
+                .as_ref()
+                .map(|c| c.models.iter().map(|m| (m.id.clone(), m.name.clone())).collect())
+                .unwrap_or_default();
+            let catalog = if !existing_pairs.is_empty() {
+                Some(state.v2.update_live_catalog(&existing_pairs, "copilot").await)
+            } else {
+                let now = Utc::now().timestamp_millis();
+                let cached_pairs: Vec<(String, String)> = state
+                    .index_db
+                    .get_cache("agent_models:copilot", now)
+                    .ok()
+                    .flatten()
+                    .and_then(|v| {
+                        v.get("models").and_then(Value::as_array).map(|arr| {
+                            arr.iter()
+                                .filter_map(|m| {
+                                    let id = m.get("id").and_then(Value::as_str)?;
+                                    let name = m.get("name").and_then(Value::as_str).unwrap_or(id);
+                                    Some((id.to_string(), name.to_string()))
+                                })
+                                .collect()
+                        })
+                    })
+                    .unwrap_or_default();
+                if !cached_pairs.is_empty() {
+                    Some(state.v2.update_live_catalog(&cached_pairs, "copilot").await)
+                } else {
+                    None
+                }
+            };
+            Ok(json!({
+                "ok": true,
+                "config": next_cfg,
+                "catalog": catalog,
+                "config_path": config_path.to_string_lossy(),
+            }))
+        }
         "v2.models.catalog" => {
             let force = params.get("force").and_then(Value::as_bool).unwrap_or(false);
             let cache_key = "agent_models:copilot";
@@ -3453,8 +3580,9 @@ async fn handle_v2_helm_dispatch_live(
         }
     }
 
+    let routing_cfg = state.v2.routing.lock().await.clone();
     let mut route = crate::run::resolve_execution_model(
-        &state.v2.routing,
+        &routing_cfg,
         difficulty,
         model_override,
         &prompt,
@@ -4042,29 +4170,284 @@ async fn resynthesize_card_in_place(
     })))
 }
 
+async fn record_followup_error(state: &Arc<DaemonState>, card_id: &str, err_msg: &str) {
+    if let Ok(Some(card)) = state.v2.store.get_card(card_id) {
+        let mut payload: Value =
+            serde_json::from_str(&card.payload_json).unwrap_or_else(|_| json!({}));
+        let task_branch = payload.get("task_branch").cloned().unwrap_or(Value::Null);
+        let target_branch = payload.get("base_branch").cloned().unwrap_or(Value::Null);
+        if let Some(obj) = payload.as_object_mut() {
+            obj.insert(
+                "resolution".into(),
+                json!({
+                    "status": "error",
+                    "action": "followup_failed",
+                    "at": Utc::now().to_rfc3339(),
+                    "error": err_msg,
+                    "task_branch": task_branch,
+                    "target_branch": target_branch,
+                    "summary": "Helm follow-up failed — inspect error or open Live Chat.",
+                }),
+            );
+        }
+        let _ = state.v2.store.update_card(
+            &card.project_id,
+            card_id,
+            None,
+            None,
+            Some(1),
+            None,
+            None,
+            None,
+            Some(payload.to_string()),
+        );
+    }
+}
+
+async fn start_recovery_session_for_card(
+    state: &Arc<DaemonState>,
+    card_id: &str,
+) -> Result<(String, Arc<AcpTransportSession>, String, String), String> {
+    let card = state
+        .v2
+        .store
+        .get_card(card_id)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("card '{card_id}' not found"))?;
+    let mut payload: Value =
+        serde_json::from_str(&card.payload_json).unwrap_or_else(|_| json!({}));
+    let project = state
+        .core_db
+        .get_project(&card.project_id)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("project '{}' not found", card.project_id))?;
+
+    let wt_from_path = payload
+        .get("worktree_path")
+        .and_then(Value::as_str)
+        .filter(|p| Path::new(p).is_dir())
+        .and_then(|p| {
+            state
+                .core_db
+                .list_worktrees(Some(&project.id))
+                .ok()
+                .and_then(|wts| wts.into_iter().find(|w| w.path == p))
+        });
+    let worktree = wt_from_path
+        .or_else(|| {
+            payload
+                .get("worktree_id")
+                .and_then(Value::as_str)
+                .and_then(|wid| state.core_db.get_worktree(wid).ok().flatten())
+                .filter(|w| Path::new(&w.path).is_dir())
+        })
+        .or_else(|| {
+            state
+                .core_db
+                .list_worktrees(Some(&project.id))
+                .ok()
+                .and_then(|wts| wts.into_iter().find(|w| w.archived_at.is_none() && Path::new(&w.path).is_dir()))
+        })
+        .ok_or_else(|| format!("no accessible worktree found for project '{}'", project.name))?;
+
+    let summary_opt: Option<crate::store::CardSummary> =
+        serde_json::from_str(&card.summary_json).ok();
+    let preferred_model = summary_opt
+        .as_ref()
+        .map(|s| s.header.executor_model.clone())
+        .filter(|m| !m.trim().is_empty() && !m.starts_with("auto"));
+    let done_ctx = summary_opt
+        .as_ref()
+        .map(|s| s.ten_second_box.done.clone())
+        .unwrap_or_default();
+
+    let new_session_id = Uuid::new_v4().to_string();
+    let (ev_tx, ev_rx) = mpsc::unbounded_channel();
+    let mut launch_opts = build_interactive_launch_options(
+        state,
+        &new_session_id,
+        &project,
+        &worktree,
+        AgentKind::Copilot,
+        PermissionMode::FullAccess,
+        preferred_model.clone(),
+        Some("medium".to_string()),
+        None,
+        None,
+    )
+    .await;
+    launch_opts.bot_role = Some("worker".to_string());
+
+    let acp = AcpTransportSession::start(launch_opts, ev_tx)
+        .await
+        .map_err(|e| format!("failed to start recovery Copilot session: {e}"))?;
+    let caps = acp.capabilities();
+    let actual_model = caps.current_model.clone().or(preferred_model);
+    let now_ms = Utc::now().timestamp_millis();
+    let rec = AgentSessionRecord {
+        id: new_session_id.clone(),
+        project_id: project.id.clone(),
+        worktree_id: worktree.id.clone(),
+        agent_kind: AgentKind::Copilot,
+        native_session_id: Some(acp.native_session_id.clone()),
+        model: actual_model,
+        permission_mode: PermissionMode::FullAccess,
+        context_epoch: 1,
+        compaction_deadline_at: None,
+        last_usage: caps.current_context_window.map(|cw| orca_protocol::ContextUsage {
+            context_window: Some(cw),
+            ..Default::default()
+        }),
+        status: "live".into(),
+        created_at: now_ms,
+        updated_at: now_ms,
+    };
+    state.core_db.upsert_agent_session(&rec).map_err(|e| e.to_string())?;
+    let nid = acp.native_session_id.clone();
+    state
+        .active_sessions
+        .lock()
+        .await
+        .insert(new_session_id.clone(), Arc::clone(&acp));
+    crate::native_sync::record_acp_watermark(&new_session_id, &nid);
+    crate::native_sync::start_watching_native_session(
+        Arc::clone(state),
+        new_session_id.clone(),
+        nid.clone(),
+    );
+    spawn_acp_event_pump(Arc::clone(state), new_session_id.clone(), ev_rx);
+
+    if let Some(obj) = payload.as_object_mut() {
+        obj.insert("session_id".into(), json!(new_session_id));
+    }
+    let _ = state.v2.store.update_card(
+        &card.project_id,
+        card_id,
+        None,
+        None,
+        Some(1),
+        None,
+        None,
+        None,
+        Some(payload.to_string()),
+    );
+
+    let ctx_prefix = format!(
+        "Context from card '{}': {}\n\nUser follow-up instruction:\n",
+        card.title, done_ctx
+    );
+    Ok((new_session_id, acp, nid, ctx_prefix))
+}
+
 fn spawn_card_followup_turn(
     state: Arc<DaemonState>,
     card_id: String,
-    session_id: String,
+    session_id_opt: Option<String>,
     message: String,
+    mark_obligations_done: Vec<usize>,
 ) {
     tokio::spawn(async move {
+        let mut recovered_prefix = String::new();
+        let (session_id, acp, native_id_opt) = match session_id_opt {
+            Some(ref sid) => match ensure_live_session(&state, sid).await {
+                Ok(acp) => {
+                    let nid = state
+                        .core_db
+                        .get_agent_session(sid)
+                        .ok()
+                        .flatten()
+                        .and_then(|r| r.native_session_id);
+                    (sid.clone(), acp, nid)
+                }
+                Err(resume_err) => {
+                    tracing::warn!(
+                        "followup session resume failed for card {card_id} ({}); spawning fresh session",
+                        resume_err.1
+                    );
+                    match start_recovery_session_for_card(&state, &card_id).await {
+                        Ok((new_sid, new_acp, new_nid, prefix)) => {
+                            recovered_prefix = prefix;
+                            (new_sid, new_acp, Some(new_nid))
+                        }
+                        Err(rec_err) => {
+                            let msg = format!(
+                                "Resume failed: {} | Recovery failed: {rec_err}",
+                                resume_err.1
+                            );
+                            record_followup_error(&state, &card_id, &msg).await;
+                            return;
+                        }
+                    }
+                }
+            },
+            None => match start_recovery_session_for_card(&state, &card_id).await {
+                Ok((new_sid, new_acp, new_nid, prefix)) => {
+                    recovered_prefix = prefix;
+                    (new_sid, new_acp, Some(new_nid))
+                }
+                Err(rec_err) => {
+                    record_followup_error(&state, &card_id, &rec_err).await;
+                    return;
+                }
+            },
+        };
+
         let turn_id = Uuid::new_v4().to_string();
+        let prompt_body = format!("{recovered_prefix}{message}");
         let _ = state.core_db.append_journal_event(
             &session_id,
             1,
             Some(&turn_id),
             "user.prompt",
-            &json!({ "text": message }),
+            &json!({ "text": prompt_body }),
             None,
         );
-        if let Ok(acp) = ensure_live_session(&state, &session_id).await {
-            let wire = format!("{message}{}", crate::card_synthesis::SUMMARY_CONTRACT_FOOTER);
-            let _ = acp.prompt_with_images(&wire, &[]).await;
+        let guard = crate::native_sync::begin_acp_turn(&session_id, native_id_opt);
+        let wire = format!("{prompt_body}{}", crate::card_synthesis::SUMMARY_CONTRACT_FOOTER);
+        let prompt_res = acp.prompt_with_images(&wire, &[]).await;
+        drop(guard);
+
+        if let Err(err) = prompt_res {
+            record_followup_error(&state, &card_id, &err.to_string()).await;
+            return;
         }
+
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
         let _ = state.core_db.compact_session_deltas(&session_id);
-        let _ = resynthesize_card_in_place(&state, &card_id, true).await;
+
+        if !mark_obligations_done.is_empty() {
+            if let Ok(Some(card)) = state.v2.store.get_card(&card_id) {
+                let mut payload: Value =
+                    serde_json::from_str(&card.payload_json).unwrap_or_else(|_| json!({}));
+                if let Some(obj) = payload.as_object_mut() {
+                    let arr = obj
+                        .entry("checked_obligations")
+                        .or_insert_with(|| json!([]))
+                        .as_array_mut()
+                        .unwrap();
+                    for idx in mark_obligations_done {
+                        if !arr.iter().any(|v| v.as_u64() == Some(idx as u64)) {
+                            arr.push(json!(idx));
+                        }
+                    }
+                }
+                let _ = state.v2.store.update_card(
+                    &card.project_id,
+                    &card_id,
+                    None,
+                    None,
+                    Some(1),
+                    None,
+                    None,
+                    None,
+                    Some(payload.to_string()),
+                );
+            }
+        }
+
+        if let Err(err) = resynthesize_card_in_place(&state, &card_id, true).await {
+            record_followup_error(&state, &card_id, &err.1).await;
+        }
     });
 }
 
@@ -4366,18 +4749,17 @@ async fn handle_v2_cards_action_live(
                         Some(payload.to_string()),
                     )
                     .map_err(internal)?;
-                if let Some(session_id) = payload
+                let session_id_opt = payload
                     .get("session_id")
                     .and_then(Value::as_str)
-                    .map(str::to_string)
-                {
-                    spawn_card_followup_turn(
-                        Arc::clone(state),
-                        id.clone(),
-                        session_id,
-                        reply_msg,
-                    );
-                }
+                    .map(str::to_string);
+                spawn_card_followup_turn(
+                    Arc::clone(state),
+                    id.clone(),
+                    session_id_opt,
+                    reply_msg,
+                    Vec::new(),
+                );
                 let updated = state.v2.store.get_card(&id).map_err(internal)?;
                 return Ok(json!({ "ok": true, "revising": true, "card": updated, "resolution": resolution }));
             }
@@ -4730,6 +5112,102 @@ async fn handle_v2_cards_action_live(
             let updated = state.v2.store.get_card(&id).map_err(internal)?;
             Ok(json!({ "ok": true, "card": updated }))
         }
+        "run_obligation" => {
+            let mut indices: Vec<usize> = params
+                .get("indices")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_u64)
+                        .map(|n| n as usize)
+                        .collect()
+                })
+                .unwrap_or_default();
+            if indices.is_empty() {
+                if let Some(i) = params.get("index").and_then(Value::as_u64) {
+                    indices.push(i as usize);
+                }
+            }
+            if indices.is_empty() {
+                return Err((-32602, "obligation index or indices required".into()));
+            }
+            let obligations: Vec<String> = payload
+                .get("obligations")
+                .and_then(Value::as_array)
+                .or_else(|| {
+                    payload
+                        .get("story")
+                        .and_then(|s| s.get("obligations"))
+                        .and_then(Value::as_array)
+                })
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let chosen: Vec<String> = indices
+                .iter()
+                .filter_map(|&idx| obligations.get(idx).cloned())
+                .collect();
+            if chosen.is_empty() {
+                return Err((-32004, "requested obligation(s) not found on card".into()));
+            }
+            let prompt_msg = format!(
+                "Approved — please execute the following follow-up action(s) now and verify completion:\n{}",
+                chosen
+                    .iter()
+                    .map(|item| format!("- {item}"))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            );
+            if let Some(arr) = payload
+                .as_object_mut()
+                .and_then(|o| o.entry("replies").or_insert_with(|| json!([])).as_array_mut())
+            {
+                arr.push(json!({ "text": prompt_msg, "at": now_rfc, "from": "human" }));
+            }
+            let resolution = json!({
+                "status": "revising",
+                "action": "run_obligation",
+                "at": now_rfc,
+                "task_branch": task_branch,
+                "target_branch": base_branch,
+                "summary": "Helm is executing the selected follow-up action(s)…",
+            });
+            if let Some(obj) = payload.as_object_mut() {
+                obj.insert("resolution".into(), resolution.clone());
+            }
+            state
+                .v2
+                .store
+                .update_card(
+                    &card.project_id,
+                    &id,
+                    None,
+                    None,
+                    Some(1),
+                    None,
+                    None,
+                    None,
+                    Some(payload.to_string()),
+                )
+                .map_err(internal)?;
+            let session_id_opt = payload
+                .get("session_id")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            spawn_card_followup_turn(
+                Arc::clone(state),
+                id.clone(),
+                session_id_opt,
+                prompt_msg,
+                indices,
+            );
+            let updated = state.v2.store.get_card(&id).map_err(internal)?;
+            Ok(json!({ "ok": true, "revising": true, "card": updated, "resolution": resolution }))
+        }
         "toggle_obligation" => {
             let idx = params
                 .get("index")
@@ -4879,49 +5357,47 @@ async fn handle_v2_cards_reply_live(
         .map_err(internal)?;
 
     if !reply_text.is_empty() {
-        if let Some(session_id) = res
+        let session_id_opt = res
             .get("payload")
             .and_then(|p| p.get("session_id"))
             .and_then(Value::as_str)
-            .map(str::to_string)
-        {
-            if let Ok(Some(card)) = state.v2.store.get_card(&id) {
-                let mut payload: Value =
-                    serde_json::from_str(&card.payload_json).unwrap_or_else(|_| json!({}));
-                let task_branch = payload.get("task_branch").cloned().unwrap_or(Value::Null);
-                let target_branch = payload.get("base_branch").cloned().unwrap_or(Value::Null);
-                if let Some(obj) = payload.as_object_mut() {
-                    obj.insert(
-                        "resolution".into(),
-                        json!({
-                            "status": "revising",
-                            "action": "reply",
-                            "at": Utc::now().to_rfc3339(),
-                            "summary": "Helm is revising this card in place…",
-                            "task_branch": task_branch,
-                            "target_branch": target_branch,
-                        }),
-                    );
-                }
-                let _ = state.v2.store.update_card(
-                    &card.project_id,
-                    &id,
-                    None,
-                    None,
-                    Some(1),
-                    None,
-                    None,
-                    None,
-                    Some(payload.to_string()),
+            .map(str::to_string);
+        if let Ok(Some(card)) = state.v2.store.get_card(&id) {
+            let mut payload: Value =
+                serde_json::from_str(&card.payload_json).unwrap_or_else(|_| json!({}));
+            let task_branch = payload.get("task_branch").cloned().unwrap_or(Value::Null);
+            let target_branch = payload.get("base_branch").cloned().unwrap_or(Value::Null);
+            if let Some(obj) = payload.as_object_mut() {
+                obj.insert(
+                    "resolution".into(),
+                    json!({
+                        "status": "revising",
+                        "action": "reply",
+                        "at": Utc::now().to_rfc3339(),
+                        "summary": "Helm is revising this card in place…",
+                        "task_branch": task_branch,
+                        "target_branch": target_branch,
+                    }),
                 );
-                if let Ok(Some(updated)) = state.v2.store.get_card(&id) {
-                    if let Some(obj) = res.as_object_mut() {
-                        obj.insert("card".into(), serde_json::to_value(updated).unwrap_or(Value::Null));
-                    }
+            }
+            let _ = state.v2.store.update_card(
+                &card.project_id,
+                &id,
+                None,
+                None,
+                Some(1),
+                None,
+                None,
+                None,
+                Some(payload.to_string()),
+            );
+            if let Ok(Some(updated)) = state.v2.store.get_card(&id) {
+                if let Some(obj) = res.as_object_mut() {
+                    obj.insert("card".into(), serde_json::to_value(updated).unwrap_or(Value::Null));
                 }
             }
-            spawn_card_followup_turn(Arc::clone(state), id, session_id, reply_text);
         }
+        spawn_card_followup_turn(Arc::clone(state), id, session_id_opt, reply_text, Vec::new());
     }
     Ok(res)
 }

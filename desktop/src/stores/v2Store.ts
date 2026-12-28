@@ -878,12 +878,14 @@ interface V2State {
       | 'ask_second_model'
       | 'revert'
       | 'reopen'
-      | 'toggle_obligation',
+      | 'toggle_obligation'
+      | 'run_obligation',
     opts?: {
       remindAt?: string
       choiceId?: string
       choiceText?: string
       index?: number
+      indices?: number[]
     },
   ) => Promise<boolean>
   replyToCard: (id: string, text: string) => void
@@ -1107,6 +1109,7 @@ export const useV2Store = create<V2State>((set, get) => ({
           choice_id: opts?.choiceId,
           choice_text: opts?.choiceText,
           index: opts?.index,
+          indices: opts?.indices,
         })
         const updatedRaw = res.card as Record<string, unknown> | undefined
         const mapped = updatedRaw ? mapDaemonCard(updatedRaw) : null
@@ -1143,6 +1146,27 @@ export const useV2Store = create<V2State>((set, get) => ({
           const prev = c.checked_obligations ?? []
           const next = prev.includes(opts.index) ? prev.filter((i) => i !== opts.index) : [...prev, opts.index]
           return { ...c, checked_obligations: next, updated_at: now }
+        }
+        if (action === 'run_obligation') {
+          const targetIdx = opts?.indices ?? (typeof opts?.index === 'number' ? [opts.index] : [])
+          const obList = c.obligations ?? c.story?.obligations ?? []
+          const label = targetIdx.map((i) => obList[i]).filter(Boolean).join('; ')
+          return {
+            ...c,
+            replies: [
+              ...c.replies,
+              { text: `Approved — execute follow-up: ${label || 'selected item(s)'}`, at: now, from: 'human' },
+            ],
+            resolution: {
+              status: 'revising',
+              action: 'run_obligation',
+              at: now,
+              summary: 'Helm is executing the selected follow-up action(s)…',
+              task_branch: c.task_branch,
+              target_branch: c.base_branch,
+            },
+            updated_at: now,
+          }
         }
         if (action === 'reopen') {
           return {

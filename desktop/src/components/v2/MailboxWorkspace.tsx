@@ -211,6 +211,8 @@ export function MailboxWorkspace() {
                           <span className="v2-pill v2-pill-warn">Revising…</span>
                         ) : c.resolution?.status === 'conflict' ? (
                           <span className="v2-pill v2-pill-danger">Merge Conflict</span>
+                        ) : c.resolution?.status === 'error' ? (
+                          <span className="v2-pill v2-pill-danger">Error</span>
                         ) : c.resolution?.status === 'reverted' ? (
                           <span className="v2-pill v2-pill-warn">Reverted</span>
                         ) : c.status === 'approved' ? (

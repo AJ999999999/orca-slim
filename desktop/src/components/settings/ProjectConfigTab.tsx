@@ -8,6 +8,7 @@ import {
   type ProjectRecord,
 } from '../../rpc'
 import { useSettingsStore } from '../../stores/settingsStore'
+import { useLayoutStore } from '../../stores/layoutStore'
 
 interface Props {
   project: ProjectRecord | null
@@ -244,14 +245,21 @@ export function ProjectConfigTab({ project }: Props) {
       </div>
 
       <div className="settings-field">
-        <label className="field-label">Disabled Skills (one per line)</label>
-        <textarea
-          className="mono"
-          rows={2}
-          placeholder="skill-name"
-          value={disabledSkillsText}
-          onChange={(e) => setDisabledSkillsText(e.target.value)}
-        />
+        <div className="field-header">
+          <label className="field-label">Skills Visibility</label>
+          <button
+            type="button"
+            className="secondary"
+            onClick={() => useLayoutStore.getState().setSettingsTab('skills')}
+          >
+            Manage in Skills Tab →
+          </button>
+        </div>
+        <div className="dc-settings-hint">
+          {disabledSkillsText.trim()
+            ? `${disabledSkillsText.split(/\r?\n/).filter((s) => s.trim()).length} skill(s) disabled for this project.`
+            : 'All active skills are enabled for this project.'}
+        </div>
       </div>
 
       <div className="settings-field">

@@ -246,6 +246,39 @@ fn reviewer_preferences<'a>(cfg: &'a RoutingConfig, exec_family: ModelFamily) ->
     defaults.iter().copied().filter(|f| *f != exec_family).collect()
 }
 
+fn pick_selector_model<'a>(
+    cfg: &RoutingConfig,
+    concrete: &[&'a LiveModelEntry],
+    selector: &str,
+) -> Option<&'a LiveModelEntry> {
+    let sel = selector.trim();
+    if sel.is_empty() || sel.starts_with("auto") {
+        return None;
+    }
+    if let Some((fam_s, sub)) = sel.split_once(':') {
+        let fam = ModelFamily::from_str_lossy(fam_s);
+        let sub_lower = sub.trim().to_ascii_lowercase();
+        let filtered: Vec<&LiveModelEntry> = concrete
+            .iter()
+            .copied()
+            .filter(|e| {
+                e.family == fam
+                    && (sub_lower.is_empty()
+                        || sub_lower == "latest"
+                        || e.id.to_ascii_lowercase().contains(&sub_lower))
+            })
+            .collect();
+        return pick_best(&filtered);
+    }
+    if !cfg.auto_upgrade_latest {
+        return concrete.iter().copied().find(|e| e.id == sel);
+    }
+    // Auto-upgrade pinned model ID to highest-version same-family model.
+    let fam = infer_model_family(sel);
+    let same_fam: Vec<&LiveModelEntry> = concrete.iter().copied().filter(|e| e.family == fam).collect();
+    pick_best(&same_fam)
+}
+
 fn pick_tier_executor<'a>(
     cfg: &RoutingConfig,
     concrete: &[&'a LiveModelEntry],
@@ -259,34 +292,8 @@ fn pick_tier_executor<'a>(
         Difficulty::Medium => cfg.medium_model.trim(),
         Difficulty::Difficult => cfg.difficult_model.trim(),
     };
-    // Explicit selector (`auto:*` is resolved dynamically below).
-    if !selector.is_empty() && !selector.starts_with("auto") {
-        if let Some((fam_s, sub)) = selector.split_once(':') {
-            let fam = ModelFamily::from_str_lossy(fam_s);
-            let sub_lower = sub.to_ascii_lowercase();
-            let filtered: Vec<&LiveModelEntry> = concrete
-                .iter()
-                .copied()
-                .filter(|e| {
-                    e.family == fam
-                        && (sub_lower == "latest" || e.id.to_ascii_lowercase().contains(&sub_lower))
-                })
-                .collect();
-            if let Some(best) = pick_best(&filtered) {
-                return Some(best);
-            }
-        } else if !cfg.auto_upgrade_latest {
-            if let Some(exact) = concrete.iter().copied().find(|e| e.id == selector) {
-                return Some(exact);
-            }
-        } else {
-            // Auto-upgrade pinned model ID to highest-version same-family model.
-            let fam = infer_model_family(selector);
-            let same_fam: Vec<&LiveModelEntry> = concrete.iter().copied().filter(|e| e.family == fam).collect();
-            if let Some(best) = pick_best(&same_fam) {
-                return Some(best);
-            }
-        }
+    if let Some(hit) = pick_selector_model(cfg, concrete, selector) {
+        return Some(hit);
     }
 
     // Dynamic Anthropic-first tier detection when Anthropic models exist in the live catalog.
@@ -357,13 +364,21 @@ pub fn resolve_live_catalog(
         let Some(exec) = pick_tier_executor(cfg, &concrete, tier) else {
             continue;
         };
-        let prefs = reviewer_preferences(cfg, exec.family);
-        let mut reviewer: Option<&LiveModelEntry> = None;
-        for fam in prefs {
-            let pool: Vec<&LiveModelEntry> = concrete.iter().copied().filter(|e| e.family == fam).collect();
-            if let Some(best) = pick_best(&pool) {
-                reviewer = Some(best);
-                break;
+        let rev_selector = match tier {
+            Difficulty::Easy => cfg.easy_reviewer.as_str(),
+            Difficulty::Medium => cfg.medium_reviewer.as_str(),
+            Difficulty::Difficult => cfg.difficult_reviewer.as_str(),
+        };
+        let mut reviewer: Option<&LiveModelEntry> =
+            pick_selector_model(cfg, &concrete, rev_selector).filter(|cand| cand.id != exec.id);
+        if reviewer.is_none() {
+            let prefs = reviewer_preferences(cfg, exec.family);
+            for fam in prefs {
+                let pool: Vec<&LiveModelEntry> = concrete.iter().copied().filter(|e| e.family == fam).collect();
+                if let Some(best) = pick_best(&pool) {
+                    reviewer = Some(best);
+                    break;
+                }
             }
         }
         if reviewer.is_none() {
@@ -402,6 +417,9 @@ pub struct RoutingConfig {
     pub easy_model: String,
     pub medium_model: String,
     pub difficult_model: String,
+    pub easy_reviewer: String,
+    pub medium_reviewer: String,
+    pub difficult_reviewer: String,
     pub auto_upgrade_latest: bool,
     pub review_preferences: BTreeMap<String, Vec<String>>,
     pub reviewer_for_anthropic: String,
@@ -420,6 +438,9 @@ impl Default for RoutingConfig {
             easy_model: "auto:easy".into(),
             medium_model: "auto:medium".into(),
             difficult_model: "auto:difficult".into(),
+            easy_reviewer: "auto".into(),
+            medium_reviewer: "auto".into(),
+            difficult_reviewer: "auto".into(),
             auto_upgrade_latest: true,
             review_preferences: BTreeMap::new(),
             reviewer_for_anthropic: "gpt-6.1-sol".into(),
@@ -460,6 +481,9 @@ impl RoutingConfig {
                 ("routing", "easy") => cfg.easy_model = val.to_string(),
                 ("routing", "medium") => cfg.medium_model = val.to_string(),
                 ("routing", "difficult") => cfg.difficult_model = val.to_string(),
+                ("routing", "easy_reviewer") => cfg.easy_reviewer = val.to_string(),
+                ("routing", "medium_reviewer") => cfg.medium_reviewer = val.to_string(),
+                ("routing", "difficult_reviewer") => cfg.difficult_reviewer = val.to_string(),
                 ("routing", "auto_upgrade_latest") => {
                     cfg.auto_upgrade_latest = val.eq_ignore_ascii_case("true");
                 }
@@ -504,6 +528,92 @@ impl RoutingConfig {
             }
         }
         cfg
+    }
+
+    /// Writes `[routing]` and `[orthogonal_review]` sections atomically while preserving
+    /// leading comments and all other sections (e.g. `[scheduler]`, `[paths]`).
+    pub fn save_to_path(&self, path: &Path) -> Result<()> {
+        let existing = fs::read_to_string(path).unwrap_or_default();
+        let mut header_lines: Vec<String> = Vec::new();
+        let mut preserved_sections: Vec<String> = Vec::new();
+        let mut saw_any_section = false;
+        let mut skip_current = false;
+
+        for line in existing.lines() {
+            let trimmed = line.trim();
+            if trimmed.starts_with('[') && trimmed.ends_with(']') {
+                saw_any_section = true;
+                let sec = trimmed[1..trimmed.len() - 1].trim().to_ascii_lowercase();
+                skip_current = sec == "routing" || sec == "orthogonal_review";
+                if !skip_current {
+                    preserved_sections.push(line.to_string());
+                }
+                continue;
+            }
+            if !saw_any_section {
+                header_lines.push(line.to_string());
+            } else if !skip_current {
+                preserved_sections.push(line.to_string());
+            }
+        }
+
+        let mut out = String::new();
+        let header = header_lines.join("\n").trim_end().to_string();
+        if !header.is_empty() {
+            out.push_str(&header);
+            out.push_str("\n\n");
+        }
+        out.push_str("[routing]\n");
+        out.push_str(&format!("easy = \"{}\"\n", self.easy_model.trim()));
+        out.push_str(&format!("medium = \"{}\"\n", self.medium_model.trim()));
+        out.push_str(&format!("difficult = \"{}\"\n", self.difficult_model.trim()));
+        out.push_str(&format!("easy_reviewer = \"{}\"\n", self.easy_reviewer.trim()));
+        out.push_str(&format!("medium_reviewer = \"{}\"\n", self.medium_reviewer.trim()));
+        out.push_str(&format!("difficult_reviewer = \"{}\"\n", self.difficult_reviewer.trim()));
+        out.push_str(&format!("auto_upgrade_latest = {}\n", self.auto_upgrade_latest));
+
+        out.push_str("\n[orthogonal_review]\n");
+        let default_order = [
+            ("anthropic", "openai,google,deepseek,minimax,kimi"),
+            ("openai", "anthropic,google,deepseek,minimax,kimi"),
+            ("google", "anthropic,openai,deepseek,minimax,kimi"),
+            ("deepseek", "minimax,kimi,openai,anthropic,google"),
+            ("minimax", "deepseek,kimi,openai,anthropic,google"),
+            ("kimi", "deepseek,minimax,openai,anthropic,google"),
+            ("hunyuan", "deepseek,minimax,openai,anthropic,google"),
+            ("local", "openai,anthropic,deepseek,minimax"),
+        ];
+        let mut emitted = std::collections::HashSet::new();
+        for (fam, fallback) in default_order {
+            let val = self
+                .review_preferences
+                .get(fam)
+                .filter(|v| !v.is_empty())
+                .map(|v| v.join(","))
+                .unwrap_or_else(|| fallback.to_string());
+            out.push_str(&format!("{fam} = \"{val}\"\n"));
+            emitted.insert(fam.to_string());
+        }
+        for (fam, list) in &self.review_preferences {
+            if !emitted.contains(fam) && !list.is_empty() {
+                out.push_str(&format!("{fam} = \"{}\"\n", list.join(",")));
+            }
+        }
+
+        let tail = preserved_sections.join("\n").trim().to_string();
+        if !tail.is_empty() {
+            out.push('\n');
+            out.push_str(&tail);
+            out.push('\n');
+        }
+
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let tmp = path.with_extension("toml.tmp");
+        fs::write(&tmp, out)?;
+        fs::rename(&tmp, path)?;
+        Ok(())
     }
 }
 
@@ -1613,5 +1723,58 @@ mod tests {
         let mut reg2 = reloaded;
         reg2.set_enabled("audit_bot", true).unwrap();
         assert!(reg2.should_dispatch("audit_bot"));
+    }
+
+    #[test]
+    fn deepseek_medium_difficult_reverses_minimax_on_workbuddy_catalog() {
+        let models = vec![
+            ("magpie/workbuddy-ai/hy4.1-flash".to_string(), "Hy4.1 flash · WorkBuddy AI".to_string()),
+            ("magpie/workbuddy-ai/minimax-m4".to_string(), "MiniMax M4 · WorkBuddy AI".to_string()),
+            ("magpie/workbuddy-ai/deepseek-v4.1-flash".to_string(), "DeepSeek V4.1 Flash · WorkBuddy AI".to_string()),
+        ];
+
+        // Default auto picks MiniMax -> DeepSeek on medium/difficult.
+        let default_cat = resolve_live_catalog(&RoutingConfig::default(), &models, "copilot");
+        let def_med = &default_cat.routes["medium"];
+        assert_eq!(def_med.executor_family, ModelFamily::MiniMax);
+        assert_eq!(def_med.reviewer_family, ModelFamily::DeepSeek);
+
+        // Reversed routing picks DeepSeek -> MiniMax on medium & difficult.
+        let mut reversed = RoutingConfig::default();
+        reversed.medium_model = "deepseek:latest".into();
+        reversed.difficult_model = "deepseek:latest".into();
+        reversed.medium_reviewer = "minimax:latest".into();
+        reversed.difficult_reviewer = "minimax:latest".into();
+        let rev_cat = resolve_live_catalog(&reversed, &models, "copilot");
+        assert_eq!(rev_cat.routes["medium"].executor_family, ModelFamily::DeepSeek);
+        assert_eq!(rev_cat.routes["medium"].reviewer_family, ModelFamily::MiniMax);
+        assert_eq!(rev_cat.routes["difficult"].executor_family, ModelFamily::DeepSeek);
+        assert_eq!(rev_cat.routes["difficult"].reviewer_family, ModelFamily::MiniMax);
+    }
+
+    #[test]
+    fn routing_config_save_preserves_other_sections_and_round_trips() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("orca-daemon.toml");
+        fs::write(
+            &path,
+            "# header comment\n\n[routing]\neasy = \"auto:easy\"\n\n[scheduler]\nmax_concurrent_worktrees = 6\n\n[paths]\nledger_lessons = \"C:/wiki/lessons.md\"\n",
+        )
+        .unwrap();
+
+        let mut cfg = RoutingConfig::load_from_path(&path);
+        cfg.medium_model = "deepseek:latest".into();
+        cfg.medium_reviewer = "minimax:latest".into();
+        cfg.save_to_path(&path).unwrap();
+
+        let raw = fs::read_to_string(&path).unwrap();
+        assert!(raw.contains("# header comment"));
+        assert!(raw.contains("max_concurrent_worktrees = 6"));
+        assert!(raw.contains("ledger_lessons = \"C:/wiki/lessons.md\""));
+
+        let reloaded = RoutingConfig::load_from_path(&path);
+        assert_eq!(reloaded.medium_model, "deepseek:latest");
+        assert_eq!(reloaded.medium_reviewer, "minimax:latest");
+        assert_eq!(reloaded.max_concurrent_worktrees, 6);
     }
 }

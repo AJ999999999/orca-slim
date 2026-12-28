@@ -143,7 +143,7 @@ export interface V2CardStory {
 }
 
 export interface V2CardResolution {
-  status: 'merged' | 'approved' | 'discarded' | 'conflict' | 'revising' | 'revised' | 'reverted' | 'archived'
+  status: 'merged' | 'approved' | 'discarded' | 'conflict' | 'revising' | 'revised' | 'reverted' | 'archived' | 'error'
   action: string
   at: string
   summary: string
@@ -291,6 +291,20 @@ export interface V2ResolvedTierRoute {
   reviewer_id: string
   reviewer_name: string
   reviewer_family: string
+}
+
+export interface V2RoutingConfig {
+  easy_model: string
+  medium_model: string
+  difficult_model: string
+  easy_reviewer: string
+  medium_reviewer: string
+  difficult_reviewer: string
+  auto_upgrade_latest: boolean
+  review_preferences: Record<string, string[]>
+  max_concurrent_worktrees: number
+  clerk_concurrency: number
+  sleep_hour_local: number
 }
 
 export interface V2LiveModelCatalog {
