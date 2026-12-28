@@ -85,6 +85,23 @@ function mapDaemonCard(raw: Record<string, unknown>): V2CardRecord | null {
       summary,
       diff_preview: typeof payloadRaw?.diff_preview === 'string' ? payloadRaw.diff_preview : '',
       assistant_summary: typeof payloadRaw?.assistant_summary === 'string' ? payloadRaw.assistant_summary : undefined,
+      raw_log: typeof payloadRaw?.raw_log === 'string' ? payloadRaw.raw_log : undefined,
+      changed_files: Array.isArray(payloadRaw?.changed_files) ? payloadRaw.changed_files : undefined,
+      changed_file_stats: Array.isArray(payloadRaw?.changed_file_stats) ? payloadRaw.changed_file_stats : undefined,
+      archetype:
+        payloadRaw?.archetype === 'merge' || payloadRaw?.archetype === 'decision' || payloadRaw?.archetype === 'note'
+          ? payloadRaw.archetype
+          : undefined,
+      story: payloadRaw?.story && typeof payloadRaw.story === 'object' ? payloadRaw.story : undefined,
+      risk_profile: Array.isArray(payloadRaw?.risk_profile) ? payloadRaw.risk_profile : undefined,
+      verification_rows: Array.isArray(payloadRaw?.verification_rows) ? payloadRaw.verification_rows : undefined,
+      visual_proof: Array.isArray(payloadRaw?.visual_proof) ? payloadRaw.visual_proof : undefined,
+      choices: Array.isArray(payloadRaw?.choices) ? payloadRaw.choices : undefined,
+      obligations: Array.isArray(payloadRaw?.obligations) ? payloadRaw.obligations : undefined,
+      time_breakdown:
+        payloadRaw?.time_breakdown && typeof payloadRaw.time_breakdown === 'object'
+          ? payloadRaw.time_breakdown
+          : undefined,
       living_handoff: makeHandoff(`ws:${id}`, String(raw.title ?? id), [], [], [], 'Inspect', 1),
       replies: Array.isArray(payloadRaw?.replies) ? payloadRaw.replies : [],
       is_read: Boolean(raw.is_read),
@@ -167,6 +184,47 @@ const SEED_CARDS: V2CardRecord[] = [
       actions: ['approve', 'approve_as_precedent', 'reject', 'ask_second_model', 'remind_later'],
     },
     diff_preview: `--- a/src/pages/Login.vue\n+++ b/src/pages/Login.razor\n@@ -1,6 +1,8 @@\n+@page "/login"\n+@inject AuthService Auth\n <div class="login-card">\n-  <button @click="signIn">Sign in</button>\n+  <button @onclick="SignInAsync">Sign in</button>\n </div>`,
+    archetype: 'merge',
+    changed_file_stats: [
+      { path: 'src/pages/Login.razor', added: 118, removed: 30 },
+      { path: 'src/services/AuthService.cs', added: 24, removed: 8 },
+    ],
+    story: {
+      why: 'Migrates the legacy Vue login screen to Blazor with session cookie and SSO redirect parity intact.',
+      what_changed: [
+        'Converted Login.vue template and click handlers to Login.razor with injected AuthService',
+        'Preserved legacy /auth/callback cookie path for zero-downtime rolling deploys',
+        'Verified 14/14 LoginTests pass with fails-on-base red confirmed',
+      ],
+      not_checked: ['Multi-tab SSO timeout edge case', '100k-row PROD load test'],
+      obligations: ['Confirm SSO callback URL allowlist in UAT before merging batch #2–#10'],
+    },
+    verification_rows: [
+      {
+        command: 'dotnet test --filter LoginTests',
+        label: '.NET Tests',
+        passed: true,
+        summary: '14/14 passed (fails-on-base red verified)',
+        output_excerpt: 'Passed! - Failed: 0, Passed: 14, Skipped: 0, Total: 14, Duration: 1.8 s',
+      },
+      {
+        command: 'npm --prefix portal-web run build',
+        label: 'Frontend Build',
+        passed: true,
+        summary: 'built in 4.2s',
+        output_excerpt: 'vite build complete: 0 warnings, 0 errors.',
+      },
+    ],
+    risk_profile: [
+      { id: 'blast_radius', label: 'Blast radius', rating: 'low', reason: 'Scoped to 2 files (180 lines changed).' },
+      { id: 'behavior', label: 'Behavior', rating: 'medium', reason: 'Updates login redirect handler.' },
+      { id: 'undo', label: 'Undo', rating: 'low', reason: 'Cleanly reversible with a single git revert.' },
+      { id: 'evidence', label: 'Evidence', rating: 'low', reason: '2 checks passed with fails-on-base red verified.' },
+      { id: 'sensitivity', label: 'Sensitivity', rating: 'high', reason: 'Touches auth/login flow and session cookies.' },
+      { id: 'novelty', label: 'Novelty', rating: 'low', reason: 'Pilot #1 pattern matching Blazor template guidelines.' },
+      { id: 'dependencies', label: 'Dependencies', rating: 'low', reason: 'No new external dependencies introduced.' },
+    ],
+    time_breakdown: { working_sec: 32, checks_sec: 14, waiting_sec: 2, total_sec: 48 },
     living_handoff: makeHandoff(
       'ws:camp-blazor:p1',
       'Migrate 10 legacy Vue pages to Blazor starting with Pilot #1',
@@ -428,6 +486,36 @@ const SEED_CARDS: V2CardRecord[] = [
       actions: ['approve', 'remind_later'],
     },
     diff_preview: '',
+    archetype: 'decision',
+    story: {
+      why: 'Multiple recurring friction signals suggest updating verification defaults before running the next campaign.',
+      what_changed: [
+        'Observed 3 friction notes on missing negative assertions',
+        'Observed 1 grader_miss on silent fallback code',
+      ],
+      not_checked: ['Read-only synthesis; no repo changes'],
+      obligations: [],
+    },
+    choices: [
+      {
+        id: 'opt-1',
+        label: 'Strict verification preset',
+        summary: 'Require fails-on-base check on all medium/difficult runs automatically.',
+        gets: 'Catches weak tests before cards reach your inbox.',
+        gives_up: 'Adds ~15s per worker run.',
+        recommended: true,
+        is_default: true,
+      },
+      {
+        id: 'opt-2',
+        label: 'Keep current defaults',
+        summary: 'Keep current verification checks only on difficult/auth runs.',
+        gets: 'Fastest iteration speed on small UI edits.',
+        gives_up: 'Higher risk of ungrounded cards on medium tasks.',
+        recommended: false,
+        is_default: false,
+      },
+    ],
     living_handoff: makeHandoff('ws:zpd', 'Daily ZPD digest', ['Scanned read-only notes'], [], [], 'Review insight', 1),
     replies: [],
     is_read: false,

@@ -1,4 +1,5 @@
 mod autonomy;
+mod card_synthesis;
 mod circuit_breakers;
 mod clerk;
 mod compaction_loop;

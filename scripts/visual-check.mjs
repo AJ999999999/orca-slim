@@ -51,6 +51,7 @@ function checkCssTokenCompliance() {
     path.join(STYLES_DIR, 'styles', 'acp.css'),
     path.join(STYLES_DIR, 'styles', 'review.css'),
     path.join(STYLES_DIR, 'styles', 'v2-mailbox.css'),
+    path.join(STYLES_DIR, 'styles', 'v2-decision-card.css'),
   ]
   const violations = []
   for (const file of cssFiles) {

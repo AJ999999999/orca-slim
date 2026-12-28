@@ -90,6 +90,58 @@ export interface V2CardReply {
   from: 'human' | 'bot'
 }
 
+export type V2CardArchetype = 'merge' | 'decision' | 'note'
+
+export interface V2ChangedFileStat {
+  path: string
+  added: number
+  removed: number
+}
+
+export interface V2VerificationRow {
+  command: string
+  label: string
+  passed: boolean
+  summary: string
+  output_excerpt: string
+}
+
+export interface V2VisualProofItem {
+  label: string
+  rel_path: string
+}
+
+export interface V2DecisionChoice {
+  id: string
+  label: string
+  summary: string
+  gets: string
+  gives_up: string
+  recommended: boolean
+  is_default: boolean
+}
+
+export interface V2RiskAxis {
+  id: string
+  label: string
+  rating: 'low' | 'medium' | 'high'
+  reason: string
+}
+
+export interface V2TimeBreakdown {
+  working_sec: number
+  checks_sec: number
+  waiting_sec: number
+  total_sec: number
+}
+
+export interface V2CardStory {
+  why: string
+  what_changed: string[]
+  not_checked: string[]
+  obligations: string[]
+}
+
 export interface V2CardRecord {
   id: string
   campaign_id: string | null
@@ -105,6 +157,17 @@ export interface V2CardRecord {
   summary: V2CardSummary
   diff_preview: string
   assistant_summary?: string
+  raw_log?: string
+  changed_files?: string[]
+  changed_file_stats?: V2ChangedFileStat[]
+  archetype?: V2CardArchetype
+  story?: V2CardStory
+  risk_profile?: V2RiskAxis[]
+  verification_rows?: V2VerificationRow[]
+  visual_proof?: V2VisualProofItem[]
+  choices?: V2DecisionChoice[]
+  obligations?: string[]
+  time_breakdown?: V2TimeBreakdown
   review_html?: string
   living_handoff: V2LivingHandoff
   replies: V2CardReply[]

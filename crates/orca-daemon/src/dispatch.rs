@@ -637,6 +637,12 @@ async fn dispatch_inner(
     if method == "v2.cards.reply" {
         return handle_v2_cards_reply_live(state, &params).await;
     }
+    if method == "v2.media.preview" {
+        return handle_v2_media_preview(state, &params).await;
+    }
+    if method == "v2.cards.resynthesize" {
+        return handle_v2_cards_resynthesize(state, &params).await;
+    }
     if let Some(v2_res) = crate::v2_rpc::try_handle_v2_rpc(&state.v2, method, &params).await {
         return v2_res.map_err(internal);
     }
@@ -3444,9 +3450,9 @@ async fn handle_v2_first_mate_dispatch_live(
                 &bg_prompt,
                 now,
             ) {
-                format!("{bg_prompt}{suffix}")
+                format!("{bg_prompt}{suffix}{}", crate::card_synthesis::SUMMARY_CONTRACT_FOOTER)
             } else {
-                bg_prompt.clone()
+                format!("{bg_prompt}{}", crate::card_synthesis::SUMMARY_CONTRACT_FOOTER)
             }
         };
         let prompt_res = acp.prompt_with_images(&wire_prompt, &images).await;
@@ -3458,99 +3464,58 @@ async fn handle_v2_first_mate_dispatch_live(
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
         let _ = bg_state.core_db.compact_session_deltas(&bg_session_id);
 
-        // Extract real assistant text and compressed milestones from journal events.
-        let mut assistant_text = String::new();
-        let mut comp = crate::run::MilestoneCompressor::new();
-        if let Ok(events) = bg_state.core_db.list_journal_events(&bg_session_id, 0) {
-            for ev in events {
-                if ev.event_type != "acp.event" {
-                    continue;
-                }
-                let ty = ev.payload.get("type").and_then(Value::as_str).unwrap_or("");
-                match ty {
-                    "text_delta" | "message" => {
-                        if let Some(t) = ev.payload.get("text").and_then(Value::as_str) {
-                            assistant_text.push_str(t);
-                        }
-                    }
-                    "tool_update" => {
-                        let name = ev.payload.get("name").and_then(Value::as_str).unwrap_or("tool");
-                        let status = ev.payload.get("status").and_then(Value::as_str).unwrap_or("");
-                        let lower = name.to_ascii_lowercase();
-                        if lower.contains("read") || lower.contains("view") || lower.contains("grep") || lower.contains("glob") || lower.contains("search") {
-                            comp.push(crate::run::RawToolEvent::ReadExplore {
-                                tool: name.to_string(),
-                                target: name.to_string(),
-                                duration_ms: 0,
-                            });
-                        } else if lower.contains("edit") || lower.contains("write") || lower.contains("patch") || lower.contains("create") {
-                            comp.push(crate::run::RawToolEvent::FileEdit {
-                                path: name.to_string(),
-                                lines_added: 0,
-                                lines_removed: 0,
-                            });
-                        } else if status.eq_ignore_ascii_case("failed") || status.eq_ignore_ascii_case("error") {
-                            comp.push(crate::run::RawToolEvent::CommandFailure {
-                                command: name.to_string(),
-                                error_summary: status.to_string(),
-                            });
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
-        let milestones = comp.to_compressed_cards();
+        let events = bg_state
+            .core_db
+            .list_journal_events(&bg_session_id, 0)
+            .unwrap_or_default();
         let wt_path = Path::new(&bg_worktree.path);
         let raw_diff = orca_workspace::git_ops::run_git(wt_path, &["diff", "--no-color"])
             .unwrap_or_default();
         let diff_preview = truncate_utf8_bytes(&raw_diff, MAX_LIVE_TOOL_DIFF_BYTES);
-        let status_out = orca_workspace::git_ops::run_git(wt_path, &["status", "--short"])
-            .unwrap_or_default();
-        let changed_files: Vec<String> = status_out
-            .lines()
-            .map(str::trim)
-            .filter(|l| !l.is_empty())
-            .map(str::to_string)
-            .collect();
         let matzinger = crate::gate::analyze_matzinger_diff(&raw_diff, true, false);
+        let prompt_err_str = prompt_res.as_ref().err().map(|e| e.to_string());
 
-        let (kripke, severity, done_line, unproven) = match &prompt_res {
-            Err(err) => (
-                "false",
-                "red",
-                summarize_first_line(&format!("Worker error: {err}"), 120, "Worker failed"),
-                vec![summarize_first_line(&err.to_string(), 100, "error")],
-            ),
-            Ok(_) if !matzinger.danger_flags.is_empty() => (
-                "ungrounded",
-                "red",
-                summarize_first_line(&assistant_text, 120, "Flagged by Matzinger danger detector"),
-                vec!["Inspect danger flags before approving".to_string()],
-            ),
-            Ok(_) => (
-                "true",
-                if bg_dispatch_mode == "campaign_pilot" {
-                    "blue"
-                } else if bg_dispatch_mode == "tournament" {
-                    "purple"
-                } else {
-                    "green"
-                },
-                summarize_first_line(&assistant_text, 120, "Worker completed turn"),
-                if changed_files.is_empty() {
-                    vec!["No local git diff detected — review assistant response".to_string()]
-                } else {
-                    vec![]
-                },
-            ),
+        let synth = crate::card_synthesis::synthesize_card_from_run(
+            &bg_prompt,
+            &events,
+            wt_path,
+            &bg_dispatch_mode,
+            &bg_executor_label,
+            &bg_reviewer_label,
+            &matzinger,
+            prompt_err_str.as_deref(),
+        );
+        let changed_files: Vec<String> = synth
+            .changed_file_stats
+            .iter()
+            .map(|s| s.path.clone())
+            .collect();
+        let scoped_diff_preview = if changed_files.is_empty() {
+            String::new()
+        } else {
+            diff_preview
+        };
+
+        let (kripke, severity) = if prompt_err_str.is_some() {
+            ("false", "red")
+        } else if !matzinger.danger_flags.is_empty() {
+            ("ungrounded", "red")
+        } else if bg_dispatch_mode == "campaign_pilot" {
+            ("true", "blue")
+        } else if bg_dispatch_mode == "tournament" {
+            ("true", "purple")
+        } else if synth.archetype == "decision" {
+            ("true", "yellow")
+        } else {
+            ("true", "green")
         };
 
         let sealed_at = Utc::now().to_rfc3339();
         let mut final_run = bg_run.clone();
         final_run.lifecycle = "sealed".into();
         final_run.kripke = kripke.into();
-        final_run.milestones_json = serde_json::to_string(&milestones).unwrap_or_else(|_| "[]".into());
+        final_run.milestones_json =
+            serde_json::to_string(&synth.milestones).unwrap_or_else(|_| "[]".into());
         final_run.sealed_at = Some(sealed_at.clone());
         final_run.handoff_json = json!({
             "version": 2,
@@ -3559,11 +3524,11 @@ async fn handle_v2_first_mate_dispatch_live(
             "session_id": bg_session_id,
             "worktree_id": bg_worktree.id,
             "goal": bg_prompt,
-            "completed": [done_line.clone()],
+            "completed": [synth.done_line.clone()],
             "in_progress": [],
             "blockers": matzinger.danger_flags,
             "open_questions": [],
-            "next_step": "Review Proof Card in Mailbox"
+            "next_step": "Review Decision Card in Mailbox"
         })
         .to_string();
         let _ = bg_state.v2.store.upsert_run(&final_run);
@@ -3589,14 +3554,10 @@ async fn handle_v2_first_mate_dispatch_live(
                 difficulty: bg_run.difficulty.clone(),
             },
             ten_second_box: crate::store::TenSecondBox {
-                done: done_line,
-                proof: format!(
-                    "{bg_executor_label} · {} milestone(s) · {} changed file(s) · Reviewer: {bg_reviewer_label}",
-                    milestones.len(),
-                    changed_files.len()
-                ),
-                unproven,
-                silent_decisions: vec![],
+                done: synth.done_line.clone(),
+                proof: synth.proof_line.clone(),
+                unproven: synth.unproven.clone(),
+                silent_decisions: synth.silent_decisions.clone(),
             },
             gates: crate::store::CardGates {
                 kripke: kripke.into(),
@@ -3604,7 +3565,7 @@ async fn handle_v2_first_mate_dispatch_live(
                 unchecked_paths: vec![],
                 can_quick_approve: kripke == "true" && matzinger.danger_flags.is_empty(),
             },
-            compressed_milestones: milestones,
+            compressed_milestones: synth.milestones.clone(),
             attachments: crate::store::CardAttachments {
                 review_html_path: None,
                 diff_ref: None,
@@ -3634,9 +3595,19 @@ async fn handle_v2_first_mate_dispatch_live(
                 "worktree_id": bg_worktree.id,
                 "project_id": bg_project.id,
                 "project_name": bg_project.name,
-                "diff_preview": diff_preview,
-                "assistant_summary": truncate_utf8_bytes(&assistant_text, 16_384),
+                "diff_preview": scoped_diff_preview,
+                "assistant_summary": synth.final_report,
+                "raw_log": synth.raw_log,
                 "changed_files": changed_files,
+                "changed_file_stats": synth.changed_file_stats,
+                "archetype": synth.archetype,
+                "story": synth.story,
+                "risk_profile": synth.risk_profile,
+                "verification_rows": synth.verification_rows,
+                "visual_proof": synth.visual_proof,
+                "choices": synth.choices,
+                "obligations": synth.story.obligations,
+                "time_breakdown": synth.time_breakdown,
                 "replies": []
             })
             .to_string(),
@@ -3696,4 +3667,263 @@ async fn handle_v2_cards_reply_live(
         }
     }
     Ok(res)
+}
+
+fn encode_base64(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity((input.len() + 2) / 3 * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((triple >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 0x3f) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((triple >> 6) & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(triple & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+async fn handle_v2_media_preview(
+    state: &Arc<DaemonState>,
+    params: &Value,
+) -> Result<Value, (i32, String)> {
+    let project_id = req_str(params, "project_id")?;
+    let rel_path = req_str(params, "rel_path")?;
+    let req_wt_id = params
+        .get("worktree_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let lower_rel = rel_path.to_ascii_lowercase();
+    let mime_type = if lower_rel.ends_with(".png") {
+        "image/png"
+    } else if lower_rel.ends_with(".jpg") || lower_rel.ends_with(".jpeg") {
+        "image/jpeg"
+    } else if lower_rel.ends_with(".webp") {
+        "image/webp"
+    } else {
+        return Err((-32602, "unsupported image extension".into()));
+    };
+
+    let wt_root = match req_wt_id {
+        Some(wid) => state
+            .core_db
+            .get_worktree(wid)
+            .map_err(internal)?
+            .map(|w| PathBuf::from(w.path)),
+        None => state
+            .core_db
+            .list_worktrees(Some(&project_id))
+            .map_err(internal)?
+            .into_iter()
+            .next()
+            .map(|w| PathBuf::from(w.path)),
+    }
+    .or_else(|| {
+        state
+            .core_db
+            .get_project(&project_id)
+            .ok()
+            .flatten()
+            .map(|p| PathBuf::from(p.root_path))
+    })
+    .ok_or_else(|| (-32004, format!("project or worktree not found: {project_id}")))?;
+
+    let root_canon = wt_root
+        .canonicalize()
+        .map_err(|e| (-32004, format!("worktree root inaccessible: {e}")))?;
+    let rel = Path::new(&rel_path);
+    if rel.is_absolute()
+        || rel
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err((-32602, "invalid relative media path".into()));
+    }
+    let candidate = root_canon
+        .join(rel)
+        .canonicalize()
+        .map_err(|e| (-32004, format!("media file not found: {e}")))?;
+    if !candidate.starts_with(&root_canon) || !candidate.is_file() {
+        return Err((-32003, "media path escapes worktree root".into()));
+    }
+    let meta = std::fs::metadata(&candidate).map_err(internal)?;
+    if meta.len() > 4 * 1024 * 1024 {
+        return Err((-32602, "media file exceeds 4 MiB preview limit".into()));
+    }
+    let bytes = std::fs::read(&candidate).map_err(internal)?;
+    let b64 = encode_base64(&bytes);
+    Ok(json!({
+        "mime_type": mime_type,
+        "data_url": format!("data:{mime_type};base64,{b64}"),
+        "size_bytes": bytes.len(),
+    }))
+}
+
+async fn handle_v2_cards_resynthesize(
+    state: &Arc<DaemonState>,
+    params: &Value,
+) -> Result<Value, (i32, String)> {
+    let target_id = params
+        .get("card_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let cards = match target_id {
+        Some(id) => state
+            .v2
+            .store
+            .get_card(id)
+            .map_err(internal)?
+            .into_iter()
+            .collect::<Vec<_>>(),
+        None => state
+            .v2
+            .store
+            .list_cards(Some("inbox"), false)
+            .map_err(internal)?,
+    };
+
+    let mut updated = Vec::new();
+    for card in cards {
+        let mut payload: Value = serde_json::from_str(&card.payload_json).unwrap_or_else(|_| json!({}));
+        let Some(session_id) = payload
+            .get("session_id")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+        else {
+            continue;
+        };
+        let events = state
+            .core_db
+            .list_journal_events(&session_id, 0)
+            .unwrap_or_default();
+        if events.is_empty() {
+            continue;
+        }
+        let worktree_path = payload
+            .get("worktree_id")
+            .and_then(Value::as_str)
+            .and_then(|wid| state.core_db.get_worktree(wid).ok().flatten())
+            .map(|w| PathBuf::from(w.path))
+            .or_else(|| {
+                state
+                    .core_db
+                    .get_project(&card.project_id)
+                    .ok()
+                    .flatten()
+                    .map(|p| PathBuf::from(p.root_path))
+            });
+        let Some(wt_path) = worktree_path else {
+            continue;
+        };
+        let mut summary: crate::store::CardSummary = match serde_json::from_str(&card.summary_json) {
+            Ok(s) => s,
+            Err(_) => continue,
+        };
+        let raw_diff = orca_workspace::git_ops::run_git(&wt_path, &["diff", "--no-color"])
+            .unwrap_or_default();
+        let diff_preview = truncate_utf8_bytes(&raw_diff, MAX_LIVE_TOOL_DIFF_BYTES);
+        let matzinger = crate::gate::analyze_matzinger_diff(&raw_diff, true, false);
+        let mode = summary
+            .header
+            .breadcrumb
+            .split('>')
+            .last()
+            .map(str::trim)
+            .unwrap_or("direct");
+        let exec_label = summary.header.executor_model.clone();
+        let rev_label = summary
+            .header
+            .reviewer_model
+            .clone()
+            .unwrap_or_else(|| "orthogonal".into());
+
+        let synth = crate::card_synthesis::synthesize_card_from_run(
+            &card.title,
+            &events,
+            &wt_path,
+            mode,
+            &exec_label,
+            &rev_label,
+            &matzinger,
+            None,
+        );
+        let changed_files: Vec<String> = synth
+            .changed_file_stats
+            .iter()
+            .map(|s| s.path.clone())
+            .collect();
+        let severity = if !matzinger.danger_flags.is_empty() {
+            "red"
+        } else if mode == "campaign_pilot" {
+            "blue"
+        } else if mode == "tournament" {
+            "purple"
+        } else if synth.archetype == "decision" {
+            "yellow"
+        } else {
+            "green"
+        };
+        summary.severity = severity.into();
+        summary.ten_second_box.done = synth.done_line.clone();
+        summary.ten_second_box.proof = synth.proof_line.clone();
+        summary.ten_second_box.unproven = synth.unproven.clone();
+        summary.ten_second_box.silent_decisions = synth.silent_decisions.clone();
+        summary.compressed_milestones = synth.milestones.clone();
+        summary = summary.normalize();
+
+        if let Some(obj) = payload.as_object_mut() {
+            obj.insert(
+                "diff_preview".into(),
+                json!(if changed_files.is_empty() { String::new() } else { diff_preview }),
+            );
+            obj.insert("assistant_summary".into(), json!(synth.final_report));
+            obj.insert("raw_log".into(), json!(synth.raw_log));
+            obj.insert("changed_files".into(), json!(changed_files));
+            obj.insert("changed_file_stats".into(), json!(synth.changed_file_stats));
+            obj.insert("archetype".into(), json!(synth.archetype));
+            obj.insert("story".into(), json!(synth.story));
+            obj.insert("risk_profile".into(), json!(synth.risk_profile));
+            obj.insert("verification_rows".into(), json!(synth.verification_rows));
+            obj.insert("visual_proof".into(), json!(synth.visual_proof));
+            obj.insert("choices".into(), json!(synth.choices));
+            obj.insert("obligations".into(), json!(synth.story.obligations));
+            obj.insert("time_breakdown".into(), json!(synth.time_breakdown));
+        }
+
+        let mut next_card = card.clone();
+        next_card.severity = severity.into();
+        next_card.summary_json = serde_json::to_string(&summary).map_err(internal)?;
+        next_card.payload_json = serde_json::to_string(&payload).map_err(internal)?;
+        next_card.updated_at = Utc::now().to_rfc3339();
+        state.v2.store.upsert_card(&next_card).map_err(internal)?;
+
+        updated.push(json!({
+            "id": next_card.id,
+            "archetype": synth.archetype,
+            "done": summary.ten_second_box.done,
+            "proof": summary.ten_second_box.proof,
+            "what_changed_count": synth.story.what_changed.len(),
+            "changed_files": changed_files,
+            "verification_rows": synth.verification_rows.len(),
+            "choices": synth.choices.len(),
+            "obligations": synth.story.obligations,
+            "visual_proof": synth.visual_proof.len(),
+        }));
+    }
+
+    Ok(json!({ "updated": updated }))
 }

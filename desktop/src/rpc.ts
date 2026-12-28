@@ -1297,3 +1297,13 @@ export const v2BotsSave = (bot: import('./types/v2').V2BotManifest) =>
 
 export const v2ModelsCatalog = (force = false) =>
   daemonRpc<import('./types/v2').V2LiveModelCatalog>('v2.models.catalog', { force })
+
+export const v2MediaPreview = (params: {
+  project_id: string
+  worktree_id?: string | null
+  rel_path: string
+}) =>
+  daemonRpc<{ mime_type: string; data_url: string; size_bytes: number }>('v2.media.preview', params)
+
+export const v2CardsResynthesize = (params: { card_id?: string } = {}) =>
+  daemonRpc<{ updated: Record<string, unknown>[] }>('v2.cards.resynthesize', params)
