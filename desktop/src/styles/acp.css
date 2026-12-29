@@ -1277,6 +1277,11 @@
   background: var(--chat-canvas);
 }
 
+.acp-composer-wrap.drag-active .acp-composer {
+  border-color: var(--lg-accent-blue);
+  box-shadow: 0 0 0 var(--lg-hairline-width) var(--lg-accent-blue);
+}
+
 
 .acp-composer-stage {
   position: relative;
