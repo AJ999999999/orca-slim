@@ -41,3 +41,16 @@ Orca Slim treats **Orca Chat (`copilot --acp`)** and **Terminal Copilot CLI (`co
 * **Native Windows & macOS Terminal Clipboard:** In `TerminalPane.tsx`, `Ctrl+C` copies when text is selected and sends `SIGINT` when empty on Windows; `Ctrl+V` / `Ctrl+Shift+V` / `Shift+Insert` paste; right-click copies selection or pastes when empty (Windows QuickEdit parity).
 * **All Copilot Sessions Catalog (`CopilotSessionsModal.tsx`):** Unified view across Orca DB and `~/.copilot/session-state/` with search, inline rename & custom labels, `Register & Open` for unregistered folders (preventing cross-worktree attachment), and default filtering (`isNoiseCopilotSession`) hiding empty `< 4 KB` and temp/scratchpad clutter behind a `Show empty & temp (N)` toggle.
 * **Last-Message Edit & Resend:** Bottom-of-bubble `Edit` and `Resend` on the final user turn call `session.supersede_last_user_turn` to delete any unanswered trailing `user.prompt` row before re-sending, avoiding ghost duplicate bubbles.
+
+---
+
+## 4. Helm ACP Workers, Card-Bound Live Chat & Follow-Up Auto-Recovery
+
+Helm (`v2.helm.dispatch`) builds directly on the same dual-mode Copilot session layer. For the full base Copilot repo (`d:\Workspace\copilot`) and hook/MCP contract, see [COPILOT-INTEGRATION.md](COPILOT-INTEGRATION.md).
+
+* **Headless Worker Launch Policy:** Helm tasks launch `copilot --acp` with `PermissionMode::FullAccess`, `ORCA_BOT_ROLE=worker`, `ORCA_AGENT_SESSION_ID`, tier effort mapping (`easy: low`, `medium: medium`, `difficult: high`), and an isolated linked Git worktree (`<repo-parent>/.orca-task-worktrees/<proj-slug>-<hash8>/<run_id>`, branch `helm/<run_id>`). Layer-0 guardrails in `~/.copilot/hooks/guardrails.json` stay active while read-only tools skip hook execution via the host-level `matcher`.
+* **Card-Bound Live Chat:** Every Decision Card persists its exact `session_id` and `worktree_id`. Clicking **Live Chat** inside a card or **Watch Live →** in Launch Home switches directly to that bound session (and worktree) instead of opening a default or unrelated Copilot session.
+* **Follow-Up Auto-Recovery (`spawn_card_followup_turn`):** When replying to a card, approving a decision option (**Approve & Build**), or clicking **Ask Helm** on a post-merge obligation (`run_obligation`):
+  * If `ensure_live_session` succeeds, the turn continues seamlessly in the original ACP session.
+  * If resuming an older native session fails (for example after a daemon restart), Orca automatically starts a **fresh Copilot ACP session** on the card's worktree, seeds it with concise continuity context (`card.title` + `done`), updates `payload.session_id`, and redraws the card in place on completion (`resynthesize_card_in_place`).
+  * Any session-start or prompt error is never swallowed — it persists `resolution.status = "error"` with the exact failure reason on the card.
