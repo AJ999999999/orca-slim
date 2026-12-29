@@ -1,0 +1,627 @@
+import { useEffect, useMemo, useRef, useState } from 'react'
+import {
+  ArrowRight,
+  Check,
+  Compass,
+  FolderGit2,
+  GitBranch,
+  Layers,
+  MessageSquare,
+  Paperclip,
+  Send,
+  Sparkles,
+  X,
+} from 'lucide-react'
+import { useLayoutStore } from '../../stores/layoutStore'
+import { useV2Store } from '../../stores/v2Store'
+import { useWorkspaceStore } from '../../stores/workspaceStore'
+import type { V2CardRecord, V2RunRecord } from '../../types/v2'
+import { filesFromDataTransfer, usePendingAttachments } from '../../utils/attachments'
+import {
+  buildProjectAliases,
+  detectProjectTarget,
+  getSlashCandidates,
+} from '../../utils/projectRouter'
+import { ExperiencePulseBar, useExperiencePulse } from '../acp/ExperiencePulseBar'
+
+interface StreamEntry {
+  key: string
+  timestamp: number
+  projectId: string
+  projectName: string
+  title: string
+  subtitle: string
+  kindLabel: string
+  kindTone: 'running' | 'revising' | 'needs_you' | 'merged' | 'discarded'
+  cardKind?: string
+  taskKey?: string
+  branch?: string | null
+  modelLabel?: string | null
+  sessionId?: string | null
+  worktreeId?: string | null
+  card?: V2CardRecord
+  run?: V2RunRecord
+}
+
+function cardNeedsAttention(c: V2CardRecord): boolean {
+  if (
+    c.status === 'approved' ||
+    c.status === 'rejected' ||
+    c.status === 'archived' ||
+    c.mailbox_folder === 'archive'
+  ) {
+    return false
+  }
+  const fcStatus = c.flow_card?.status
+  if (fcStatus) return fcStatus === 'needs_you' || fcStatus === 'revising'
+  return c.status === 'inbox'
+}
+
+export function HelmCommandWorkspace() {
+  const cards = useV2Store((s) => s.cards)
+  const runs = useV2Store((s) => s.runs)
+  const dispatchMode = useV2Store((s) => s.dispatchMode)
+  const setDispatchMode = useV2Store((s) => s.setDispatchMode)
+  const dispatchHelm = useV2Store((s) => s.dispatchHelm)
+  const dispatching = useV2Store((s) => s.dispatching)
+  const dispatchError = useV2Store((s) => s.dispatchError)
+  const clearDispatchError = useV2Store((s) => s.clearDispatchError)
+  const openFlowCard = useV2Store((s) => s.openFlowCard)
+  const openSessionInLiveChat = useV2Store((s) => s.openSessionInLiveChat)
+  const modelCatalog = useV2Store((s) => s.modelCatalog)
+  const dispatchDifficulty = useV2Store((s) => s.dispatchDifficulty)
+
+  const projects = useWorkspaceStore((s) => s.projects)
+  const activeProjectId = useWorkspaceStore((s) => s.activeProjectId)
+  const pickAndRegisterProject = useWorkspaceStore((s) => s.pickAndRegisterProject)
+
+  const helmFocusNonce = useLayoutStore((s) => s.helmFocusNonce)
+  const openSettings = useLayoutStore((s) => s.openSettings)
+  const setActiveWorkspace = useLayoutStore((s) => s.setActiveWorkspace)
+
+  const [draft, setDraft] = useState('')
+  const [pinnedProjectId, setPinnedProjectId] = useState<string | null>(null)
+  const [slashIndex, setSlashIndex] = useState(0)
+  const [dragActive, setDragActive] = useState(false)
+  const textareaRef = useRef<HTMLTextAreaElement>(null)
+  const fileRef = useRef<HTMLInputElement>(null)
+  const streamEndRef = useRef<HTMLDivElement>(null)
+  const pending = usePendingAttachments()
+
+  const activeProject = useMemo(
+    () => projects.find((p) => p.id === activeProjectId) ?? projects[0] ?? null,
+    [projects, activeProjectId],
+  )
+  const pinnedProject = useMemo(
+    () => projects.find((p) => p.id === pinnedProjectId) ?? null,
+    [projects, pinnedProjectId],
+  )
+  const aliases = useMemo(() => buildProjectAliases(projects), [projects])
+  const slashCandidates = useMemo(() => getSlashCandidates(draft, projects), [draft, projects])
+  const routeMatch = useMemo(
+    () => detectProjectTarget(draft, projects, pinnedProject ?? activeProject),
+    [draft, projects, pinnedProject, activeProject],
+  )
+
+  const pulse = useExperiencePulse(
+    routeMatch.project?.id ?? activeProjectId,
+    routeMatch.project?.name ?? activeProject?.name ?? null,
+  )
+
+  const needsYouCards = useMemo(() => cards.filter(cardNeedsAttention), [cards])
+  const topNeedsYou = needsYouCards[0] ?? null
+  const topKind = topNeedsYou?.flow_card?.kind ?? 'merge_lite'
+  const topTaskKey =
+    topNeedsYou?.flow_card?.taskKey ??
+    (topNeedsYou ? topNeedsYou.id.slice(0, 8).toUpperCase() : '')
+
+  const streamEntries = useMemo<StreamEntry[]>(() => {
+    const out: StreamEntry[] = []
+    const cardRunIds = new Set<string>()
+    for (const c of cards) {
+      if (c.run_id) cardRunIds.add(c.run_id)
+      const isRevising =
+        c.resolution?.status === 'revising' || c.flow_card?.status === 'revising'
+      const isNeedsYou = cardNeedsAttention(c)
+      const isMerged = c.status === 'approved'
+      const isDiscarded =
+        c.status === 'rejected' || c.status === 'archived' || c.mailbox_folder === 'archive'
+      const kindTone: StreamEntry['kindTone'] = isRevising
+        ? 'revising'
+        : isNeedsYou
+          ? 'needs_you'
+          : isMerged
+            ? 'merged'
+            : isDiscarded
+              ? 'discarded'
+              : 'merged'
+      const rawKind = c.flow_card?.kind ?? (c.archetype === 'decision' ? 'decision_fork' : 'merge_lite')
+      const kindLabel = isRevising
+        ? rawKind === 'decision_fork'
+          ? 'Resuming…'
+          : 'Revising…'
+        : isMerged
+          ? 'Merged'
+          : isDiscarded
+            ? 'Discarded'
+            : rawKind.replace('_', ' ')
+      out.push({
+        key: `card:${c.id}`,
+        timestamp: Date.parse(c.updated_at || c.created_at) || 0,
+        projectId: c.project_id,
+        projectName: c.project_name ?? c.project_id,
+        title: c.title,
+        subtitle: c.resolution?.summary || c.summary.ten_second_box.done || c.summary.header.breadcrumb,
+        kindLabel,
+        kindTone,
+        cardKind: rawKind,
+        taskKey: c.flow_card?.taskKey ?? c.id.slice(0, 8).toUpperCase(),
+        branch: c.task_branch ?? null,
+        modelLabel: c.summary.header.executor_model,
+        sessionId: c.session_id ?? null,
+        worktreeId: c.worktree_id ?? null,
+        card: c,
+      })
+    }
+    for (const r of runs) {
+      if (cardRunIds.has(r.id)) continue
+      out.push({
+        key: `run:${r.id}`,
+        timestamp: Date.parse(r.created_at) || 0,
+        projectId: r.project_id,
+        projectName: r.project_name || r.project_id,
+        title: r.goal,
+        subtitle: `Dispatched (${r.dispatch_mode}) · ${r.model}`,
+        kindLabel: r.lifecycle === 'staged' ? 'Running…' : r.lifecycle,
+        kindTone: r.lifecycle === 'staged' ? 'running' : 'discarded',
+        taskKey: r.id.slice(-4).toUpperCase(),
+        modelLabel: r.model,
+        sessionId: r.session_id ?? null,
+        worktreeId: r.worktree_id ?? null,
+        run: r,
+      })
+    }
+    out.sort((a, b) => a.timestamp - b.timestamp)
+    return out
+  }, [cards, runs])
+
+  useEffect(() => {
+    if (helmFocusNonce > 0) {
+      window.setTimeout(() => textareaRef.current?.focus(), 60)
+    }
+  }, [helmFocusNonce])
+
+  useEffect(() => {
+    setSlashIndex(0)
+  }, [draft])
+
+  useEffect(() => {
+    streamEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' })
+  }, [streamEntries.length])
+
+  const liveRoute = modelCatalog?.routes?.[dispatchDifficulty]
+  const routeBadgeLabel = liveRoute
+    ? `${liveRoute.executor_name.split(/\s+/)[0]} → ${liveRoute.reviewer_name.split(/\s+/)[0]}`
+    : 'Auto Routing'
+
+  const applySlashCandidate = (shortSlug: string) => {
+    setDraft(`/${shortSlug} `)
+    textareaRef.current?.focus()
+  }
+
+  const handleSubmit = () => {
+    const rawPrompt = routeMatch.cleanedPrompt
+    const prompt = pending.withTextFiles(rawPrompt)
+    const images = pending.dispatchImages()
+    if (!prompt && images.length === 0) return
+    const targetProject = routeMatch.project
+    void dispatchHelm(prompt, {
+      projectId: targetProject?.id ?? undefined,
+      projectName: targetProject?.name,
+      images,
+    })
+    setDraft('')
+    pending.clear()
+  }
+
+  const targetChipSource =
+    routeMatch.source === 'slash' || routeMatch.source === 'at'
+      ? 'cmd'
+      : routeMatch.source === 'natural'
+        ? 'auto'
+        : pinnedProject
+          ? 'pinned'
+          : 'default'
+
+  const cyclePinnedProject = () => {
+    if (projects.length === 0) return
+    const curId = pinnedProject?.id ?? routeMatch.project?.id ?? null
+    const idx = projects.findIndex((p) => p.id === curId)
+    const next = projects[(idx + 1) % projects.length]
+    setPinnedProjectId(next.id)
+  }
+
+  return (
+    <div className="hc-shell" data-testid="helm-command-workspace">
+      <div className="hc-main-area">
+        <div className="hc-stage lg-inset-pane">
+          <div className="hc-stream" aria-label="Helm command stream">
+            {streamEntries.length === 0 ? (
+              <div className="hc-empty">
+                <div className="hc-empty-icon">
+                  <Compass size={22} />
+                </div>
+                <h1 className="hc-empty-title">Helm Command</h1>
+                <p className="hc-empty-copy">
+                  Dispatch tasks across any project in one chat. Type <code>/project</code> or mention a project name — no dropdown switching needed.
+                </p>
+                {aliases.length > 0 ? (
+                  <div className="hc-quick-chips">
+                    {aliases.map((a) => (
+                      <button
+                        key={a.project.id}
+                        type="button"
+                        className="fd-filter-chip"
+                        onClick={() => applySlashCandidate(a.shortSlug)}
+                        title={a.project.root_path}
+                      >
+                        <span className="mono">/{a.shortSlug}</span>
+                        <span className="muted-xs">{a.project.name}</span>
+                      </button>
+                    ))}
+                  </div>
+                ) : (
+                  <button
+                    type="button"
+                    className="fd-btn-indigo"
+                    onClick={() => void pickAndRegisterProject()}
+                  >
+                    <FolderGit2 size={13} />
+                    <span>Add your first project</span>
+                  </button>
+                )}
+              </div>
+            ) : (
+              <div className="hc-stream-list">
+                {streamEntries.map((entry) => (
+                  <article key={entry.key} className="hc-task-capsule lg-inset-card">
+                    <div className="hc-capsule-top">
+                      <div className="hc-capsule-meta">
+                        <span className="fd-proof-pill">
+                          <FolderGit2 size={11} />
+                          <span>{entry.projectName}</span>
+                        </span>
+                        {entry.taskKey && (
+                          <span className="fd-card-subtitle lg-tabular">{entry.taskKey}</span>
+                        )}
+                        {entry.branch && (
+                          <span className="fd-proof-pill">
+                            <GitBranch size={10} />
+                            <span className="mono">{entry.branch}</span>
+                          </span>
+                        )}
+                      </div>
+                      <span className={`hc-status-badge tone-${entry.kindTone}`}>
+                        {(entry.kindTone === 'running' || entry.kindTone === 'revising') && (
+                          <span className="fd-pulse-dot" />
+                        )}
+                        {entry.kindTone === 'merged' && <Check size={11} />}
+                        <span>{entry.kindLabel}</span>
+                      </span>
+                    </div>
+                    <div className="hc-capsule-title">{entry.title}</div>
+                    {entry.subtitle && <div className="hc-capsule-sub">{entry.subtitle}</div>}
+                    <div className="hc-capsule-actions">
+                      {entry.card && (entry.kindTone === 'needs_you' || entry.kindTone === 'revising') && (
+                        <button
+                          type="button"
+                          className="fd-btn-indigo"
+                          onClick={() => openFlowCard(entry.card!.id)}
+                        >
+                          <Layers size={12} />
+                          <span>Review in Flow Deck</span>
+                          <ArrowRight size={12} />
+                        </button>
+                      )}
+                      {entry.sessionId && (
+                        <button
+                          type="button"
+                          className="fd-btn-ghost"
+                          onClick={() =>
+                            void openSessionInLiveChat(
+                              entry.projectId,
+                              entry.worktreeId ?? null,
+                              entry.sessionId ?? null,
+                              { from: 'helm', title: entry.title },
+                            )
+                          }
+                        >
+                          <MessageSquare size={12} />
+                          <span>Peek Live Chat</span>
+                        </button>
+                      )}
+                    </div>
+                  </article>
+                ))}
+                <div ref={streamEndRef} />
+              </div>
+            )}
+          </div>
+
+          <div className="hc-composer-zone">
+            {needsYouCards.length > 0 && topNeedsYou && (
+              <div className="hc-arrival-pill lg-glass-overlay" data-testid="helm-arrival-pill">
+                <div className="hc-arrival-info">
+                  <span className="fd-pulse-dot" />
+                  <span className={`fd-kind-pill fd-kind-${topKind}`}>
+                    {topKind.replace('_', ' ')}
+                  </span>
+                  <span className="truncate">
+                    {needsYouCards.length === 1
+                      ? `${topTaskKey} · ${topNeedsYou.title}`
+                      : `${needsYouCards.length} cards need your decision`}
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  className="fd-btn-indigo"
+                  onClick={() => openFlowCard(topNeedsYou.id)}
+                >
+                  <span>Review (Ctrl+Tab)</span>
+                  <ArrowRight size={12} />
+                </button>
+              </div>
+            )}
+
+            {slashCandidates.length > 0 && (
+              <div className="hc-slash-menu lg-inset-card" role="listbox" aria-label="Project commands">
+                {slashCandidates.map((cand, idx) => (
+                  <button
+                    key={cand.project.id}
+                    type="button"
+                    role="option"
+                    aria-selected={idx === slashIndex}
+                    className={`hc-slash-row ${idx === slashIndex ? 'active' : ''}`}
+                    onMouseDown={(e) => {
+                      e.preventDefault()
+                      applySlashCandidate(cand.shortSlug)
+                    }}
+                  >
+                    <span className="mono hc-slash-cmd">/{cand.shortSlug}</span>
+                    <span className="hc-slash-name">{cand.project.name}</span>
+                    <span className="hc-slash-path truncate">{cand.project.root_path}</span>
+                  </button>
+                ))}
+              </div>
+            )}
+
+            {dispatchError && (
+              <div className="hc-error-strip">
+                <span className="truncate">{dispatchError}</span>
+                <button
+                  type="button"
+                  className="icon-btn"
+                  onClick={clearDispatchError}
+                  aria-label="Dismiss dispatch error"
+                >
+                  <X size={12} />
+                </button>
+              </div>
+            )}
+
+            {pending.attachments.length > 0 && (
+              <div className="fd-attach-strip" data-testid="helm-command-attachments">
+                {pending.attachments.map((item) => (
+                  <span key={item.id} className="fd-attach-chip">
+                    {item.kind === 'image' && item.previewUrl ? (
+                      <img src={item.previewUrl} alt={item.name} className="fd-attach-thumb" />
+                    ) : (
+                      <Paperclip size={11} />
+                    )}
+                    <span className="truncate">{item.name}</span>
+                    <button
+                      type="button"
+                      className="fd-attach-rm"
+                      onClick={() => pending.remove(item.id)}
+                      aria-label={`Remove ${item.name}`}
+                    >
+                      <X size={10} />
+                    </button>
+                  </span>
+                ))}
+              </div>
+            )}
+
+            {pending.warning && (
+              <div className="fd-attach-warning" role="status">
+                <span>{pending.warning}</span>
+                <button
+                  type="button"
+                  className="fd-attach-rm"
+                  aria-label="Dismiss attachment warning"
+                  onClick={pending.dismissWarning}
+                >
+                  <X size={10} />
+                </button>
+              </div>
+            )}
+
+            <form
+              className={`hc-composer ${dragActive ? 'drag-active' : ''}`}
+              data-testid="helm-command-composer"
+              onSubmit={(e) => {
+                e.preventDefault()
+                handleSubmit()
+              }}
+              onDragOver={(e) => {
+                if (Array.from(e.dataTransfer?.types ?? []).includes('Files')) {
+                  e.preventDefault()
+                  e.dataTransfer.dropEffect = 'copy'
+                  if (!dragActive) setDragActive(true)
+                }
+              }}
+              onDragLeave={(e) => {
+                if (!e.currentTarget.contains(e.relatedTarget as Node | null)) setDragActive(false)
+              }}
+              onDrop={(e) => {
+                if (Array.from(e.dataTransfer?.types ?? []).includes('Files')) {
+                  e.preventDefault()
+                  setDragActive(false)
+                  void pending.addFiles(filesFromDataTransfer(e.dataTransfer))
+                }
+              }}
+            >
+              <textarea
+                ref={textareaRef}
+                className="hc-textarea"
+                rows={2}
+                placeholder="Ask Helm to start a task… try /orca fix…, /trademind check…, or 'in sidejob update…'"
+                value={draft}
+                onChange={(e) => setDraft(e.target.value)}
+                onPaste={(e) => {
+                  const files = filesFromDataTransfer(e.clipboardData)
+                  if (files.length > 0) {
+                    e.preventDefault()
+                    void pending.addFiles(files)
+                  }
+                }}
+                onKeyDown={(e) => {
+                  if (slashCandidates.length > 0) {
+                    if (e.key === 'ArrowDown') {
+                      e.preventDefault()
+                      setSlashIndex((i) => (i + 1) % slashCandidates.length)
+                      return
+                    }
+                    if (e.key === 'ArrowUp') {
+                      e.preventDefault()
+                      setSlashIndex((i) => (i - 1 + slashCandidates.length) % slashCandidates.length)
+                      return
+                    }
+                    if (e.key === 'Tab' || (e.key === 'Enter' && !e.shiftKey)) {
+                      e.preventDefault()
+                      applySlashCandidate(slashCandidates[slashIndex].shortSlug)
+                      return
+                    }
+                    if (e.key === 'Escape') {
+                      e.preventDefault()
+                      setDraft('')
+                      return
+                    }
+                  }
+                  if (e.key === 'Enter' && !e.shiftKey) {
+                    e.preventDefault()
+                    handleSubmit()
+                  }
+                }}
+              />
+
+              <div className="hc-composer-bar">
+                <div className="hc-composer-left">
+                  <button
+                    type="button"
+                    className="icon-btn"
+                    title="Attach screenshot or file"
+                    aria-label="Attach screenshot or file"
+                    onClick={() => fileRef.current?.click()}
+                  >
+                    <Paperclip size={14} />
+                  </button>
+                  <input
+                    ref={fileRef}
+                    type="file"
+                    multiple
+                    style={{ display: 'none' }}
+                    onChange={(e) => {
+                      if (e.target.files) void pending.addFiles(Array.from(e.target.files))
+                      e.target.value = ''
+                    }}
+                  />
+                  {routeMatch.project && (
+                    <span className="hc-target-chip" title="Click to cycle target project">
+                      <button
+                        type="button"
+                        className="hc-target-btn"
+                        onClick={cyclePinnedProject}
+                      >
+                        <FolderGit2 size={11} />
+                        <span>{routeMatch.project.name}</span>
+                        <span className="hc-target-src">{targetChipSource}</span>
+                      </button>
+                      {pinnedProject && (
+                        <button
+                          type="button"
+                          className="hc-target-clear"
+                          aria-label="Clear pinned project"
+                          onClick={() => setPinnedProjectId(null)}
+                        >
+                          <X size={10} />
+                        </button>
+                      )}
+                    </span>
+                  )}
+                </div>
+
+                <div className="hc-composer-right">
+                  <div className="fd-mode-group" role="tablist" aria-label="Dispatch mode">
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={dispatchMode === 'direct'}
+                      className={`fd-mode-btn ${dispatchMode === 'direct' ? 'active' : ''}`}
+                      onClick={() => setDispatchMode('direct')}
+                    >
+                      Direct
+                    </button>
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={dispatchMode === 'campaign_pilot'}
+                      className={`fd-mode-btn ${dispatchMode === 'campaign_pilot' ? 'active' : ''}`}
+                      onClick={() => setDispatchMode('campaign_pilot')}
+                    >
+                      Campaign
+                    </button>
+                  </div>
+                  <button
+                    type="button"
+                    className="fd-tier-pill"
+                    onClick={() => openSettings('routing')}
+                    title="Open Model Routing settings"
+                  >
+                    <Sparkles size={11} />
+                    <span>{routeBadgeLabel}</span>
+                  </button>
+                  <button
+                    type="submit"
+                    className="fd-send-btn"
+                    disabled={dispatching || (!routeMatch.cleanedPrompt && pending.attachments.length === 0)}
+                  >
+                    <Send size={13} />
+                    <span>{dispatching ? 'Dispatching…' : 'Dispatch'}</span>
+                  </button>
+                </div>
+              </div>
+            </form>
+          </div>
+        </div>
+
+        <ExperiencePulseBar controller={pulse} />
+      </div>
+
+      {needsYouCards.length > 0 && (
+        <button
+          type="button"
+          className={`hc-edge-peek kind-${topKind}`}
+          data-testid="helm-edge-peek"
+          onClick={() => setActiveWorkspace('flow')}
+          title="Open Flow Deck (Ctrl+2 / Ctrl+Tab)"
+          aria-label={`Open Flow Deck (${needsYouCards.length} pending)`}
+        >
+          <span className="lg-switch-count lg-tabular">{needsYouCards.length}</span>
+          <span className="hc-edge-peek-label">Flow Deck</span>
+          <ArrowRight size={13} />
+        </button>
+      )}
+    </div>
+  )
+}

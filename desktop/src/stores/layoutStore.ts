@@ -53,6 +53,7 @@ export const DEFAULT_LAYOUT_V2: PersistedLayoutV2 = {
 }
 
 function normalizeWorkspaceMode(v: unknown): WorkspaceMode {
+  if (v === 'helm') return 'helm'
   if (v === 'build') return 'build'
   if (
     v === 'flow' ||
@@ -164,6 +165,15 @@ function savePersistedLayout(next: PersistedLayoutV2): void {
   }
 }
 
+export interface ReturnContext {
+  from: 'helm' | 'flow'
+  cardId?: string
+  taskKey?: string
+  title?: string
+}
+
+const STAGE_ORDER: WorkspaceMode[] = ['helm', 'flow', 'build']
+
 interface LayoutState extends PersistedLayoutV2 {
   fleetSelection: string
   activeBotChatId: string | null
@@ -175,6 +185,10 @@ interface LayoutState extends PersistedLayoutV2 {
   worktreeDialogMode: WorktreeDialogMode
   confirmDialog: ConfirmDialogRequest | null
   bridgeStatus: BridgeStatusState
+  stageRibbonOpen: boolean
+  returnContext: ReturnContext | null
+  helmFocusNonce: number
+  hasUserSelectedWorkspace: boolean
 
   // Derived compatibility aliases
   rightPaneOpen: boolean
@@ -182,7 +196,12 @@ interface LayoutState extends PersistedLayoutV2 {
   bottomPaneOpen: boolean
   inboxExpanded: boolean
 
-  setActiveWorkspace: (workspace: WorkspaceMode) => void
+  setActiveWorkspace: (workspace: WorkspaceMode, opts?: { fromUser?: boolean }) => void
+  cycleWorkspace: (delta?: 1 | -1) => void
+  setStageRibbonOpen: (open: boolean) => void
+  toggleStageRibbon: () => void
+  setReturnContext: (ctx: ReturnContext | null) => void
+  focusHelmComposer: () => void
   openTriage: (tab?: TriageTab) => void
   setTriageTab: (tab: TriageTab) => void
   openFleet: (selection?: string, overviewTab?: FleetOverviewTab) => void
@@ -274,13 +293,38 @@ export const useLayoutStore = create<LayoutState>((set, get) => ({
   worktreeDialogMode: 'none',
   confirmDialog: null,
   bridgeStatus: eventBus.getBridgeStatus(),
+  stageRibbonOpen: false,
+  returnContext: null,
+  helmFocusNonce: 0,
+  hasUserSelectedWorkspace: false,
   ...derivedCompat({ ...initial, fleetSelection: 'overview' }),
 
-  setActiveWorkspace: (raw) => {
+  setActiveWorkspace: (raw, opts) => {
     const activeWorkspace = normalizeWorkspaceMode(raw)
     set((s) => ({
       activeWorkspace,
+      hasUserSelectedWorkspace: opts?.fromUser === false ? s.hasUserSelectedWorkspace : true,
       ...derivedCompat({ ...s, activeWorkspace }),
+    }))
+    persistFromState(get())
+  },
+
+  cycleWorkspace: (delta = 1) => {
+    const cur = get().activeWorkspace
+    const idx = Math.max(0, STAGE_ORDER.indexOf(cur))
+    const next = STAGE_ORDER[(idx + delta + STAGE_ORDER.length) % STAGE_ORDER.length]
+    get().setActiveWorkspace(next)
+  },
+
+  setStageRibbonOpen: (stageRibbonOpen) => set({ stageRibbonOpen }),
+  toggleStageRibbon: () => set((s) => ({ stageRibbonOpen: !s.stageRibbonOpen })),
+  setReturnContext: (returnContext) => set({ returnContext }),
+  focusHelmComposer: () => {
+    set((s) => ({
+      activeWorkspace: 'helm',
+      helmFocusNonce: s.helmFocusNonce + 1,
+      hasUserSelectedWorkspace: true,
+      ...derivedCompat({ ...s, activeWorkspace: 'helm' }),
     }))
     persistFromState(get())
   },

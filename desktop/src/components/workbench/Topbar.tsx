@@ -49,9 +49,12 @@ export function Topbar() {
   const toggleBuildInspector = useLayoutStore((s) => s.toggleBuildInspector)
   const toggleTerminalDock = useLayoutStore((s) => s.toggleTerminalDock)
   const toggleDagDrawer = useLayoutStore((s) => s.toggleDagDrawer)
+  const stageRibbonOpen = useLayoutStore((s) => s.stageRibbonOpen)
+  const toggleStageRibbon = useLayoutStore((s) => s.toggleStageRibbon)
   const openSettings = useLayoutStore((s) => s.openSettings)
 
   const cards = useV2Store((s) => s.cards)
+  const activeRunsCount = useV2Store((s) => s.runs.filter((r) => r.lifecycle === 'staged').length)
   const needsYouCount = cards.filter((c) => {
     if (
       c.status === 'approved' ||
@@ -126,9 +129,9 @@ export function Topbar() {
         <button
           type="button"
           className="brand-mark-btn"
-          onClick={() => setActiveWorkspace('flow')}
-          title="Orca Slim — Flow Deck"
-          aria-label="Orca Slim Flow Deck"
+          onClick={() => setActiveWorkspace(needsYouCount > 0 ? 'flow' : 'helm')}
+          title="Orca Slim"
+          aria-label="Orca Slim Home"
         >
           <Compass size={16} style={{ color: 'var(--lg-accent-blue)' }} />
           <span>Orca</span>
@@ -251,10 +254,22 @@ export function Topbar() {
           <button
             type="button"
             role="tab"
+            aria-selected={activeWorkspace === 'helm'}
+            className={`lg-switch-btn ${activeWorkspace === 'helm' ? 'active' : ''}`}
+            onClick={() => setActiveWorkspace('helm')}
+            title={`Helm Command (${modKey}1 / ${modKey}K)`}
+          >
+            <Compass size={12} />
+            <span>Helm</span>
+            {activeRunsCount > 0 && <span className="fd-pulse-dot" aria-label={`${activeRunsCount} running`} />}
+          </button>
+          <button
+            type="button"
+            role="tab"
             aria-selected={activeWorkspace === 'flow'}
             className={`lg-switch-btn ${activeWorkspace === 'flow' ? 'active' : ''}`}
             onClick={() => setActiveWorkspace('flow')}
-            title={`Flow Deck (${modKey}1)`}
+            title={`Flow Deck (${modKey}2)`}
           >
             <Layers size={12} />
             <span>Flow Deck</span>
@@ -266,14 +281,23 @@ export function Topbar() {
             aria-selected={activeWorkspace === 'build'}
             className={`lg-switch-btn ${activeWorkspace === 'build' ? 'active' : ''}`}
             onClick={() => setActiveWorkspace('build')}
-            title={`Focus Workbench (${modKey}2)`}
+            title={`Focus Workbench (${modKey}3)`}
           >
             <TerminalSquare size={12} />
-            <span>Focus Workbench</span>
+            <span>Workbench</span>
           </button>
         </div>
 
         <div className="lg-glass-capsule">
+          <button
+            type="button"
+            className={`lg-switch-btn ${stageRibbonOpen ? 'active' : ''}`}
+            onClick={toggleStageRibbon}
+            title={`Switch Stage Ribbon (${modKey}Tab)`}
+            data-testid="topbar-stage-ribbon-btn"
+          >
+            <span className="topbar-status-label">Stages</span>
+          </button>
           <button
             type="button"
             className={`lg-switch-btn ${dagDrawerOpen ? 'active' : ''}`}

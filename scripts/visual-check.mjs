@@ -398,6 +398,9 @@ async function main() {
     await cdp.send('Runtime.enable')
 
     const scenarios = [
+      { name: 'desktop-1440-dark-helm', width: 1440, height: 900, theme: 'dark', workspace: 'helm' },
+      { name: 'desktop-1440-light-helm', width: 1440, height: 900, theme: 'light', workspace: 'helm' },
+      { name: 'desktop-1440-dark-ribbon', width: 1440, height: 900, theme: 'dark', workspace: 'helm', query: '?ribbon=1' },
       { name: 'desktop-1440-dark-flow', width: 1440, height: 900, theme: 'dark', workspace: 'flow' },
       { name: 'desktop-1440-light-flow', width: 1440, height: 900, theme: 'light', workspace: 'flow' },
       { name: 'desktop-1440-dark-flow-merge', width: 1440, height: 900, theme: 'dark', workspace: 'flow', query: '?card=merge_lite' },
@@ -410,6 +413,7 @@ async function main() {
       { name: 'desktop-1440-dark-dag', width: 1440, height: 900, theme: 'dark', workspace: 'flow', query: '?drawer=dag' },
       { name: 'desktop-1440-dark-settings', width: 1440, height: 900, theme: 'dark', workspace: 'flow', query: '?modal=settings' },
       { name: 'compact-1024-dark-flow', width: 1024, height: 768, theme: 'dark', workspace: 'flow' },
+      { name: 'mobile-390-dark-helm', width: 390, height: 844, theme: 'dark', workspace: 'helm', mobile: true },
       { name: 'mobile-390-dark-flow', width: 390, height: 844, theme: 'dark', workspace: 'flow', mobile: true },
       { name: 'mobile-390-light-flow', width: 390, height: 844, theme: 'light', workspace: 'flow', mobile: true },
       { name: 'mobile-390-dark-build', width: 390, height: 844, theme: 'dark', workspace: 'build', mobile: true },

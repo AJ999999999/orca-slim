@@ -1,10 +1,12 @@
 import { Suspense, lazy, useEffect, useState, type ReactNode } from 'react'
 import { Group, Panel, Separator, useDefaultLayout } from 'react-resizable-panels'
-import { FileCode2, GitCompare, Layers, MessagesSquare, TerminalSquare, Users, X } from 'lucide-react'
+import { ArrowLeft, Compass, FileCode2, GitCompare, Layers, MessagesSquare, TerminalSquare, Users, X } from 'lucide-react'
 import { useLayoutStore } from '../../stores/layoutStore'
+import { useV2Store } from '../../stores/v2Store'
 import { ConfirmDialog } from '../ui/ConfirmDialog'
 import { PanelSkeleton } from '../ui/PanelSkeleton'
 import { FlowDeckWorkspace } from '../v2/FlowDeckWorkspace'
+import { HelmCommandWorkspace } from '../v2/HelmCommandWorkspace'
 import {
   LazyBotHomeChatPanel,
   LazyDiffPanel,
@@ -18,6 +20,7 @@ import {
 } from './lazyChunks'
 import { PanelErrorBoundary } from './PanelErrorBoundary'
 import { Sidebar } from './Sidebar'
+import { StageSwitcherRibbon } from './StageSwitcherRibbon'
 import { StatusBar } from './StatusBar'
 import { Topbar } from './Topbar'
 
@@ -49,6 +52,8 @@ export function WorkbenchLayout({
   const terminalDockMaximized = useLayoutStore((s) => s.terminalDockMaximized)
   const dagDrawerOpen = useLayoutStore((s) => s.dagDrawerOpen)
   const worktreeDialogMode = useLayoutStore((s) => s.worktreeDialogMode)
+  const returnContext = useLayoutStore((s) => s.returnContext)
+  const setReturnContext = useLayoutStore((s) => s.setReturnContext)
   const setActiveWorkspace = useLayoutStore((s) => s.setActiveWorkspace)
   const setBuildInspectorOpen = useLayoutStore((s) => s.setBuildInspectorOpen)
   const openBuildInspector = useLayoutStore((s) => s.openBuildInspector)
@@ -57,6 +62,22 @@ export function WorkbenchLayout({
   const toggleTerminalDockMaximized = useLayoutStore((s) => s.toggleTerminalDockMaximized)
   const setDagDrawerOpen = useLayoutStore((s) => s.setDagDrawerOpen)
   const openSettings = useLayoutStore((s) => s.openSettings)
+  const openFlowCard = useV2Store((s) => s.openFlowCard)
+  const needsYouCount = useV2Store((s) =>
+    s.cards.filter((c) => {
+      if (
+        c.status === 'approved' ||
+        c.status === 'rejected' ||
+        c.status === 'archived' ||
+        c.mailbox_folder === 'archive'
+      ) {
+        return false
+      }
+      const fcStatus = c.flow_card?.status
+      if (fcStatus) return fcStatus === 'needs_you' || fcStatus === 'revising'
+      return c.status === 'inbox'
+    }).length,
+  )
 
   const [isCompactViewport, setIsCompactViewport] = useState<boolean>(() =>
     typeof window !== 'undefined' ? window.matchMedia('(max-width: 639px)').matches : false,
@@ -96,8 +117,21 @@ export function WorkbenchLayout({
       storage: typeof window !== 'undefined' ? window.localStorage : undefined,
     })
 
+  const isHelm = activeWorkspace === 'helm'
+  const isFlow = activeWorkspace === 'flow'
   const isBuild = activeWorkspace === 'build'
   const showTerminal = isBuild && terminalDockOpen
+
+  const handleReturnFromWorkbench = () => {
+    if (!returnContext) return
+    const ctx = returnContext
+    setReturnContext(null)
+    if (ctx.from === 'flow' && ctx.cardId) {
+      openFlowCard(ctx.cardId)
+    } else {
+      setActiveWorkspace(ctx.from)
+    }
+  }
 
   return (
     <div className="wb-shell" data-testid="workbench-shell" data-workspace={activeWorkspace}>
@@ -120,23 +154,57 @@ export function WorkbenchLayout({
 
       <div className="wb-main-row">
         <div className="wb-body">
-          {/* Primary Default View: Flow Deck */}
-          <div
-            className="wb-workspace-layer"
-            style={{ display: isBuild ? 'none' : 'flex' }}
-            aria-hidden={isBuild}
-          >
-            <PanelErrorBoundary label="Flow Deck">
-              <FlowDeckWorkspace />
-            </PanelErrorBoundary>
-          </div>
+          {/* 3-Stage Horizontal Spatial Track: Helm Command ↔ Flow Deck ↔ Focus Workbench */}
+          <div className="wb-stage-viewport" data-stage={activeWorkspace}>
+            <div className={`wb-stage-track stage-${activeWorkspace}`}>
+              <section
+                className={`wb-stage-pane ${isHelm ? 'active' : ''}`}
+                aria-hidden={!isHelm}
+              >
+                <PanelErrorBoundary label="Helm Command">
+                  <HelmCommandWorkspace />
+                </PanelErrorBoundary>
+              </section>
 
-          {/* Secondary View: Focus Workbench (Chat + Diff/Editor/War Room + Terminal Dock) */}
-          <div
-            className="wb-workspace-layer"
-            style={{ display: isBuild ? 'flex' : 'none' }}
-            aria-hidden={!isBuild}
-          >
+              <section
+                className={`wb-stage-pane ${isFlow ? 'active' : ''}`}
+                aria-hidden={!isFlow}
+              >
+                <PanelErrorBoundary label="Flow Deck">
+                  <FlowDeckWorkspace />
+                </PanelErrorBoundary>
+              </section>
+
+              <section
+                className={`wb-stage-pane ${isBuild ? 'active' : ''}`}
+                aria-hidden={!isBuild}
+              >
+                {returnContext && (
+                  <div className="wb-return-bar" data-testid="workbench-return-bar">
+                    <button
+                      type="button"
+                      className="wb-return-btn"
+                      onClick={handleReturnFromWorkbench}
+                    >
+                      <ArrowLeft size={13} />
+                      <span className="mono">
+                        Back to {returnContext.taskKey || (returnContext.from === 'helm' ? 'Helm' : 'Flow Deck')}
+                      </span>
+                      {returnContext.title && (
+                        <span className="truncate muted-xs">· {returnContext.title}</span>
+                      )}
+                      <span className="wb-return-kbd">Alt+←</span>
+                    </button>
+                    <button
+                      type="button"
+                      className="icon-btn"
+                      onClick={() => setReturnContext(null)}
+                      aria-label="Dismiss return bar"
+                    >
+                      <X size={12} />
+                    </button>
+                  </div>
+                )}
             {isCompactViewport ? (
               <div className="wb-workspace-slot" style={{ width: '100%' }}>
                 <div className="wb-workspace-card">
@@ -381,6 +449,8 @@ export function WorkbenchLayout({
                 </Panel>
               </Group>
             )}
+              </section>
+            </div>
           </div>
         </div>
       </div>
@@ -389,11 +459,19 @@ export function WorkbenchLayout({
       <nav className="fd-mobile-bottom-nav" data-testid="mobile-bottom-nav" aria-label="Primary navigation">
         <button
           type="button"
+          className={`fd-mobile-nav-btn ${activeWorkspace === 'helm' ? 'active' : ''}`}
+          onClick={() => setActiveWorkspace('helm')}
+        >
+          <Compass size={16} />
+          <span>Helm</span>
+        </button>
+        <button
+          type="button"
           className={`fd-mobile-nav-btn ${activeWorkspace === 'flow' ? 'active' : ''}`}
           onClick={() => setActiveWorkspace('flow')}
         >
           <Layers size={16} />
-          <span>Flow</span>
+          <span>Flow{needsYouCount > 0 ? ` (${needsYouCount})` : ''}</span>
         </button>
         <button
           type="button"
@@ -412,6 +490,8 @@ export function WorkbenchLayout({
           <span>Sessions</span>
         </button>
       </nav>
+
+      <StageSwitcherRibbon />
 
       {/* Lazy Right-Side Campaign Live DAG Inspect Drawer */}
       {dagDrawerOpen && (

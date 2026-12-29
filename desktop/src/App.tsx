@@ -39,6 +39,13 @@ export function App() {
     // Support reproducible URL query seeds for headless visual verification.
     if (typeof window !== 'undefined') {
       const qs = new URLSearchParams(window.location.search)
+      const wsParam = qs.get('workspace')
+      if (wsParam === 'helm' || wsParam === 'flow' || wsParam === 'build') {
+        useLayoutStore.getState().setActiveWorkspace(wsParam)
+      }
+      if (qs.get('ribbon') === '1') {
+        useLayoutStore.getState().setStageRibbonOpen(true)
+      }
       if (qs.get('drawer') === 'dag') {
         useLayoutStore.getState().setDagDrawerOpen(true)
       }
@@ -74,7 +81,29 @@ export function App() {
       void useReviewInboxStore.getState().refreshListOnly()
       void useSchedulerStore.getState().refreshMetrics()
       void useAmbientStore.getState().refreshLightCounts()
-      void useV2Store.getState().refreshFromDaemon()
+      void useV2Store.getState().refreshFromDaemon().then(() => {
+        // Put Helm Command in the driver seat on empty-queue startup (no explicit URL seed).
+        const qs = new URLSearchParams(window.location.search)
+        if (qs.get('card') || qs.get('workspace') || qs.get('drawer') || qs.get('modal')) return
+        const ls = useLayoutStore.getState()
+        if (ls.hasUserSelectedWorkspace || ls.activeWorkspace !== 'flow') return
+        const pending = useV2Store.getState().cards.filter((c) => {
+          if (
+            c.status === 'approved' ||
+            c.status === 'rejected' ||
+            c.status === 'archived' ||
+            c.mailbox_folder === 'archive'
+          ) {
+            return false
+          }
+          const fcStatus = c.flow_card?.status
+          if (fcStatus) return fcStatus === 'needs_you' || fcStatus === 'revising'
+          return c.status === 'inbox'
+        }).length
+        if (pending === 0) {
+          useLayoutStore.getState().setActiveWorkspace('helm', { fromUser: false })
+        }
+      })
     }
     const win = window as Window & {
       requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number
@@ -109,12 +138,21 @@ export function App() {
   useEffect(() => {
     const unregister = registerCommands([
       {
-        id: 'workspace.flow',
-        title: 'Switch to Flow Deck',
-        subtitle: 'Ask Helm, priority queue & polymorphic 10-second decision cards',
+        id: 'workspace.helm',
+        title: 'Switch to Helm Command',
+        subtitle: 'Multi-project command chat with /project routing & live task capsules',
         category: 'Workspace',
         shortcut: 'Ctrl+1',
-        keywords: ['flow', 'deck', 'helm', 'inbox', 'cards', 'home'],
+        keywords: ['helm', 'chat', 'command', 'home', 'dispatch'],
+        run: () => useLayoutStore.getState().focusHelmComposer(),
+      },
+      {
+        id: 'workspace.flow',
+        title: 'Switch to Flow Deck',
+        subtitle: 'Priority queue & polymorphic 10-second decision cards',
+        category: 'Workspace',
+        shortcut: 'Ctrl+2',
+        keywords: ['flow', 'deck', 'inbox', 'cards'],
         run: () => useLayoutStore.getState().setActiveWorkspace('flow'),
       },
       {
@@ -122,9 +160,18 @@ export function App() {
         title: 'Switch to Focus Workbench',
         subtitle: 'Agent chat, diffs, file editor, War Room & terminal dock',
         category: 'Workspace',
-        shortcut: 'Ctrl+2',
+        shortcut: 'Ctrl+3',
         keywords: ['build', 'focus', 'workbench', 'chat', 'code', 'terminal'],
         run: () => useLayoutStore.getState().setActiveWorkspace('build'),
+      },
+      {
+        id: 'workspace.stageRibbon',
+        title: 'Open Stage Switcher Ribbon',
+        subtitle: 'Scroll through Helm Command, active Flow Cards, and Workbench',
+        category: 'Workspace',
+        shortcut: 'Ctrl+Tab',
+        keywords: ['switch', 'ribbon', 'stages', 'task view'],
+        run: () => useLayoutStore.getState().toggleStageRibbon(),
       },
       {
         id: 'workbench.toggleDagDrawer',
@@ -340,23 +387,63 @@ export function App() {
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       const mod = e.ctrlKey || e.metaKey
+      const key = e.key.toLowerCase()
+
+      // Alt+← / Alt+→ step smoothly across the 3-stage track (or return to source Flow Card)
+      if (e.altKey && !mod && !e.shiftKey) {
+        if (e.key === 'ArrowLeft') {
+          e.preventDefault()
+          const ls = useLayoutStore.getState()
+          if (ls.activeWorkspace === 'build' && ls.returnContext) {
+            const ctx = ls.returnContext
+            ls.setReturnContext(null)
+            if (ctx.from === 'flow' && ctx.cardId) {
+              useV2Store.getState().openFlowCard(ctx.cardId)
+            } else {
+              ls.setActiveWorkspace(ctx.from)
+            }
+          } else {
+            ls.cycleWorkspace(-1)
+          }
+          return
+        }
+        if (e.key === 'ArrowRight') {
+          e.preventDefault()
+          useLayoutStore.getState().cycleWorkspace(1)
+          return
+        }
+      }
+
       if (!mod) return
 
-      const key = e.key.toLowerCase()
+      // Ctrl+Tab / Ctrl+Shift+Tab opens the Windows-style Stage Switcher Ribbon
+      if (e.key === 'Tab') {
+        e.preventDefault()
+        if (!useLayoutStore.getState().stageRibbonOpen) {
+          useLayoutStore.getState().setStageRibbonOpen(true)
+        }
+        return
+      }
+
       if (!e.shiftKey && !e.altKey) {
         if (key === '1') {
           e.preventDefault()
-          useLayoutStore.getState().setActiveWorkspace('flow')
+          useLayoutStore.getState().setActiveWorkspace('helm')
           return
         }
         if (key === '2') {
           e.preventDefault()
-          useLayoutStore.getState().setActiveWorkspace('build')
+          useLayoutStore.getState().setActiveWorkspace('flow')
           return
         }
         if (key === '3') {
           e.preventDefault()
-          useLayoutStore.getState().toggleDagDrawer()
+          useLayoutStore.getState().setActiveWorkspace('build')
+          return
+        }
+        if (key === 'k') {
+          e.preventDefault()
+          useLayoutStore.getState().focusHelmComposer()
           return
         }
         if (key === 'o') {

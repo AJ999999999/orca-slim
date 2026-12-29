@@ -1,5 +1,7 @@
 import { create } from 'zustand'
 import {
+  type AgentSessionRecord,
+  daemonRpc,
   v2BotsList,
   v2BotsSave,
   v2BotsToggle,
@@ -15,7 +17,7 @@ import {
   v2ModelsCatalog,
   v2RunsList,
 } from '../rpc'
-import { useLayoutStore } from './layoutStore'
+import { useLayoutStore, type ReturnContext } from './layoutStore'
 import { useSessionStore } from './sessionStore'
 import { useWorkspaceStore } from './workspaceStore'
 import type {
@@ -1015,6 +1017,7 @@ interface V2State {
   selectedProjectId: string | null
   mailboxSubView: 'cards' | 'dag'
   selectedCardId: string | null
+  activeFlowCardId: string | null
   selectedDagNodeId: string | null
   detailTab: V2DetailTab
   searchQuery: string
@@ -1028,6 +1031,8 @@ interface V2State {
   setSelectedProject: (projectId: string | null) => void
   setMailboxSubView: (subView: 'cards' | 'dag') => void
   selectCard: (id: string | null) => void
+  setActiveFlowCardId: (id: string | null) => void
+  openFlowCard: (id: string) => void
   selectDagNode: (id: string | null) => void
   setDetailTab: (tab: V2DetailTab) => void
   setSearchQuery: (q: string) => void
@@ -1047,7 +1052,12 @@ interface V2State {
           images?: Array<{ data: string; mime_type: string }>
         },
   ) => Promise<V2RunRecord | V2CardRecord | null>
-  openSessionInLiveChat: (projectId: string | null, worktreeId: string | null, sessionId: string | null) => Promise<void>
+  openSessionInLiveChat: (
+    projectId: string | null,
+    worktreeId: string | null,
+    sessionId: string | null,
+    returnCtx?: ReturnContext | null,
+  ) => Promise<void>
   openLiveChatForCard: (id: string) => void
   actOnCard: (id: string, action: 'approve' | 'reject' | 'revert' | 'reopen') => void
   answerForkCard: (id: string, optionIndex?: number, customText?: string) => Promise<void>
@@ -1134,6 +1144,7 @@ export const useV2Store = create<V2State>((set, get) => ({
   selectedProjectId: null,
   mailboxSubView: isPreviewDagMode() ? 'dag' : 'cards',
   selectedCardId: hasElectronBridge() ? null : SEED_CARDS[0].id,
+  activeFlowCardId: null,
   selectedDagNodeId: hasElectronBridge() ? null : 'W5',
   detailTab: 'summary',
   searchQuery: '',
@@ -1151,6 +1162,15 @@ export const useV2Store = create<V2State>((set, get) => ({
       selectedCardId: id,
       cards: id ? s.cards.map((c) => (c.id === id ? { ...c, is_read: true } : c)) : s.cards,
     })),
+  setActiveFlowCardId: (activeFlowCardId) => set({ activeFlowCardId }),
+  openFlowCard: (id) => {
+    set((s) => ({
+      activeFlowCardId: id,
+      selectedCardId: id,
+      cards: s.cards.map((c) => (c.id === id ? { ...c, is_read: true } : c)),
+    }))
+    useLayoutStore.getState().setActiveWorkspace('flow')
+  },
   selectDagNode: (selectedDagNodeId) => set({ selectedDagNodeId }),
   setDetailTab: (detailTab) => set({ detailTab }),
   setSearchQuery: (searchQuery) => set({ searchQuery }),
@@ -1271,16 +1291,33 @@ export const useV2Store = create<V2State>((set, get) => ({
     return card
   },
 
-  openSessionInLiveChat: async (projectId, worktreeId, sessionId) => {
+  openSessionInLiveChat: async (projectId, worktreeId, sessionId, returnCtx) => {
+    if (returnCtx !== undefined) {
+      useLayoutStore.getState().setReturnContext(returnCtx)
+    }
     if (hasElectronBridge()) {
+      let resolvedProjectId = projectId
+      let resolvedWorktreeId = worktreeId
+      if (sessionId) {
+        try {
+          const allSessions = await daemonRpc<AgentSessionRecord[]>('session.list', {})
+          const match = allSessions.find((s) => s.id === sessionId)
+          if (match) {
+            resolvedProjectId = match.project_id || resolvedProjectId
+            resolvedWorktreeId = match.worktree_id || resolvedWorktreeId
+          }
+        } catch {
+          // Best-effort lookup; fall back to provided project/worktree IDs.
+        }
+      }
       const ws = useWorkspaceStore.getState()
-      if (projectId && projectId !== ws.activeProjectId) {
-        await ws.selectProject(projectId)
+      if (resolvedProjectId && resolvedProjectId !== ws.activeProjectId) {
+        await ws.selectProject(resolvedProjectId)
       }
-      if (worktreeId) {
-        useWorkspaceStore.getState().selectWorktree(worktreeId)
+      if (resolvedWorktreeId) {
+        useWorkspaceStore.getState().selectWorktree(resolvedWorktreeId)
       }
-      const targetWt = worktreeId ?? useWorkspaceStore.getState().activeWorktreeId
+      const targetWt = resolvedWorktreeId ?? useWorkspaceStore.getState().activeWorktreeId
       if (targetWt) {
         await useSessionStore.getState().loadForWorktree(targetWt)
       }
@@ -1294,7 +1331,17 @@ export const useV2Store = create<V2State>((set, get) => ({
   openLiveChatForCard: (id) => {
     const card = get().cards.find((c) => c.id === id)
     if (!card) return
-    void get().openSessionInLiveChat(card.project_id, card.worktree_id ?? null, card.session_id ?? null)
+    void get().openSessionInLiveChat(
+      card.project_id,
+      card.worktree_id ?? null,
+      card.session_id ?? null,
+      {
+        from: 'flow',
+        cardId: card.id,
+        taskKey: card.flow_card?.taskKey ?? card.id.slice(0, 8).toUpperCase(),
+        title: card.title,
+      },
+    )
   },
 
   actOnCard: (id, action) => {

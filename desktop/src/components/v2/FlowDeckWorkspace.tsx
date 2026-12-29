@@ -1,10 +1,9 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
-import { Paperclip, Send, Sparkles, X } from 'lucide-react'
+import { ArrowLeft, Compass } from 'lucide-react'
 import { useLayoutStore } from '../../stores/layoutStore'
 import { useV2Store } from '../../stores/v2Store'
 import { useWorkspaceStore } from '../../stores/workspaceStore'
 import type { FlowCard, PinnedAnnotation, V2CardRecord } from '../../types/v2'
-import { filesFromDataTransfer, usePendingAttachments } from '../../utils/attachments'
 import { ExperiencePulseBar, useExperiencePulse } from '../acp/ExperiencePulseBar'
 import { FlowCardRenderer } from './FlowCardRenderer'
 
@@ -127,9 +126,8 @@ function toFlowCard(rec: V2CardRecord): FlowCard {
 export function FlowDeckWorkspace() {
   const cards = useV2Store((s) => s.cards)
   const runs = useV2Store((s) => s.runs)
-  const dispatchMode = useV2Store((s) => s.dispatchMode)
-  const setDispatchMode = useV2Store((s) => s.setDispatchMode)
-  const dispatchHelm = useV2Store((s) => s.dispatchHelm)
+  const activeFlowCardId = useV2Store((s) => s.activeFlowCardId)
+  const setActiveFlowCardId = useV2Store((s) => s.setActiveFlowCardId)
   const actOnCard = useV2Store((s) => s.actOnCard)
   const replyToCard = useV2Store((s) => s.replyToCard)
   const openLiveChatForCard = useV2Store((s) => s.openLiveChatForCard)
@@ -142,19 +140,17 @@ export function FlowDeckWorkspace() {
 
   const activeProjectId = useWorkspaceStore((s) => s.activeProjectId)
   const activeProject = useWorkspaceStore((s) => s.projects.find((p) => p.id === activeProjectId) ?? null)
-  const openSettings = useLayoutStore((s) => s.openSettings)
   const setDagDrawerOpen = useLayoutStore((s) => s.setDagDrawerOpen)
+  const focusHelmComposer = useLayoutStore((s) => s.focusHelmComposer)
+  const activeWorkspace = useLayoutStore((s) => s.activeWorkspace)
+  const setActiveWorkspace = useLayoutStore((s) => s.setActiveWorkspace)
 
-  const [askText, setAskText] = useState('')
   const [filter, setFilter] = useState<QueueFilter>('needs_you')
   const [selectedId, setSelectedId] = useState<string | null>(null)
   const [selectedOptionIndex, setSelectedOptionIndex] = useState(1)
   const [forensicOpen, setForensicOpen] = useState(false)
   const [mobilePane, setMobilePane] = useState<'queue' | 'card'>('card')
-  const [dragActive, setDragActive] = useState(false)
-  const askRef = useRef<HTMLInputElement>(null)
-  const fileRef = useRef<HTMLInputElement>(null)
-  const pending = usePendingAttachments()
+  const prevNeedsYouCountRef = useRef(0)
 
   const pulse = useExperiencePulse(activeProjectId, activeProject?.name ?? null)
 
@@ -175,6 +171,47 @@ export function FlowDeckWorkspace() {
       return true
     })
   }, [allFlowCards, filter])
+
+  // Sync card selection when navigating via Helm Command or Stage Switcher Ribbon
+  useEffect(() => {
+    if (!activeFlowCardId) return
+    const target = allFlowCards.find((c) => c.id === activeFlowCardId)
+    if (!target) return
+    if (
+      filter === 'needs_you' &&
+      target.status !== 'needs_you' &&
+      target.status !== 'revising'
+    ) {
+      setFilter('all')
+    }
+    setSelectedId(target.id)
+    setSelectedOptionIndex(1)
+    setMobilePane('card')
+    setActiveFlowCardId(null)
+  }, [activeFlowCardId, allFlowCards, filter, setActiveFlowCardId])
+
+  // Auto-glide back to Helm Command after resolving the last remaining Needs You card
+  const needsYouCount = useMemo(
+    () => allFlowCards.filter((c) => c.status === 'needs_you' || c.status === 'revising').length,
+    [allFlowCards],
+  )
+  useEffect(() => {
+    if (
+      activeWorkspace === 'flow' &&
+      filter === 'needs_you' &&
+      prevNeedsYouCountRef.current > 0 &&
+      needsYouCount === 0
+    ) {
+      const timer = window.setTimeout(() => {
+        if (useLayoutStore.getState().activeWorkspace === 'flow') {
+          setActiveWorkspace('helm')
+        }
+      }, 220)
+      prevNeedsYouCountRef.current = needsYouCount
+      return () => window.clearTimeout(timer)
+    }
+    prevNeedsYouCountRef.current = needsYouCount
+  }, [needsYouCount, activeWorkspace, filter, setActiveWorkspace])
 
   // Support reproducible `?card=<kind>` URL query used by scripts/visual-check.mjs
   useEffect(() => {
@@ -200,11 +237,6 @@ export function FlowDeckWorkspace() {
       const target = e.target as HTMLElement | null
       const typing = Boolean(target && target.closest('input, textarea, select, [contenteditable]'))
 
-      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
-        e.preventDefault()
-        askRef.current?.focus()
-        return
-      }
       if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === 'm' && activeCard) {
         e.preventDefault()
         void putAsideCard(activeCard.id, { selectedOptionId: String(selectedOptionIndex) })
@@ -246,159 +278,21 @@ export function FlowDeckWorkspace() {
     return () => window.removeEventListener('keydown', onKey)
   }, [activeCard, filtered, selectedOptionIndex, actOnCard, answerForkCard, executeOutboxCard, openLiveChatForCard, putAsideCard])
 
-  const submitAskHelm = () => {
-    const prompt = pending.withTextFiles(askText)
-    const images = pending.dispatchImages()
-    if (!prompt && images.length === 0) return
-    void dispatchHelm(prompt, {
-      projectId: activeProjectId ?? undefined,
-      projectName: activeProject?.name,
-      images,
-    })
-    setAskText('')
-    pending.clear()
-  }
-
   return (
-    <div className="fd-root" data-testid="flow-deck-workspace">
-      {/* Ask Helm Compact Command Bar */}
-      <div className="fd-ask-stack">
-      <form
-        className={`fd-ask-bar ${dragActive ? 'drag-active' : ''}`}
-        data-testid="flow-ask-helm"
-        onSubmit={(e) => {
-          e.preventDefault()
-          submitAskHelm()
-        }}
-        onDragOver={(e) => {
-          if (Array.from(e.dataTransfer?.types ?? []).includes('Files')) {
-            e.preventDefault()
-            e.dataTransfer.dropEffect = 'copy'
-            if (!dragActive) setDragActive(true)
-          }
-        }}
-        onDragLeave={(e) => {
-          if (!e.currentTarget.contains(e.relatedTarget as Node | null)) setDragActive(false)
-        }}
-        onDrop={(e) => {
-          const files = filesFromDataTransfer(e.dataTransfer)
-          if (files.length === 0) return
-          e.preventDefault()
-          setDragActive(false)
-          void pending.addFiles(files)
-        }}
+    <div className="fd-shell" data-testid="flow-deck-workspace">
+      <button
+        type="button"
+        className="fd-helm-peek"
+        data-testid="flow-helm-peek"
+        onClick={focusHelmComposer}
+        title="Back to Helm Command (Ctrl+K / Ctrl+1)"
+        aria-label="Back to Helm Command"
       >
-        <Sparkles size={14} style={{ color: 'var(--lg-accent-blue)', flexShrink: 0 }} />
-        <input
-          ref={fileRef}
-          type="file"
-          multiple
-          hidden
-          onChange={(e) => {
-            const picked = Array.from(e.target.files ?? [])
-            if (picked.length > 0) void pending.addFiles(picked)
-            e.target.value = ''
-          }}
-        />
-        <button
-          type="button"
-          className="fd-attach-btn"
-          title="Attach screenshot or file (or paste / drop it here)"
-          aria-label="Attach screenshot or file"
-          onClick={() => fileRef.current?.click()}
-        >
-          <Paperclip size={13} />
-        </button>
-        <input
-          ref={askRef}
-          type="text"
-          className="fd-ask-input"
-          placeholder="Ask Helm to dispatch an isolated worktree task… (Ctrl+K · paste or drop a screenshot)"
-          value={askText}
-          onChange={(e) => setAskText(e.target.value)}
-          onPaste={(e) => {
-            const files = filesFromDataTransfer(e.clipboardData)
-            if (files.length === 0) return
-            e.preventDefault()
-            void pending.addFiles(files)
-          }}
-        />
-        <div className="fd-mode-group" role="tablist" aria-label="Dispatch mode">
-          <button
-            type="button"
-            role="tab"
-            aria-selected={dispatchMode === 'direct'}
-            className={`fd-mode-btn ${dispatchMode === 'direct' ? 'active' : ''}`}
-            onClick={() => setDispatchMode('direct')}
-          >
-            Direct
-          </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={dispatchMode === 'campaign_pilot'}
-            className={`fd-mode-btn ${dispatchMode === 'campaign_pilot' ? 'active' : ''}`}
-            onClick={() => setDispatchMode('campaign_pilot')}
-          >
-            Campaign
-          </button>
-        </div>
-        <button
-          type="button"
-          className="fd-tier-pill"
-          onClick={() => openSettings('routing')}
-          title="Open Model Routing settings"
-        >
-          <span>DeepSeek → MiniMax</span>
-        </button>
-        <button
-          type="submit"
-          className="fd-send-btn"
-          disabled={!askText.trim() && pending.attachments.length === 0}
-        >
-          <Send size={12} />
-          <span>Dispatch</span>
-        </button>
-      </form>
+        <ArrowLeft size={13} />
+        <span className="fd-helm-peek-label">Helm</span>
+      </button>
 
-      {pending.attachments.length > 0 && (
-        <div className="fd-attach-strip" data-testid="flow-ask-attachments">
-          {pending.attachments.map((att) => (
-            <span key={att.id} className="fd-attach-chip">
-              {att.kind === 'image' ? (
-                <img src={att.previewUrl} alt={att.name} className="fd-attach-thumb" />
-              ) : (
-                <Paperclip size={11} />
-              )}
-              <span className="truncate">{att.name}</span>
-              <button
-                type="button"
-                className="fd-attach-rm"
-                aria-label={`Remove ${att.name}`}
-                onClick={() => pending.remove(att.id)}
-              >
-                <X size={10} />
-              </button>
-            </span>
-          ))}
-        </div>
-      )}
-
-      {pending.warning && (
-        <div className="fd-attach-warning" role="status">
-          <span>{pending.warning}</span>
-          <button
-            type="button"
-            className="fd-attach-rm"
-            aria-label="Dismiss attachment warning"
-            onClick={pending.dismissWarning}
-          >
-            <X size={10} />
-          </button>
-        </div>
-      )}
-      </div>
-
+      <div className="fd-root">
       {/* Mobile Queue / Card toggle */}
       <div className="fd-mobile-toggle-bar">
         <button
@@ -556,14 +450,20 @@ export function FlowDeckWorkspace() {
             }}
           />
         ) : (
-          <div className="lg-inset-pane" style={{ padding: 'var(--space-6)', display: 'flex', alignItems: 'center', justifyContent: 'center', color: 'var(--muted-foreground)', fontSize: 'var(--text-sm)' }}>
-            All clear. Dispatch a task from Ask Helm above (Ctrl+K).
+          <div className="lg-inset-pane fd-empty-stage">
+            <Compass size={22} style={{ color: 'var(--lg-accent-blue)' }} />
+            <span>Queue clear — no cards waiting on your decision.</span>
+            <button type="button" className="fd-btn-indigo" onClick={focusHelmComposer}>
+              <ArrowLeft size={13} />
+              <span>Back to Helm Command (Ctrl+K)</span>
+            </button>
           </div>
         )}
       </div>
 
       {/* Silenced ExperiencePulseBar (surfaces strictly Approve to Soul & Graduate to Rule) */}
       <ExperiencePulseBar controller={pulse} />
+      </div>
     </div>
   )
 }

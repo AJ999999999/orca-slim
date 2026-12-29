@@ -1,0 +1,83 @@
+import assert from 'node:assert/strict'
+import { describe, it } from 'node:test'
+import { installTsImportHooks } from './_ts-loader.mjs'
+
+installTsImportHooks()
+
+const { buildProjectAliases, detectProjectTarget, getSlashCandidates } = await import(
+  '../src/utils/projectRouter.ts'
+)
+
+const PROJECTS = [
+  { id: 'p-orca', name: 'orca-slim', root_path: 'D:/Workspace/orca-slim', updated_at: 1 },
+  { id: 'p-tm', name: 'Trademind2.0', root_path: 'D:/Workspace/Trademind2.0', updated_at: 1 },
+  { id: 'p-side', name: 'SideJob', root_path: 'D:/Workspace/SideJob', updated_at: 1 },
+  { id: 'p-llm', name: 'localLLM', root_path: 'D:/Workspace/localLLM', updated_at: 1 },
+  { id: 'p-mem', name: 'MemoryCastle', root_path: 'D:/Workspace/MemoryCastle', updated_at: 1 },
+]
+
+describe('projectRouter multi-project slash & natural-language routing', () => {
+  it('builds concise non-colliding short slugs for registered projects', () => {
+    const aliases = buildProjectAliases(PROJECTS)
+    const byId = Object.fromEntries(aliases.map((a) => [a.project.id, a.shortSlug]))
+    assert.equal(byId['p-orca'], 'orca')
+    assert.equal(byId['p-tm'], 'trademind')
+    assert.equal(byId['p-side'], 'sidejob')
+    assert.equal(byId['p-llm'], 'localllm')
+    assert.equal(byId['p-mem'], 'memory')
+  })
+
+  it('routes leading /slash and @mention commands and strips the prefix token', () => {
+    const r1 = detectProjectTarget('/orca fix diff pane error', PROJECTS, PROJECTS[3])
+    assert.equal(r1.project?.id, 'p-orca')
+    assert.equal(r1.cleanedPrompt, 'fix diff pane error')
+    assert.equal(r1.source, 'slash')
+
+    const r2 = detectProjectTarget('/trademind check stale bars', PROJECTS, PROJECTS[0])
+    assert.equal(r2.project?.id, 'p-tm')
+    assert.equal(r2.cleanedPrompt, 'check stale bars')
+    assert.equal(r2.source, 'slash')
+
+    const r3 = detectProjectTarget('@sidejob update docs', PROJECTS, PROJECTS[0])
+    assert.equal(r3.project?.id, 'p-side')
+    assert.equal(r3.cleanedPrompt, 'update docs')
+    assert.equal(r3.source, 'at')
+  })
+
+  it('routes natural language mentions while keeping full prompt intact', () => {
+    const r1 = detectProjectTarget('do something in trademind for paper bars', PROJECTS, PROJECTS[3])
+    assert.equal(r1.project?.id, 'p-tm')
+    assert.equal(r1.cleanedPrompt, 'do something in trademind for paper bars')
+    assert.equal(r1.source, 'natural')
+
+    const r2 = detectProjectTarget('fix bug in orca-slim sidebar', PROJECTS, PROJECTS[3])
+    assert.equal(r2.project?.id, 'p-orca')
+    assert.equal(r2.source, 'natural')
+  })
+
+  it('filters slash autocomplete candidates and falls back when unmatched', () => {
+    assert.equal(getSlashCandidates('/', PROJECTS).length, 5)
+    assert.deepEqual(
+      getSlashCandidates('/tra', PROJECTS).map((c) => c.project.id),
+      ['p-tm'],
+    )
+    assert.deepEqual(
+      getSlashCandidates('/orc', PROJECTS).map((c) => c.project.id),
+      ['p-orca'],
+    )
+    assert.equal(getSlashCandidates('/orca already typing', PROJECTS).length, 0)
+
+    const fallback = detectProjectTarget('explain this error', PROJECTS, PROJECTS[0])
+    assert.equal(fallback.project?.id, 'p-orca')
+    assert.equal(fallback.source, 'default')
+  })
+
+  it('avoids colliding shortSlugs when two projects share a prefix', () => {
+    const dupes = [
+      { id: 'a', name: 'orca-slim', root_path: '/a', updated_at: 1 },
+      { id: 'b', name: 'orca-web', root_path: '/b', updated_at: 1 },
+    ]
+    const aliases = buildProjectAliases(dupes)
+    assert.notEqual(aliases[0].shortSlug, aliases[1].shortSlug)
+  })
+})
