@@ -677,7 +677,11 @@ export function AgentChatPanel({ projectId, worktreeId }: Props) {
       <div className="acp-slim-header">
         <div className="acp-sessions-scroll" role="tablist" aria-label="ACP sessions">
           {[...sessions]
-            .filter((s) => !s.hidden || s.id === activeSessionId)
+            .filter(
+              (s) =>
+                (!s.hidden && (s.status !== 'closed' || Boolean(s.is_project_main))) ||
+                s.id === activeSessionId,
+            )
             .sort((a, b) =>
               Boolean(a.is_project_main) === Boolean(b.is_project_main)
                 ? 0

@@ -104,8 +104,10 @@ export function Sidebar() {
     }
     return 0
   })
-  const visibleSessions = orderedSessions.filter((s) => !s.hidden)
-  const hiddenSessions = orderedSessions.filter((s) => Boolean(s.hidden))
+  const isTuckedSession = (s: (typeof sessions)[number]) =>
+    Boolean(s.hidden) || (s.status === 'closed' && !s.is_project_main)
+  const visibleSessions = orderedSessions.filter((s) => !isTuckedSession(s))
+  const tuckedSessions = orderedSessions.filter(isTuckedSession)
   const hasVisibleMainSession = visibleSessions.some((s) => Boolean(s.is_project_main))
 
   const confirmDeleteSession = (s: (typeof sessions)[number]) => {
@@ -418,7 +420,13 @@ export function Sidebar() {
                 className="acp-btn acp-btn-ghost acp-btn-xs"
                 title="Open or start this project's persistent Main Loop session"
                 data-testid="sidebar-main-loop-btn"
-                onClick={() => void openProjectMainSession(activeProjectId)}
+                onClick={() =>
+                  void openProjectMainSession(activeProjectId).then((res) => {
+                    if (res && res.worktreeId !== activeWorktreeId) {
+                      selectWorktree(res.worktreeId)
+                    }
+                  })
+                }
               >
                 <Repeat size={11} />
                 <span>Main</span>
@@ -502,7 +510,7 @@ export function Sidebar() {
                       >
                         <span className="list-item-main">
                           <span className={`acp-agent-dot ${s.agent_kind}`} />
-                          <span className={`truncate ${s.hidden ? 'archived-text' : ''}`}>
+                          <span className={`truncate ${isTuckedSession(s) ? 'archived-text' : ''}`}>
                             {displayName}
                           </span>
                         </span>
@@ -533,21 +541,23 @@ export function Sidebar() {
                         >
                           <Pencil size={11} />
                         </button>
-                        <button
-                          type="button"
-                          className="icon-btn"
-                          title={s.hidden ? 'Unhide session' : 'Hide session'}
-                          aria-label={s.hidden ? 'Unhide session' : 'Hide session'}
-                          onClick={() =>
-                            void setSessionHidden({
-                              sessionId: s.id,
-                              nativeSessionId: s.native_session_id,
-                              hidden: !s.hidden,
-                            })
-                          }
-                        >
-                          {s.hidden ? <Eye size={11} /> : <EyeOff size={11} />}
-                        </button>
+                        {s.status !== 'closed' && (
+                          <button
+                            type="button"
+                            className="icon-btn"
+                            title={s.hidden ? 'Unhide session' : 'Hide session'}
+                            aria-label={s.hidden ? 'Unhide session' : 'Hide session'}
+                            onClick={() =>
+                              void setSessionHidden({
+                                sessionId: s.id,
+                                nativeSessionId: s.native_session_id,
+                                hidden: !s.hidden,
+                              })
+                            }
+                          >
+                            {s.hidden ? <Eye size={11} /> : <EyeOff size={11} />}
+                          </button>
+                        )}
                         <button
                           type="button"
                           className="icon-btn danger"
@@ -563,7 +573,7 @@ export function Sidebar() {
                 </div>
               )
             })}
-            {hiddenSessions.length > 0 && (
+            {tuckedSessions.length > 0 && (
               <button
                 type="button"
                 className="sidebar-pulse-btn"
@@ -577,12 +587,12 @@ export function Sidebar() {
                 )}
                 <span className="muted-xs">
                   {showHiddenSessions
-                    ? `Hide hidden (${hiddenSessions.length})`
-                    : `Show hidden (${hiddenSessions.length})`}
+                    ? `Hide closed & hidden (${tuckedSessions.length})`
+                    : `Show closed & hidden (${tuckedSessions.length})`}
                 </span>
               </button>
             )}
-            {visibleSessions.length === 0 && hiddenSessions.length === 0 && (
+            {visibleSessions.length === 0 && tuckedSessions.length === 0 && (
               <button
                 type="button"
                 className="sidebar-pulse-btn"

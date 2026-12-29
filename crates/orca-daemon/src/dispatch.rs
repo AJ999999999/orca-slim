@@ -3422,6 +3422,12 @@ async fn ensure_project_main_session(
                 rec.status = "live".into();
                 rec.updated_at = now_ms;
                 let _ = state.core_db.upsert_agent_session(&rec);
+                let _ = state
+                    .core_db
+                    .set_session_hidden(&format!("orca:{existing_sid}"), false);
+                let _ = state
+                    .core_db
+                    .set_session_hidden(&format!("native:{native_id}"), false);
                 return Ok((existing_sid, acp, actual_model, native_id, primary_wt, false));
             }
 
@@ -3490,6 +3496,12 @@ async fn ensure_project_main_session(
                             acp_native_id.clone(),
                         );
                         spawn_acp_event_pump(Arc::clone(state), existing_sid.clone(), ev_rx);
+                        let _ = state
+                            .core_db
+                            .set_session_hidden(&format!("orca:{existing_sid}"), false);
+                        let _ = state
+                            .core_db
+                            .set_session_hidden(&format!("native:{acp_native_id}"), false);
                         return Ok((
                             existing_sid,
                             acp,
@@ -3593,6 +3605,12 @@ async fn ensure_project_main_session(
         acp_native_id.clone(),
     );
     spawn_acp_event_pump(Arc::clone(state), session_id.clone(), ev_rx);
+    let _ = state
+        .core_db
+        .set_session_hidden(&format!("orca:{session_id}"), false);
+    let _ = state
+        .core_db
+        .set_session_hidden(&format!("native:{acp_native_id}"), false);
     Ok((session_id, acp, actual_model, acp_native_id, primary_wt, true))
 }
 
@@ -4606,6 +4624,7 @@ async fn handle_v2_helm_dispatch_live(
                 "capsule_mode": if used_prose_rescue { "prose_rescue" } else { "structured" },
                 "journal_since_seq": turn_since_seq,
                 "journal_until_seq": turn_until_seq,
+                "journal_ranges": [[turn_since_seq, turn_until_seq]],
                 "loaded_skills": loaded_skill_ids,
                 "project_main_session": bg_use_project_main,
                 "flow_card": flow_card,
@@ -4659,18 +4678,21 @@ async fn resynthesize_card_in_place(
     else {
         return Ok(None);
     };
-    let since_seq = payload
-        .get("journal_since_seq")
-        .and_then(Value::as_i64)
+    let ranges = crate::project_main_loop::extract_journal_ranges(&payload);
+    let min_since = ranges
+        .as_deref()
+        .and_then(|rs| rs.iter().map(|(s, _)| *s).min())
         .unwrap_or(0);
-    let until_seq = payload.get("journal_until_seq").and_then(Value::as_i64);
-    let events: Vec<_> = state
+    let raw_events = state
         .core_db
-        .list_journal_events(&session_id, since_seq)
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|e| until_seq.map_or(true, |u| e.seq <= u))
-        .collect();
+        .list_journal_events(&session_id, min_since)
+        .unwrap_or_default();
+    let events = match ranges {
+        Some(ref rs) => {
+            crate::project_main_loop::filter_events_by_ranges(raw_events, rs, |e| e.seq)
+        }
+        None => raw_events,
+    };
     if events.is_empty() {
         return Ok(None);
     }
@@ -5062,6 +5084,27 @@ fn spawn_card_followup_turn(
     mark_obligations_done: Vec<usize>,
 ) {
     tokio::spawn(async move {
+        let card_snapshot = state.v2.store.get_card(&card_id).ok().flatten();
+        let card_payload: Value = card_snapshot
+            .as_ref()
+            .and_then(|c| serde_json::from_str(&c.payload_json).ok())
+            .unwrap_or_else(|| json!({}));
+        let is_project_main = card_payload
+            .get("project_main_session")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let main_lock_handle = if is_project_main {
+            card_snapshot
+                .as_ref()
+                .map(|c| crate::project_main_loop::project_main_lock(&c.project_id))
+        } else {
+            None
+        };
+        let _main_turn_guard = match main_lock_handle {
+            Some(m) => Some(m.lock_owned().await),
+            None => None,
+        };
+
         let mut recovered_prefix = String::new();
         // Fast path: reuse warm suspended session parked by `decision_fork` / `[ORCA_SUSPEND_FOR_CARD]`.
         let suspended_hit = match state.suspended_sessions.take(&card_id).await {
@@ -5125,8 +5168,32 @@ fn spawn_card_followup_turn(
             }
         };
 
+        let followup_since_seq = state.core_db.latest_journal_seq(&session_id).unwrap_or(0);
         let turn_id = Uuid::new_v4().to_string();
-        let prompt_body = format!("{recovered_prefix}{message}");
+        let wt_reminder = if is_project_main
+            && card_payload
+                .get("isolated_worktree")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+        {
+            card_payload
+                .get("worktree_path")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .map(|wt| {
+                    let branch = card_payload
+                        .get("task_branch")
+                        .and_then(Value::as_str)
+                        .unwrap_or("HEAD");
+                    format!(
+                        "[Isolated Task Worktree]\nWorktree path: {wt}\nBranch: {branch}\nPerform ALL edits, git commands, and verification inside this isolated worktree.\n\n"
+                    )
+                })
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
+        let prompt_body = format!("{recovered_prefix}{wt_reminder}{message}");
         let _ = state.core_db.append_journal_event(
             &session_id,
             1,
@@ -5148,12 +5215,13 @@ fn spawn_card_followup_turn(
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
         let _ = state.core_db.compact_session_deltas(&session_id);
         let _ = state.core_db.drop_analysis_before_final(&session_id);
+        let followup_until_seq = state.core_db.latest_journal_seq(&session_id).unwrap_or(0);
 
-        if !mark_obligations_done.is_empty() {
-            if let Ok(Some(card)) = state.v2.store.get_card(&card_id) {
-                let mut payload: Value =
-                    serde_json::from_str(&card.payload_json).unwrap_or_else(|_| json!({}));
-                if let Some(obj) = payload.as_object_mut() {
+        if let Ok(Some(card)) = state.v2.store.get_card(&card_id) {
+            let mut payload: Value =
+                serde_json::from_str(&card.payload_json).unwrap_or_else(|_| json!({}));
+            if let Some(obj) = payload.as_object_mut() {
+                if !mark_obligations_done.is_empty() {
                     let arr = obj
                         .entry("checked_obligations")
                         .or_insert_with(|| json!([]))
@@ -5165,19 +5233,57 @@ fn spawn_card_followup_turn(
                         }
                     }
                 }
-                let _ = state.v2.store.update_card(
-                    &card.project_id,
-                    &card_id,
-                    None,
-                    None,
-                    Some(1),
-                    None,
-                    None,
-                    None,
-                    Some(payload.to_string()),
-                );
+                if is_project_main || obj.contains_key("journal_ranges") || obj.contains_key("journal_until_seq") {
+                    let mut ranges: Vec<(i64, i64)> = obj
+                        .get("journal_ranges")
+                        .and_then(Value::as_array)
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|item| {
+                                    let pair = item.as_array()?;
+                                    if pair.len() == 2 {
+                                        Some((pair[0].as_i64()?, pair[1].as_i64()?))
+                                    } else {
+                                        None
+                                    }
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    if ranges.is_empty() {
+                        if let (Some(s), Some(u)) = (
+                            obj.get("journal_since_seq").and_then(Value::as_i64),
+                            obj.get("journal_until_seq").and_then(Value::as_i64),
+                        ) {
+                            ranges.push((s, u));
+                        }
+                    }
+                    ranges.push((followup_since_seq, followup_until_seq));
+                    obj.insert(
+                        "journal_ranges".into(),
+                        Value::Array(
+                            ranges
+                                .into_iter()
+                                .map(|(s, u)| json!([s, u]))
+                                .collect(),
+                        ),
+                    );
+                    obj.insert("journal_until_seq".into(), json!(followup_until_seq));
+                }
             }
+            let _ = state.v2.store.update_card(
+                &card.project_id,
+                &card_id,
+                None,
+                None,
+                Some(1),
+                None,
+                None,
+                None,
+                Some(payload.to_string()),
+            );
         }
+        drop(_main_turn_guard);
 
         if let Err(err) = resynthesize_card_in_place(&state, &card_id, true).await {
             record_followup_error(&state, &card_id, &err.1).await;

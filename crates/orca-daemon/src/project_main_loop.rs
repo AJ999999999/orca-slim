@@ -320,6 +320,49 @@ pub fn format_dynamic_skills_block(matches: &[DynamicSkillMatch]) -> Option<Stri
     Some(out)
 }
 
+/// Extracts `(since_seq_exclusive, until_seq_inclusive)` ranges from a card payload.
+/// Returns `None` for legacy cards without any journal range metadata.
+pub fn extract_journal_ranges(payload: &serde_json::Value) -> Option<Vec<(i64, Option<i64>)>> {
+    if let Some(arr) = payload.get("journal_ranges").and_then(serde_json::Value::as_array) {
+        let mut ranges = Vec::new();
+        for item in arr {
+            if let Some(pair) = item.as_array() {
+                if pair.len() == 2 {
+                    if let (Some(since), Some(until)) = (pair[0].as_i64(), pair[1].as_i64()) {
+                        ranges.push((since, Some(until)));
+                    }
+                }
+            }
+        }
+        if !ranges.is_empty() {
+            return Some(ranges);
+        }
+    }
+    let has_since = payload.get("journal_since_seq").and_then(serde_json::Value::as_i64);
+    let has_until = payload.get("journal_until_seq").and_then(serde_json::Value::as_i64);
+    if has_since.is_some() || has_until.is_some() {
+        return Some(vec![(has_since.unwrap_or(0), has_until)]);
+    }
+    None
+}
+
+/// Filters events belonging to any `(since_exclusive, until_inclusive)` range.
+pub fn filter_events_by_ranges<T>(
+    events: Vec<T>,
+    ranges: &[(i64, Option<i64>)],
+    seq_of: impl Fn(&T) -> i64,
+) -> Vec<T> {
+    events
+        .into_iter()
+        .filter(|ev| {
+            let seq = seq_of(ev);
+            ranges
+                .iter()
+                .any(|&(since, until)| seq > since && until.map_or(true, |u| seq <= u))
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -464,5 +507,34 @@ mod tests {
         let total: usize = capped.iter().map(|m| m.body.len()).sum();
         assert!(total <= 1_400, "expected capped total near 1200, got {total}");
         assert!(format_dynamic_skills_block(&capped).is_some());
+    }
+
+    #[test]
+    fn extracts_and_filters_disjoint_journal_ranges() {
+        use serde_json::json;
+
+        // Multi-range payload: initial turn (0, 10] + follow-up (20, 30], excluding interleaved Task B (11..=20)
+        let multi = json!({
+            "journal_since_seq": 0,
+            "journal_until_seq": 30,
+            "journal_ranges": [[0, 10], [20, 30]]
+        });
+        let ranges = extract_journal_ranges(&multi).unwrap();
+        assert_eq!(ranges, vec![(0, Some(10)), (20, Some(30))]);
+        let seqs: Vec<i64> = (1..=35).collect();
+        let kept = filter_events_by_ranges(seqs, &ranges, |s| *s);
+        let expected: Vec<i64> = (1..=10).chain(21..=30).collect();
+        assert_eq!(kept, expected);
+
+        // Single-range fallback
+        let single = json!({ "journal_since_seq": 5, "journal_until_seq": 12 });
+        assert_eq!(extract_journal_ranges(&single), Some(vec![(5, Some(12))]));
+        assert_eq!(
+            filter_events_by_ranges((1..=15).collect(), &extract_journal_ranges(&single).unwrap(), |s| *s),
+            (6..=12).collect::<Vec<i64>>()
+        );
+
+        // Legacy payload without range metadata
+        assert_eq!(extract_journal_ranges(&json!({})), None);
     }
 }

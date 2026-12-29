@@ -814,7 +814,7 @@ interface SessionState {
     nativeSessionId?: string | null
     deleteNativeFolder?: boolean
   }) => Promise<boolean>
-  openProjectMainSession: (projectId: string) => Promise<string | null>
+  openProjectMainSession: (projectId: string) => Promise<{ sessionId: string; worktreeId: string } | null>
   attachNativeCliSession: (
     projectId: string,
     worktreeId: string,
@@ -930,7 +930,9 @@ export const useSessionStore = create<SessionState>((set, get) => ({
       const sessions = await daemonRpc<AgentSessionRecord[]>('session.list', {
         worktree_id: worktreeId,
       })
-      const visible = sessions.filter((s) => !s.hidden)
+      const isVisible = (s: AgentSessionRecord) =>
+        !s.hidden && (s.status !== 'closed' || Boolean(s.is_project_main))
+      const visible = sessions.filter(isVisible)
       const activeSessionId = sessions.some((s) => s.id === get().activeSessionId)
         ? get().activeSessionId
         : (visible.find((s) => s.is_project_main)?.id ?? visible[0]?.id ?? null)
@@ -1350,9 +1352,9 @@ export const useSessionStore = create<SessionState>((set, get) => ({
       const sessions = await daemonRpc<AgentSessionRecord[]>('session.list', {
         worktree_id: res.worktree_id,
       })
-      set({ worktreeId: res.worktree_id, sessions })
+      set({ worktreeId: res.worktree_id, sessions, activeSessionId: res.session_id })
       await get().selectSession(res.session_id)
-      return res.session_id
+      return { sessionId: res.session_id, worktreeId: res.worktree_id }
     } catch (err) {
       set({ error: err instanceof Error ? err.message : String(err) })
       return null
