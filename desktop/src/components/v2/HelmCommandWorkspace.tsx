@@ -301,13 +301,41 @@ export function HelmCommandWorkspace() {
                           </span>
                         )}
                       </div>
-                      <span className={`hc-status-badge tone-${entry.kindTone}`}>
-                        {(entry.kindTone === 'running' || entry.kindTone === 'revising') && (
+                      {(entry.kindTone === 'running' || entry.kindTone === 'revising') && entry.sessionId ? (
+                        <button
+                          type="button"
+                          className={`hc-status-badge tone-${entry.kindTone} clickable`}
+                          title="Open live Copilot session"
+                          onClick={() =>
+                            void openSessionInLiveChat(
+                              entry.projectId,
+                              entry.worktreeId ?? null,
+                              entry.sessionId ?? null,
+                              { from: 'helm', title: entry.title },
+                            )
+                          }
+                        >
                           <span className="fd-pulse-dot" />
-                        )}
-                        {entry.kindTone === 'merged' && <Check size={11} />}
-                        <span>{entry.kindLabel}</span>
-                      </span>
+                          <span>{entry.kindLabel}</span>
+                        </button>
+                      ) : entry.card && entry.kindTone === 'needs_you' ? (
+                        <button
+                          type="button"
+                          className={`hc-status-badge tone-${entry.kindTone} clickable`}
+                          title="Review in Flow Deck"
+                          onClick={() => openFlowCard(entry.card!.id)}
+                        >
+                          <span>{entry.kindLabel}</span>
+                        </button>
+                      ) : (
+                        <span className={`hc-status-badge tone-${entry.kindTone}`}>
+                          {(entry.kindTone === 'running' || entry.kindTone === 'revising') && (
+                            <span className="fd-pulse-dot" />
+                          )}
+                          {entry.kindTone === 'merged' && <Check size={11} />}
+                          <span>{entry.kindLabel}</span>
+                        </span>
+                      )}
                     </div>
                     <div className="hc-capsule-title">{entry.title}</div>
                     {entry.subtitle && <div className="hc-capsule-sub">{entry.subtitle}</div>}

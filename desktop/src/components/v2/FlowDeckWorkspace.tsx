@@ -131,6 +131,7 @@ export function FlowDeckWorkspace() {
   const actOnCard = useV2Store((s) => s.actOnCard)
   const replyToCard = useV2Store((s) => s.replyToCard)
   const openLiveChatForCard = useV2Store((s) => s.openLiveChatForCard)
+  const openSessionInLiveChat = useV2Store((s) => s.openSessionInLiveChat)
   const answerForkCard = useV2Store((s) => s.answerForkCard)
   const putAsideCard = useV2Store((s) => s.putAsideCard)
   const saveCardPins = useV2Store((s) => s.saveCardPins)
@@ -390,7 +391,24 @@ export function FlowDeckWorkspace() {
             ) : (
               <>
                 {revisingCards.slice(0, 4).map((c) => (
-                  <div key={`rev-${c.id}`} className="fd-bg-worker-row">
+                  <button
+                    key={`rev-${c.id}`}
+                    type="button"
+                    className="fd-bg-worker-row clickable"
+                    title={c.sessionId ? 'Open live Copilot session' : 'Select card'}
+                    onClick={() => {
+                      if (c.sessionId) {
+                        void openSessionInLiveChat(
+                          c.projectId,
+                          c.worktreeId ?? null,
+                          c.sessionId,
+                          { from: 'flow', cardId: c.id, taskKey: c.taskKey, title: c.title },
+                        )
+                      } else {
+                        setSelectedId(c.id)
+                      }
+                    }}
+                  >
                     <span style={{ display: 'inline-flex', alignItems: 'center', gap: 'var(--space-1)', minWidth: 0 }}>
                       <span className="fd-pulse-dot" />
                       <span className="truncate">{c.title}</span>
@@ -398,16 +416,29 @@ export function FlowDeckWorkspace() {
                     <span className="lg-tabular">
                       {c.kind === 'decision_fork' ? 'resuming' : 'revising'}
                     </span>
-                  </div>
+                  </button>
                 ))}
                 {runningRuns.slice(0, Math.max(0, 4 - revisingCards.length)).map((r) => (
-                  <div key={r.id} className="fd-bg-worker-row">
+                  <button
+                    key={r.id}
+                    type="button"
+                    className="fd-bg-worker-row clickable"
+                    title="Open live Copilot session"
+                    onClick={() =>
+                      void openSessionInLiveChat(
+                        r.project_id,
+                        r.worktree_id ?? null,
+                        r.session_id ?? null,
+                        { from: 'flow', title: r.goal },
+                      )
+                    }
+                  >
                     <span style={{ display: 'inline-flex', alignItems: 'center', gap: 'var(--space-1)', minWidth: 0 }}>
                       <span className="fd-pulse-dot" />
                       <span className="truncate">{r.goal}</span>
                     </span>
                     <span className="lg-tabular">live</span>
-                  </div>
+                  </button>
                 ))}
               </>
             )}

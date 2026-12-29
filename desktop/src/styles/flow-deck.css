@@ -2200,6 +2200,35 @@
   color: var(--status-success);
 }
 
+button.hc-status-badge.clickable {
+  cursor: pointer;
+  transition: background var(--motion-hover), border-color var(--motion-hover), transform var(--motion-press);
+}
+
+button.hc-status-badge.clickable:hover {
+  background: var(--pill-hover-bg);
+}
+
+button.hc-status-badge.clickable:active {
+  transform: scale(0.985);
+}
+
+button.fd-bg-worker-row.clickable {
+  width: 100%;
+  border: none;
+  background: transparent;
+  padding: var(--space-1);
+  border-radius: var(--radius-xs);
+  text-align: left;
+  cursor: pointer;
+  transition: background var(--motion-hover), color var(--motion-hover);
+}
+
+button.fd-bg-worker-row.clickable:hover {
+  background: var(--pill-hover-bg);
+  color: var(--foreground);
+}
+
 .hc-capsule-title {
   font-size: var(--text-sm);
   font-weight: 600;
