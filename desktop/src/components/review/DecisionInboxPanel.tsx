@@ -15,7 +15,6 @@ import { workItemEscapeHatch } from '../../rpc'
 import { useAcpModalStore } from '../../stores/acpModalStore'
 import { useAmbientStore } from '../../stores/ambientStore'
 import { useLayoutStore } from '../../stores/layoutStore'
-import { SanguoSealApproveIcon } from '../workbench/SanguoArt'
 import { useReviewInboxStore } from '../../stores/reviewInboxStore'
 import type {
   ReviewDecision,
@@ -97,7 +96,7 @@ export function DecisionInboxPanel() {
   const [saveAsGolden, setSaveAsGolden] = useState(false)
 
   const activeSummary = gates.find((g) => g.id === activeGateId) ?? null
-  const isInboxActive = activeWorkspace === 'triage' && triageTab === 'gates'
+  const isInboxActive = activeWorkspace === 'flow' && triageTab === 'gates'
   const hasModalOpen = commandPaletteOpen || settingsOpen || handoffModalOpen || promptQueueLen > 0
 
   useEffect(() => {
@@ -631,12 +630,8 @@ export function DecisionInboxPanel() {
                               : 'Approve (A)'
                         }
                       >
-                        {theme === 'sanguo' ? (
-                          <SanguoSealApproveIcon size={13} />
-                        ) : (
-                          <Check size={13} />
-                        )}
-                        {theme === 'sanguo' ? '准奏 · Approve' : 'Approve'}
+                        <Check size={13} />
+                        Approve
                       </button>
                       <button
                         type="button"

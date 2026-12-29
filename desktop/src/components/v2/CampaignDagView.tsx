@@ -144,7 +144,7 @@ export function CampaignDagView({ onShowCards }: Props) {
             className="v2-btn v2-btn-sm"
             onClick={() => {
               setDispatchMode('campaign_pilot')
-              setActiveWorkspace('home')
+              setActiveWorkspace('flow')
             }}
           >
             <Plus size={12} />
@@ -197,7 +197,7 @@ export function CampaignDagView({ onShowCards }: Props) {
             className="v2-btn v2-btn-primary v2-btn-sm"
             onClick={() => {
               setDispatchMode('campaign_pilot')
-              setActiveWorkspace('home')
+              setActiveWorkspace('flow')
             }}
           >
             <Plus size={12} />

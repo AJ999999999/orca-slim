@@ -70,11 +70,9 @@ export function useExperiencePulse(
   const queue: PulseQueueEntry[] = useMemo(() => {
     if (!pulse) return []
     const items: PulseQueueEntry[] = []
+    // v2.2: Silence noise — surface ONLY Approve to Soul & Graduate to Rule binary interrupts.
     for (const c of pulse.pending_candidates) {
-      items.push({ type: 'candidate', item: c })
-    }
-    for (const s of pulse.pending_skills) {
-      items.push({ type: 'skill', item: s })
+      if (c.is_soul_candidate) items.push({ type: 'candidate', item: c })
     }
     for (const g of pulse.graduation_candidates ?? []) {
       items.push({ type: 'graduate', item: g })
@@ -355,9 +353,6 @@ export function ExperiencePulseBar({ controller }: BarProps) {
     statusNotice,
     nextItem,
     approveSoul,
-    pinMemory,
-    dismissMemory,
-    activateSkill,
     graduateRule,
   } = controller
 
@@ -403,18 +398,7 @@ export function ExperiencePulseBar({ controller }: BarProps) {
             </div>
 
             <div className="acp-pulse-actions">
-              {currentEntry.type === 'skill' ? (
-                <button
-                  type="button"
-                  className="acp-btn acp-btn-xs"
-                  disabled={busyAction}
-                  onClick={() => void activateSkill(currentEntry.item)}
-                  title="Write SKILL.md to ~/.copilot/skills/ and activate for both Chat and CLI"
-                >
-                  <Check size={11} />
-                  <span>Activate to Copilot</span>
-                </button>
-              ) : currentEntry.type === 'graduate' ? (
+              {currentEntry.type === 'graduate' ? (
                 <button
                   type="button"
                   className="acp-btn acp-btn-xs"
@@ -425,67 +409,18 @@ export function ExperiencePulseBar({ controller }: BarProps) {
                   <Check size={11} />
                   <span>Graduate to Rule</span>
                 </button>
-              ) : currentEntry.item.is_soul_candidate ? (
-                <>
-                  <button
-                    type="button"
-                    className="acp-btn acp-btn-xs"
-                    disabled={busyAction}
-                    onClick={() => void approveSoul(currentEntry.item)}
-                    title="Approve into ~/.copilot/copilot-instructions.md (bounded orca-soul block)"
-                  >
-                    <Pin size={11} />
-                    <span>Approve to Soul</span>
-                  </button>
-                  <button
-                    type="button"
-                    className="acp-btn acp-btn-ghost acp-btn-xs"
-                    disabled={busyAction}
-                    onClick={() => void pinMemory(currentEntry.item, 'advisory')}
-                  >
-                    <span>Advisory</span>
-                  </button>
-                  <button
-                    type="button"
-                    className="acp-btn acp-btn-ghost acp-btn-xs"
-                    disabled={busyAction}
-                    onClick={() => void dismissMemory(currentEntry.item)}
-                  >
-                    <span>Dismiss</span>
-                  </button>
-                </>
-              ) : (
-                <>
-                  <button
-                    type="button"
-                    className="acp-btn acp-btn-xs"
-                    disabled={busyAction}
-                    onClick={() => void pinMemory(currentEntry.item, 'trusted_kernel')}
-                    title="Pin into SessionStable invariants"
-                  >
-                    <Pin size={11} />
-                    <span>Pin</span>
-                  </button>
-                  <button
-                    type="button"
-                    className="acp-btn acp-btn-ghost acp-btn-xs"
-                    disabled={busyAction}
-                    onClick={() => void pinMemory(currentEntry.item, 'advisory')}
-                    title="Activate as TurnDelta advisory memory"
-                  >
-                    <Check size={11} />
-                    <span>Keep</span>
-                  </button>
-                  <button
-                    type="button"
-                    className="acp-btn acp-btn-ghost acp-btn-xs"
-                    disabled={busyAction}
-                    onClick={() => void dismissMemory(currentEntry.item)}
-                  >
-                    <span>Dismiss</span>
-                  </button>
-                </>
-              )}
+              ) : currentEntry.type === 'candidate' ? (
+                <button
+                  type="button"
+                  className="acp-btn acp-btn-xs"
+                  disabled={busyAction}
+                  onClick={() => void approveSoul(currentEntry.item)}
+                  title="Approve into ~/.copilot/copilot-instructions.md (bounded orca-soul block)"
+                >
+                  <Pin size={11} />
+                  <span>Approve to Soul</span>
+                </button>
+              ) : null}
 
               {queue.length > 1 && (
                 <button

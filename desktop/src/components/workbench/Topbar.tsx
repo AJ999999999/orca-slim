@@ -2,24 +2,28 @@ import { useState } from 'react'
 import { useShallow } from 'zustand/react/shallow'
 import {
   ChevronDown,
+  Compass,
   FileCode2,
   FolderGit2,
   FolderOpen,
   FolderPlus,
   GitBranch,
   GitCompare,
+  Layers,
+  Moon,
+  Network,
   PanelLeft,
-  Search,
+  Settings,
+  Sun,
   TerminalSquare,
   Users,
 } from 'lucide-react'
 import { useLayoutStore } from '../../stores/layoutStore'
+import { useV2Store } from '../../stores/v2Store'
 import { useWorkspaceStore } from '../../stores/workspaceStore'
 import { Popover } from '../ui/Popover'
-import { SANGUO_ASSETS } from './sanguoAssets'
 import {
   loadBotHomeChatPanel,
-  loadCommandPalette,
   loadDiffPanel,
   loadFileEditorPanel,
   loadVisibleTerminalPanel,
@@ -30,16 +34,6 @@ const isMac = typeof navigator !== 'undefined' && navigator.userAgent.includes('
 const modKey = isMac ? '⌘' : 'Ctrl+'
 const shiftKey = isMac ? '⇧' : 'Shift+'
 
-const WORKSPACE_LABELS: Record<string, string> = {
-  home: 'Launch Home',
-  mailbox: 'Email Mailbox',
-  bots: 'Bot Studio',
-  build: 'Live Chat',
-  triage: 'Triage',
-  fleet: 'Fleet',
-  memory: 'Memory',
-}
-
 export function Topbar() {
   const activeWorkspace = useLayoutStore((s) => s.activeWorkspace)
   const theme = useLayoutStore((s) => s.theme)
@@ -47,14 +41,22 @@ export function Topbar() {
   const buildInspectorOpen = useLayoutStore((s) => s.buildInspectorOpen)
   const buildInspectorTab = useLayoutStore((s) => s.buildInspectorTab)
   const terminalDockOpen = useLayoutStore((s) => s.terminalDockOpen)
+  const dagDrawerOpen = useLayoutStore((s) => s.dagDrawerOpen)
   const bridgeStatus = useLayoutStore((s) => s.bridgeStatus)
   const setActiveWorkspace = useLayoutStore((s) => s.setActiveWorkspace)
-  const toggleSanguoTheme = useLayoutStore((s) => s.toggleSanguoTheme)
+  const toggleTheme = useLayoutStore((s) => s.toggleTheme)
   const toggleSidebar = useLayoutStore((s) => s.toggleSidebar)
   const toggleBuildInspector = useLayoutStore((s) => s.toggleBuildInspector)
-  const openBuildInspector = useLayoutStore((s) => s.openBuildInspector)
   const toggleTerminalDock = useLayoutStore((s) => s.toggleTerminalDock)
-  const setCommandPaletteOpen = useLayoutStore((s) => s.setCommandPaletteOpen)
+  const toggleDagDrawer = useLayoutStore((s) => s.toggleDagDrawer)
+  const openSettings = useLayoutStore((s) => s.openSettings)
+
+  const cards = useV2Store((s) => s.cards)
+  const needsYouCount = cards.filter((c) => {
+    const fcStatus = c.flow_card?.status
+    if (fcStatus) return fcStatus === 'needs_you' || fcStatus === 'revising'
+    return c.status === 'inbox'
+  }).length
 
   const {
     health,
@@ -113,34 +115,16 @@ export function Topbar() {
           </button>
         )}
 
-        <div className="brand-mark-group">
-          <button
-            type="button"
-            className={`brand-icon-btn ${theme === 'sanguo' ? 'sanguo-active' : ''}`}
-            onClick={toggleSanguoTheme}
-            title={theme === 'sanguo' ? 'Orca Slim · 三国军机处' : 'Orca Slim'}
-            aria-label="Orca Slim app icon"
-            data-testid="brand-app-icon"
-          >
-            <img src={SANGUO_ASSETS.appIcon} alt="" className="brand-app-icon" />
-          </button>
-          <button
-            type="button"
-            className="brand-mark-btn"
-            onClick={() => setActiveWorkspace('build')}
-            title="Orca Slim — Build Workspace"
-          >
-            <span>Orca</span>
-            {theme === 'sanguo' && <span className="sanguo-crest-pill">军机处</span>}
-          </button>
-        </div>
-
-        {activeWorkspace !== 'build' && (
-          <span className="topbar-crumb">
-            <span className="topbar-crumb-sep">/</span>
-            <span className="topbar-project">{WORKSPACE_LABELS[activeWorkspace]}</span>
-          </span>
-        )}
+        <button
+          type="button"
+          className="brand-mark-btn"
+          onClick={() => setActiveWorkspace('flow')}
+          title="Orca Slim — Flow Deck"
+          aria-label="Orca Slim Flow Deck"
+        >
+          <Compass size={16} style={{ color: 'var(--lg-accent-blue)' }} />
+          <span>Orca</span>
+        </button>
 
         <div className="topbar-switcher-wrap">
           <button
@@ -160,7 +144,7 @@ export function Topbar() {
                 )}
               </>
             ) : (
-              <span className="muted-text">Open project…</span>
+              <span className="muted-text">Projects…</span>
             )}
             <ChevronDown size={11} className="muted-icon" />
           </button>
@@ -176,17 +160,6 @@ export function Topbar() {
             <FolderPlus size={13} />
             <span className="topbar-add-project-label">Add Project</span>
           </button>
-
-          {activeWorkspace === 'build' && dirtyCount > 0 && (
-            <button
-              type="button"
-              className="badge badge-amber mono topbar-dirty-btn"
-              title={`${dirtyCount} uncommitted changes — open Diff`}
-              onClick={() => openBuildInspector('diff')}
-            >
-              {dirtyCount}
-            </button>
-          )}
 
           <Popover
             open={switcherOpen}
@@ -265,18 +238,45 @@ export function Topbar() {
         </div>
       </div>
 
-      <div className="topbar-center">
-        <button
-          type="button"
-          className="palette-trigger"
-          onMouseEnter={() => prefetchChunk('palette', loadCommandPalette)}
-          onClick={() => setCommandPaletteOpen(true)}
-          title={`Command Palette (${modKey}K)`}
-        >
-          <Search size={12} />
-          <span>Search or run command…</span>
-          <kbd className="kbd">{isMac ? '⌘K' : 'Ctrl+K'}</kbd>
-        </button>
+      <div className="topbar-center topbar-center-switcher">
+        <div className="lg-glass-capsule" role="tablist" aria-label="Workspace mode">
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeWorkspace === 'flow'}
+            className={`lg-switch-btn ${activeWorkspace === 'flow' ? 'active' : ''}`}
+            onClick={() => setActiveWorkspace('flow')}
+            title={`Flow Deck (${modKey}1)`}
+          >
+            <Layers size={12} />
+            <span>Flow Deck</span>
+            {needsYouCount > 0 && <span className="lg-switch-count lg-tabular">{needsYouCount}</span>}
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeWorkspace === 'build'}
+            className={`lg-switch-btn ${activeWorkspace === 'build' ? 'active' : ''}`}
+            onClick={() => setActiveWorkspace('build')}
+            title={`Focus Workbench (${modKey}2)`}
+          >
+            <TerminalSquare size={12} />
+            <span>Focus Workbench</span>
+          </button>
+        </div>
+
+        <div className="lg-glass-capsule">
+          <button
+            type="button"
+            className={`lg-switch-btn ${dagDrawerOpen ? 'active' : ''}`}
+            onClick={toggleDagDrawer}
+            title="Inspect Campaign Live DAG Drawer"
+            data-testid="topbar-dag-btn"
+          >
+            <Network size={12} />
+            <span className="topbar-status-label">Inspect DAG</span>
+          </button>
+        </div>
       </div>
 
       <div className="topbar-right">
@@ -330,14 +330,38 @@ export function Topbar() {
           className={`bridge-pill bridge-${statusTone}`}
           title={
             health
-              ? `Daemon connected · v${health.version} · PID ${health.pid} · ${health.endpoint}`
-              : `Daemon: ${bridgeStatus}`
+              ? `Copilot 1.0.129 · Daemon v${health.version} · PID ${health.pid} · ${health.endpoint}`
+              : `Copilot 1.0.129 · Daemon: ${bridgeStatus}`
           }
           aria-label={`Daemon ${bridgeStatus}`}
         >
           <span className="bridge-dot" />
-          {statusTone !== 'connected' && <span className="mono">{bridgeStatus}</span>}
+          <span className="mono topbar-status-label lg-tabular">
+            {statusTone === 'connected' ? 'Copilot 1.0.129' : bridgeStatus}
+          </span>
         </div>
+
+        <button
+          type="button"
+          className="icon-btn"
+          onClick={toggleTheme}
+          title={theme === 'dark' ? 'Switch to Light theme' : 'Switch to Dark theme'}
+          aria-label="Toggle theme"
+          data-testid="topbar-theme-btn"
+        >
+          {theme === 'dark' ? <Sun size={14} /> : <Moon size={14} />}
+        </button>
+
+        <button
+          type="button"
+          className="icon-btn"
+          onClick={() => openSettings('project')}
+          title={`Settings & Copilot Sessions (${modKey},)`}
+          aria-label="Open settings"
+          data-testid="topbar-settings-btn"
+        >
+          <Settings size={14} />
+        </button>
       </div>
     </header>
   )

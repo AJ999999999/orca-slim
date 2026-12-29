@@ -18,6 +18,8 @@ import { useLayoutStore } from './layoutStore'
 import { useSessionStore } from './sessionStore'
 import { useWorkspaceStore } from './workspaceStore'
 import type {
+  FlowCard,
+  PinnedAnnotation,
   V2BotManifest,
   V2CardRecord,
   V2CardSummary,
@@ -105,6 +107,10 @@ function mapDaemonCard(raw: Record<string, unknown>): V2CardRecord | null {
       checked_obligations: Array.isArray(payloadRaw?.checked_obligations)
         ? payloadRaw.checked_obligations.filter((x: unknown): x is number => typeof x === 'number')
         : [],
+      flow_card:
+        payloadRaw?.flow_card && typeof payloadRaw.flow_card === 'object'
+          ? (payloadRaw.flow_card as FlowCard)
+          : undefined,
       mailbox_folder: (String(raw.mailbox_folder ?? 'inbox') as V2CardRecord['mailbox_folder']),
       card_type: String(raw.card_type ?? 'review_verdict') as V2CardRecord['card_type'],
       severity: String(raw.severity ?? 'gray') as V2CardRecord['severity'],
@@ -156,115 +162,100 @@ function makeHandoff(ws: string, goal: string, done: string[], prog: string[], b
   }
 }
 
-// Seeded dev/fixture data (never real user data) so standalone browser preview & visual-check render cleanly.
+// Seeded dev/fixture data (never real user data) covering all 6 Flow Card templates for standalone preview & visual-check.
 const SEED_CARDS: V2CardRecord[] = [
   {
     id: 'card-pilot-login',
     campaign_id: 'camp-blazor',
     project_id: 'portal-web',
+    project_name: 'portal-web',
     run_id: 'run-p1',
     mailbox_folder: 'inbox',
     card_type: 'pilot_review',
     severity: 'blue',
-    title: 'Pilot #1 — Login.vue migrated to Blazor component',
+    title: 'Migrate Login.vue to Blazor with SSO parity',
     summary: {
       mailbox_folder: 'inbox',
       card_type: 'pilot_review',
       severity: 'blue',
       header: {
-        title: 'Pilot #1 — Login.vue migrated to Blazor component',
-        breadcrumb: 'Campaign: Blazor > Portal > Run #1 (Sonnet)',
-        executor_model: 'claude-sonnet-4.5',
-        reviewer_model: 'auto-orthogonal',
+        title: 'Migrate Login.vue to Blazor with SSO parity',
+        breadcrumb: 'portal-web > Helm > direct',
+        executor_model: 'deepseek-v4.1',
+        reviewer_model: 'minimax-m4',
         difficulty: 'medium',
       },
       ten_second_box: {
-        done: 'Migrated Login.vue to Login.razor with state parity & SSO redirect intact.',
+        done: 'Converted Login.vue to Login.razor with AuthService injection and /auth/callback cookie parity intact.',
         proof: 'dotnet test 14/14 green [fails-on-base ok] · Orthogonal Review: HOLDS',
-        unproven: ['none'],
-        silent_decisions: ['Kept legacy cookie path /auth/callback for rolling deploys'],
+        unproven: ['Multi-tab SSO timeout edge case'],
+        silent_decisions: ['Kept legacy /auth/callback cookie path for rolling deploys'],
       },
-      gates: {
-        kripke: 'true',
-        danger_flags: [],
-        unchecked_paths: [],
-        can_quick_approve: true,
-      },
+      gates: { kripke: 'true', danger_flags: [], unchecked_paths: [], can_quick_approve: true },
       compressed_milestones: [
         { phase: 'explore', label: 'Explored 38 read calls across 12 files', raw_tool_count: 38, status: 'ok' },
-        { phase: 'edit', label: 'Edited 3 files (+142 / -38)', raw_tool_count: 3, status: 'ok' },
-        { phase: 'verify', label: 'dotnet test 14/14 green [fails-on-base ok]', raw_tool_count: 2, status: 'ok' },
-        { phase: 'stage', label: 'Cross-family review (gpt-5-codex): HOLDS', raw_tool_count: 1, status: 'ok' },
+        { phase: 'edit', label: 'Edited 2 files (+142 / -38)', raw_tool_count: 2, status: 'ok' },
+        { phase: 'verify', label: 'dotnet test 14/14 green', raw_tool_count: 2, status: 'ok' },
       ],
-      attachments: {
-        review_html_path: null,
-        diff_ref: 'main...orca/pilot-login',
-        tournament_gems: [],
-        second_opinion: {
-          reviewer_model: 'auto-orthogonal',
-          reviewer_family: 'orthogonal',
-          verdict: 'holds',
-          note: 'Redirect URI validation and error boundaries match base behavior.',
-          requested_at: '2026-12-27T10:20:00Z',
-        },
-      },
-      actions: ['approve', 'approve_as_precedent', 'reject', 'ask_second_model', 'remind_later'],
+      attachments: { review_html_path: null, diff_ref: 'main...helm/run-p1', tournament_gems: [], second_opinion: null },
+      actions: ['approve', 'reject', 'remind_later'],
     },
-    diff_preview: `--- a/src/pages/Login.vue\n+++ b/src/pages/Login.razor\n@@ -1,6 +1,8 @@\n+@page "/login"\n+@inject AuthService Auth\n <div class="login-card">\n-  <button @click="signIn">Sign in</button>\n+  <button @onclick="SignInAsync">Sign in</button>\n </div>`,
+    diff_preview: `--- a/src/pages/Login.vue\n+++ b/src/pages/Login.razor\n+@page "/login"\n+@inject AuthService Auth\n+  <button @onclick="SignInAsync">Sign in</button>`,
     isolated_worktree: true,
     task_branch: 'helm/run-p1',
     base_branch: 'main',
     checked_obligations: [],
     archetype: 'merge',
-    changed_file_stats: [
-      { path: 'src/pages/Login.razor', added: 118, removed: 30 },
-      { path: 'src/services/AuthService.cs', added: 24, removed: 8 },
-    ],
-    story: {
-      why: 'Migrates the legacy Vue login screen to Blazor with session cookie and SSO redirect parity intact.',
-      what_changed: [
-        'Converted Login.vue template and click handlers to Login.razor with injected AuthService',
-        'Preserved legacy /auth/callback cookie path for zero-downtime rolling deploys',
-        'Verified 14/14 LoginTests pass with fails-on-base red confirmed',
+    flow_card: {
+      id: 'card-pilot-login',
+      taskKey: 'WEB-142',
+      projectId: 'portal-web',
+      projectName: 'portal-web',
+      branch: 'helm/run-p1',
+      isolatedWorktree: true,
+      kind: 'merge_lite',
+      priority: 'normal',
+      status: 'needs_you',
+      title: 'Migrate Login.vue to Blazor with SSO parity',
+      subtitle: 'portal-web · helm/run-p1 → main · DeepSeek V4.1 → MiniMax M4',
+      createdAt: Date.parse('2026-12-27T10:15:00Z'),
+      capsule: {
+        kind: 'merge_lite',
+        impact: 'Replaces Login.vue with Login.razor while keeping legacy /auth/callback SSO cookies and redirect validation intact.',
+        silent_decision: 'Preserved legacy /auth/callback cookie path so rolling deploys stay zero-downtime.',
+        unchecked: 'Multi-tab SSO idle timeout boundary under 100k concurrent sessions.',
+        after_merge: 'Confirm UAT SSO redirect URI allowlist before queuing batch #2–#10.',
+      },
+      obligations: [
+        { id: 'obl-1', text: 'Confirm UAT SSO redirect URI allowlist', checked: false },
       ],
-      not_checked: ['Multi-tab SSO timeout edge case', '100k-row PROD load test'],
-      obligations: ['Confirm SSO callback URL allowlist in UAT before merging batch #2–#10'],
+      pinnedAnnotations: [],
+      thread: [],
+      hydrated: {
+        touchedFiles: [
+          { path: 'src/pages/Login.razor', added: 118, removed: 30 },
+          { path: 'src/services/AuthService.cs', added: 24, removed: 8 },
+        ],
+        diffPeek: '+@page "/login"\n+@inject AuthService Auth\n-  <button @click="signIn">Sign in</button>\n+  <button @onclick="SignInAsync">Sign in</button>',
+        proofPills: [
+          { label: 'dotnet test 14/14', status: 'passed', rawOutput: 'Passed! Failed: 0, Passed: 14 (1.8s)' },
+          { label: 'fails-on-base red', status: 'passed' },
+          { label: 'critic: HOLDS', status: 'passed' },
+          { label: 'PROD load test', status: 'not_verified' },
+        ],
+        riskRadar: {
+          level: 'low',
+          score: 28,
+          axes: [
+            { axis: 'Blast Radius', score: 25, reason: '2 files in login path' },
+            { axis: 'Auth/Security', score: 55, reason: 'Touches SSO cookie path' },
+            { axis: 'Rollback', score: 15, reason: 'Single git revert' },
+          ],
+        },
+        telemetry: { workSec: 32, checksSec: 14, reviewSec: 9, credits: 0.14, criticBadge: 'MiniMax M4: HOLDS' },
+      },
     },
-    verification_rows: [
-      {
-        command: 'dotnet test --filter LoginTests',
-        label: '.NET Tests',
-        passed: true,
-        summary: '14/14 passed (fails-on-base red verified)',
-        output_excerpt: 'Passed! - Failed: 0, Passed: 14, Skipped: 0, Total: 14, Duration: 1.8 s',
-      },
-      {
-        command: 'npm --prefix portal-web run build',
-        label: 'Frontend Build',
-        passed: true,
-        summary: 'built in 4.2s',
-        output_excerpt: 'vite build complete: 0 warnings, 0 errors.',
-      },
-    ],
-    risk_profile: [
-      { id: 'blast_radius', label: 'Blast radius', rating: 'low', reason: 'Scoped to 2 files (180 lines changed).' },
-      { id: 'behavior', label: 'Behavior', rating: 'medium', reason: 'Updates login redirect handler.' },
-      { id: 'undo', label: 'Undo', rating: 'low', reason: 'Cleanly reversible with a single git revert.' },
-      { id: 'evidence', label: 'Evidence', rating: 'low', reason: '2 checks passed with fails-on-base red verified.' },
-      { id: 'sensitivity', label: 'Sensitivity', rating: 'high', reason: 'Touches auth/login flow and session cookies.' },
-      { id: 'novelty', label: 'Novelty', rating: 'low', reason: 'Pilot #1 pattern matching Blazor template guidelines.' },
-      { id: 'dependencies', label: 'Dependencies', rating: 'low', reason: 'No new external dependencies introduced.' },
-    ],
-    time_breakdown: { working_sec: 32, checks_sec: 14, waiting_sec: 2, total_sec: 48 },
-    living_handoff: makeHandoff(
-      'ws:camp-blazor:p1',
-      'Migrate 10 legacy Vue pages to Blazor starting with Pilot #1',
-      ['Mapped auth callback contract', 'Migrated Login.razor', 'Verified 14/14 unit tests'],
-      ['Awaiting precedent approval [P]'],
-      [],
-      'Approve precedent to auto-run pages #2-#10',
-      4,
-    ),
+    living_handoff: makeHandoff('ws:camp-blazor:p1', 'Migrate Login.vue to Blazor', ['Migrated Login.razor', 'Verified 14/14 tests'], [], [], 'Merge to main', 3),
     replies: [],
     is_read: false,
     is_flagged: true,
@@ -274,60 +265,115 @@ const SEED_CARDS: V2CardRecord[] = [
     updated_at: '2026-12-27T10:20:00Z',
   },
   {
-    id: 'card-ungrounded-guard',
-    campaign_id: 'camp-blazor',
-    project_id: 'portal-web',
-    run_id: 'run-w2',
+    id: 'card-fork-retry',
+    campaign_id: null,
+    project_id: 'orca-slim',
+    project_name: 'orca-slim',
+    run_id: 'run-fork-1',
     mailbox_folder: 'inbox',
     card_type: 'guard_ask',
-    severity: 'red',
-    title: 'Guard Lock — Assertion count dropped in AuthMiddleware test',
+    severity: 'yellow',
+    title: 'Choose pipe reconnect backoff strategy on Windows EPIPE',
     summary: {
       mailbox_folder: 'inbox',
       card_type: 'guard_ask',
-      severity: 'red',
+      severity: 'yellow',
       header: {
-        title: 'Guard Lock — Assertion count dropped in AuthMiddleware test',
-        breadcrumb: 'Campaign: Blazor > API > Run #W2',
-        executor_model: 'claude-sonnet-4.5',
-        reviewer_model: 'gpt-5-codex',
-        difficulty: 'difficult',
+        title: 'Choose pipe reconnect backoff strategy on Windows EPIPE',
+        breadcrumb: 'orca-slim > Helm > decision_fork',
+        executor_model: 'deepseek-v4.1',
+        reviewer_model: 'minimax-m4',
+        difficulty: 'medium',
       },
       ten_second_box: {
-        done: 'Blocked before merge by Matzinger differential detector.',
-        proof: '1 assertion removed in tests/auth_middleware.spec.ts; [A] physically locked.',
-        unproven: ['SSO timeout boundary untested', 'Missing negative claim assertion'],
-        silent_decisions: ['Paused W5 downstream node to prevent wasted credits'],
+        done: 'Paused before editing reconnect loop; 3 strategies framed with exact trade-offs.',
+        proof: 'Anchored at crates/orca-acp/src/transport.rs:214',
+        unproven: ['Waiting on human architectural call'],
+        silent_decisions: [],
       },
-      gates: {
-        kripke: 'ungrounded',
-        danger_flags: ['assertion_count_dropped: -1'],
-        unchecked_paths: ['src/middleware/auth.ts'],
-        can_quick_approve: false,
-      },
+      gates: { kripke: 'true', danger_flags: [], unchecked_paths: [], can_quick_approve: true },
       compressed_milestones: [
-        { phase: 'explore', label: 'Explored 64 read calls across 19 files', raw_tool_count: 64, status: 'ok' },
-        { phase: 'edit', label: 'Edited 2 files (+45 / -22)', raw_tool_count: 2, status: 'ok' },
-        { phase: 'guard', label: 'Guard [matzinger]: assertion_count_dropped: -1', raw_tool_count: 1, status: 'blocked' },
+        { phase: 'explore', label: 'Located 3 reconnect callers', raw_tool_count: 14, status: 'ok' },
       ],
-      attachments: {
-        review_html_path: null,
-        diff_ref: 'main...orca/w2-auth',
-        tournament_gems: [],
-        second_opinion: null,
-      },
-      actions: ['reject', 'ask_second_model', 'remind_later'],
+      attachments: { review_html_path: null, diff_ref: null, tournament_gems: [], second_opinion: null },
+      actions: ['approve', 'reject'],
     },
-    diff_preview: `--- a/tests/auth_middleware.spec.ts\n+++ b/tests/auth_middleware.spec.ts\n@@ -12,4 +12,3 @@\n-  expect(res.headers['x-sso-state']).toBe('valid')\n   expect(res.status).toBe(200)`,
-    living_handoff: makeHandoff(
-      'ws:camp-blazor:w2',
-      'Upgrade AuthMiddleware token refresh',
-      ['Refactored refresh path'],
-      ['Blocked by Matzinger gate'],
-      ['Assertion removed without waiver'],
-      'Restore assertion or press [2] for cross-family review',
-      2,
-    ),
+    diff_preview: '',
+    isolated_worktree: true,
+    task_branch: 'helm/run-fork-1',
+    base_branch: 'main',
+    archetype: 'decision',
+    flow_card: {
+      id: 'card-fork-retry',
+      taskKey: 'ORCA-209',
+      projectId: 'orca-slim',
+      projectName: 'orca-slim',
+      branch: 'helm/run-fork-1',
+      isolatedWorktree: true,
+      kind: 'decision_fork',
+      priority: 'urgent',
+      status: 'needs_you',
+      title: 'Choose pipe reconnect backoff strategy on Windows EPIPE',
+      subtitle: 'orca-slim · Suspended turn ready to resume · 0s cold start',
+      createdAt: Date.parse('2026-12-27T10:12:00Z'),
+      capsule: {
+        kind: 'decision_fork',
+        anchor: 'crates/orca-acp/src/transport.rs:214',
+        discovery: 'Two concurrent reconnect loops hit ERROR_PIPE_BUSY under burst load when daemon restarts on Windows.',
+        options: [
+          {
+            title: 'Jittered exponential + mutex',
+            recommended: true,
+            gets: 'Eliminates thundering herd with deterministic cap (2s max).',
+            trade_off: 'Adds ~80ms median reconnect latency on transient blips.',
+            risk: 'low',
+            scope: '1-crate',
+            reversible: 'yes',
+          },
+          {
+            title: 'Fixed 250ms retry loop',
+            gets: 'Minimal code delta (12 lines) and predictable timing.',
+            trade_off: 'Still collides if >4 tabs reconnect simultaneously.',
+            risk: 'med',
+            scope: '1-file',
+            reversible: 'yes',
+          },
+          {
+            title: 'Defer to OS wait-named-pipe',
+            gets: 'Zero polling CPU while daemon restarts.',
+            trade_off: 'Windows-only FFI; diverges from Unix socket path.',
+            risk: 'high',
+            scope: '2-crates',
+            reversible: 'partial',
+          },
+        ],
+      },
+      obligations: [],
+      pinnedAnnotations: [],
+      thread: [],
+      hydrated: {
+        codeAnchorSnippet: {
+          path: 'crates/orca-acp/src/transport.rs',
+          startLine: 211,
+          highlightLine: 214,
+          lines: [
+            'let mut attempts = 0u32;',
+            'loop {',
+            '    match connect_named_pipe(&path).await {',
+            '        Err(e) if is_pipe_busy(&e) && attempts < 8 => {',
+            '            attempts += 1;',
+            '            tokio::time::sleep(backoff_ms(attempts)).await;',
+            '        }',
+          ],
+        },
+        proofPills: [
+          { label: 'Suspended Session Live', status: 'passed' },
+          { label: 'cargo check', status: 'passed' },
+        ],
+        telemetry: { workSec: 18, checksSec: 6, reviewSec: 0, credits: 0.05 },
+      },
+    },
+    living_handoff: makeHandoff('ws:fork', 'Resolve EPIPE retry loop', ['Identified burst contention'], ['Waiting on fork choice'], [], 'Answer fork', 1),
     replies: [],
     is_read: false,
     is_flagged: false,
@@ -337,238 +383,329 @@ const SEED_CARDS: V2CardRecord[] = [
     updated_at: '2026-12-27T10:12:00Z',
   },
   {
-    id: 'card-tournament-1',
+    id: 'card-bench-startup',
     campaign_id: null,
     project_id: 'orca-slim',
-    run_id: 'run-t1',
+    project_name: 'orca-slim',
+    run_id: 'run-bench-1',
     mailbox_folder: 'inbox',
-    card_type: 'tournament',
-    severity: 'purple',
-    title: '3-Way Tournament — Streaming JSONL parser winner ready',
+    card_type: 'review_verdict',
+    severity: 'green',
+    title: 'Perf: Lazy DAG drawer trims cold Flow Deck TTI by 38%',
     summary: {
       mailbox_folder: 'inbox',
-      card_type: 'tournament',
-      severity: 'purple',
-      header: {
-        title: '3-Way Tournament — Streaming JSONL parser winner ready',
-        breadcrumb: 'orca-slim > Tournament > grp-jsonl',
-        executor_model: 'claude-sonnet-4.5',
-        reviewer_model: 'gpt-5-codex',
-        difficulty: 'medium',
-      },
-      ten_second_box: {
-        done: 'Picked claude-sonnet-4.5 over GPT-5 Codex and Gemini 2.5 Pro.',
-        proof: '4 assets harvested before discarding 2 loser worktrees (2 dead_ends pinned).',
-        unproven: ['none'],
-        silent_decisions: ['Taste: smallest zero-copy diff'],
-      },
-      gates: {
-        kripke: 'true',
-        danger_flags: [],
-        unchecked_paths: [],
-        can_quick_approve: true,
-      },
-      compressed_milestones: [
-        { phase: 'explore', label: 'Explored 112 read calls across 3 candidates', raw_tool_count: 112, status: 'ok' },
-        { phase: 'stage', label: 'Harvested taste tag, 2 dead_ends & 1 gem', raw_tool_count: 4, status: 'ok' },
-      ],
-      attachments: {
-        review_html_path: null,
-        diff_ref: 'main...orca/t-jsonl',
-        tournament_gems: ['[gpt-5-codex] Strip leading UTF-8 BOM on PowerShell-exported JSONL files.'],
-        second_opinion: null,
-      },
-      actions: ['approve', 'reject', 'ask_second_model', 'remind_later'],
-    },
-    diff_preview: `--- a/src/parser.rs\n+++ b/src/parser.rs\n@@ -4,3 +4,4 @@\n+  let line = line.trim_start_matches('\\u{feff}');`,
-    living_handoff: makeHandoff(
-      'ws:tourn:jsonl',
-      'Compare 3 models on streaming JSONL recovery',
-      ['Ran 3 isolated worktrees', 'Harvested 4 assets', 'Cleaned loser worktrees'],
-      ['Waiting human sign-off'],
-      [],
-      'Approve winner merge',
-      3,
-    ),
-    replies: [],
-    is_read: true,
-    is_flagged: false,
-    remind_at: null,
-    status: 'inbox',
-    created_at: '2026-12-27T09:50:00Z',
-    updated_at: '2026-12-27T09:55:00Z',
-  },
-  {
-    id: 'card-auto-billing',
-    campaign_id: 'camp-blazor',
-    project_id: 'portal-web',
-    run_id: 'run-p2',
-    mailbox_folder: 'auto_approved',
-    card_type: 'auto_approved_audit',
-    severity: 'green',
-    title: 'Auto-Approved — Billing.razor matched Pilot #1 precedent',
-    summary: {
-      mailbox_folder: 'auto_approved',
-      card_type: 'auto_approved_audit',
+      card_type: 'review_verdict',
       severity: 'green',
       header: {
-        title: 'Auto-Approved — Billing.razor matched Pilot #1 precedent',
-        breadcrumb: 'Campaign: Blazor > Billing > Auto-Approved',
-        executor_model: 'claude-sonnet-4.5',
-        reviewer_model: '0x-grader',
+        title: 'Perf: Lazy DAG drawer trims cold Flow Deck TTI by 38%',
+        breadcrumb: 'orca-slim > Helm > benchmark_perf',
+        executor_model: 'deepseek-v4.1',
+        reviewer_model: 'minimax-m4',
         difficulty: 'medium',
       },
       ten_second_box: {
-        done: 'All 4 precedent conditions passed; merged silently into feat/blazor.',
-        proof: 'paths ok · Kripke=true · 0 guard violations · 0x structural match',
-        unproven: ['none'],
-        silent_decisions: ['Precedent prec-blazor-01 (expires in 12d)'],
+        done: 'Moved CampaignDagView and legacy routes behind lazy drawer boundaries.',
+        proof: 'Host-owned baseline vs candidate benchmark (10 runs each).',
+        unproven: ['Cold boot on low-power ARM laptops'],
+        silent_decisions: [],
       },
       gates: { kripke: 'true', danger_flags: [], unchecked_paths: [], can_quick_approve: true },
-      compressed_milestones: [
-        { phase: 'edit', label: 'Edited 2 files (+98 / -44)', raw_tool_count: 2, status: 'ok' },
-        { phase: 'verify', label: 'dotnet test 11/11 green', raw_tool_count: 1, status: 'ok' },
-      ],
-      attachments: { review_html_path: null, diff_ref: 'main...orca/billing', tournament_gems: [], second_opinion: null },
-      actions: ['reject'],
+      compressed_milestones: [],
+      attachments: { review_html_path: null, diff_ref: 'main...helm/perf-tti', tournament_gems: [], second_opinion: null },
+      actions: ['approve', 'reject'],
     },
-    diff_preview: `--- a/src/pages/Billing.vue\n+++ b/src/pages/Billing.razor`,
+    diff_preview: '',
     isolated_worktree: true,
-    task_branch: 'helm/run-p2',
-    base_branch: 'feat/blazor',
-    resolution: {
-      status: 'merged',
-      action: 'approve',
-      at: '2026-12-27T09:10:00Z',
-      task_branch: 'helm/run-p2',
-      target_branch: 'feat/blazor',
-      commit_sha: 'a4c91f2',
-      files_merged: ['src/pages/Billing.razor'],
-      worktree_cleaned: true,
-      summary: 'Merged helm/run-p2 into feat/blazor @ a4c91f2 (1 file(s)); worktree cleaned.',
-    },
-    living_handoff: makeHandoff('ws:billing', 'Auto-run Billing page', ['Passed all 4 precedent checks'], [], [], 'Done', 2),
-    replies: [],
-    is_read: true,
-    is_flagged: false,
-    remind_at: null,
-    status: 'approved',
-    created_at: '2026-12-27T09:10:00Z',
-    updated_at: '2026-12-27T09:10:00Z',
-  },
-  {
-    id: 'card-ea-sleep',
-    campaign_id: null,
-    project_id: 'orca-slim',
-    run_id: null,
-    mailbox_folder: 'ea_maintenance',
-    card_type: 'sleep_proposal',
-    severity: 'gray',
-    title: 'Sleep Proposal — Add pipe reconnect jitter lesson (3x seen)',
-    summary: {
-      mailbox_folder: 'ea_maintenance',
-      card_type: 'sleep_proposal',
-      severity: 'gray',
-      header: {
-        title: 'Sleep Proposal — Add pipe reconnect jitter lesson (3x seen)',
-        breadcrumb: 'EA Maintenance > Sleep Proposal > pipe_jitter',
-        executor_model: '0x-included',
-        reviewer_model: null,
-        difficulty: 'easy',
+    task_branch: 'helm/perf-tti',
+    base_branch: 'main',
+    flow_card: {
+      id: 'card-bench-startup',
+      taskKey: 'ORCA-211',
+      projectId: 'orca-slim',
+      projectName: 'orca-slim',
+      branch: 'helm/perf-tti',
+      isolatedWorktree: true,
+      kind: 'benchmark_perf',
+      priority: 'normal',
+      status: 'needs_you',
+      title: 'Lazy DAG drawer trims cold Flow Deck TTI by 38%',
+      subtitle: 'Host-owned base_sha af4c530 · 10 samples · Win11 x64',
+      createdAt: Date.parse('2026-12-27T10:05:00Z'),
+      capsule: {
+        kind: 'benchmark_perf',
+        baseline_path: 'artifacts/bench/baseline.json',
+        candidate_path: 'artifacts/bench/candidate.json',
+        change_chips: ['lazy DAG chunk', '-Sanguo assets', 'single SQLite handle'],
+        unchecked: 'ARM64 cold start latency not yet sampled.',
       },
-      ten_second_box: {
-        done: 'Clustered 3 grader_miss signals into a native lessons.md candidate.',
-        proof: 'Proposal only — lessons.md untouched until you press [A].',
-        unproven: ['none'],
-        silent_decisions: ['Will append to C:\\WorkSpace\\wiki\\ledger\\lessons.md'],
+      obligations: [],
+      pinnedAnnotations: [],
+      thread: [],
+      hydrated: {
+        benchmark: {
+          baseSha: 'af4c530',
+          cliVersion: 'copilot 1.0.129',
+          samples: 10,
+          host: 'win11-x64',
+          kpis: [
+            { label: 'TTI p50', before: '412ms', after: '254ms', delta: '-38%' },
+            { label: 'JS Bundle', before: '892KB', after: '614KB', delta: '-31%' },
+            { label: 'RSS Peak', before: '186MB', after: '149MB', delta: '-20%' },
+          ],
+          bars: [
+            { label: 'Cold Paint', beforeMs: 280, afterMs: 172 },
+            { label: 'Queue Hydrate', beforeMs: 132, afterMs: 82 },
+          ],
+        },
+        proofPills: [
+          { label: 'bench verified', status: 'passed' },
+          { label: '0 regressions', status: 'passed' },
+        ],
+        telemetry: { workSec: 44, checksSec: 28, reviewSec: 8, credits: 0.16, criticBadge: 'MiniMax M4: HOLDS' },
       },
-      gates: { kripke: 'true', danger_flags: [], unchecked_paths: [], can_quick_approve: true },
-      compressed_milestones: [
-        { phase: 'stage', label: 'Applied Ebbinghaus decay (0.85x) to 14 unpinned notes', raw_tool_count: 14, status: 'ok' },
-      ],
-      attachments: { review_html_path: null, diff_ref: null, tournament_gems: [], second_opinion: null },
-      actions: ['approve', 'reject', 'remind_later'],
     },
-    diff_preview: `+ - [collab] Always add jitter on Windows Named Pipe reconnect (seen: 3; last: 2026-12-27; repos: orca-slim)`,
-    living_handoff: makeHandoff('ws:sleep', '11 PM Sleep synthesis', ['Clustered recurring friction'], ['Pending human [A]'], [], 'Approve to write lessons.md', 1),
+    living_handoff: makeHandoff('ws:bench', 'Benchmark Flow Deck TTI', ['Baseline cached', 'Candidate measured'], [], [], 'Approve & Merge', 1),
     replies: [],
     is_read: false,
     is_flagged: false,
-    remind_at: '2026-12-28T09:00:00Z',
+    remind_at: null,
     status: 'inbox',
-    created_at: '2026-12-27T07:00:00Z',
-    updated_at: '2026-12-27T07:00:00Z',
+    created_at: '2026-12-27T10:05:00Z',
+    updated_at: '2026-12-27T10:05:00Z',
   },
   {
-    id: 'card-zpd-today',
+    id: 'card-visual-topbar',
     campaign_id: null,
     project_id: 'orca-slim',
-    run_id: null,
-    mailbox_folder: 'zpd_digest',
-    card_type: 'zpd_digest',
-    severity: 'gray',
-    title: 'ZPD Daily Digest — 5 recurring verification blind spots',
+    project_name: 'orca-slim',
+    run_id: 'run-vis-1',
+    mailbox_folder: 'inbox',
+    card_type: 'review_verdict',
+    severity: 'blue',
+    title: 'Visual UI: Duoasa Liquid Glass topbar & zero glass-on-glass',
     summary: {
-      mailbox_folder: 'zpd_digest',
-      card_type: 'zpd_digest',
-      severity: 'gray',
+      mailbox_folder: 'inbox',
+      card_type: 'review_verdict',
+      severity: 'blue',
       header: {
-        title: 'ZPD Daily Digest — 5 recurring verification blind spots',
-        breadcrumb: 'ZPD Digest > Daily Synthesis',
-        executor_model: 'claude-sonnet-4.5',
-        reviewer_model: null,
+        title: 'Visual UI: Duoasa Liquid Glass topbar & zero glass-on-glass',
+        breadcrumb: 'orca-slim > Helm > visual_ui',
+        executor_model: 'deepseek-v4.1',
+        reviewer_model: 'minimax-m4',
         difficulty: 'medium',
       },
       ten_second_box: {
-        done: 'Read-only synthesis across 30 days of friction & grader_miss notes.',
-        proof: 'friction: 3, grader_miss: 1, dead_end: 1',
-        unproven: ['Read-only digest; no repo changes'],
+        done: 'Unified 38px glass switcher capsule with matte reading surfaces.',
+        proof: 'visual-check passed Desktop/Compact/Mobile in Dark & Light.',
+        unproven: ['High-contrast Windows theme'],
+        silent_decisions: [],
+      },
+      gates: { kripke: 'true', danger_flags: [], unchecked_paths: [], can_quick_approve: true },
+      compressed_milestones: [],
+      attachments: { review_html_path: null, diff_ref: 'main...helm/visual-glass', tournament_gems: [], second_opinion: null },
+      actions: ['approve', 'reject'],
+    },
+    diff_preview: '',
+    isolated_worktree: true,
+    task_branch: 'helm/visual-glass',
+    base_branch: 'main',
+    flow_card: {
+      id: 'card-visual-topbar',
+      taskKey: 'ORCA-214',
+      projectId: 'orca-slim',
+      projectName: 'orca-slim',
+      branch: 'helm/visual-glass',
+      isolatedWorktree: true,
+      kind: 'visual_ui',
+      priority: 'normal',
+      status: 'needs_you',
+      title: 'Duoasa Liquid Glass topbar & zero glass-on-glass',
+      subtitle: '3 viewports · Dark + Light · 0 console errors · 0px overflow',
+      createdAt: Date.parse('2026-12-27T09:55:00Z'),
+      capsule: {
+        kind: 'visual_ui',
+        report_path: 'artifacts/visual-check/report.json',
+        unchecked: 'Windows Forced Colors high-contrast pass pending manual spot-check.',
+      },
+      obligations: [],
+      pinnedAnnotations: [],
+      thread: [],
+      hydrated: {
+        visualReport: {
+          viewports: [
+            { size: '1440×900', darkPassed: true, lightPassed: true, beforePng: '', afterPng: '', pixelDeltaPct: 4.2 },
+            { size: '1024×768', darkPassed: true, lightPassed: true, beforePng: '', afterPng: '', pixelDeltaPct: 3.1 },
+            { size: '390×844', darkPassed: true, lightPassed: true, beforePng: '', afterPng: '', pixelDeltaPct: 5.4 },
+          ],
+          consoleErrors: 0,
+          overflowPx: 0,
+          tokensValid: true,
+          note: 'Click anywhere on the viewport stage to drop a pinned annotation before requesting revisions.',
+        },
+        proofPills: [
+          { label: 'tokens valid', status: 'passed' },
+          { label: '0px overflow', status: 'passed' },
+          { label: '0 console errors', status: 'passed' },
+        ],
+        telemetry: { workSec: 36, checksSec: 19, reviewSec: 7, credits: 0.12 },
+      },
+    },
+    living_handoff: makeHandoff('ws:vis', 'Liquid Glass topbar verification', ['All viewports captured'], [], [], 'Approve & Merge', 1),
+    replies: [],
+    is_read: false,
+    is_flagged: false,
+    remind_at: null,
+    status: 'inbox',
+    created_at: '2026-12-27T09:55:00Z',
+    updated_at: '2026-12-27T09:55:00Z',
+  },
+  {
+    id: 'card-outbox-promote',
+    campaign_id: null,
+    project_id: 'portal-web',
+    project_name: 'portal-web',
+    run_id: 'run-out-1',
+    mailbox_folder: 'inbox',
+    card_type: 'guard_ask',
+    severity: 'purple',
+    title: 'Outbox: Promote portal-web v2.14.0 to staging & comment MR',
+    summary: {
+      mailbox_folder: 'inbox',
+      card_type: 'guard_ask',
+      severity: 'purple',
+      header: {
+        title: 'Outbox: Promote portal-web v2.14.0 to staging & comment MR',
+        breadcrumb: 'portal-web > Helm > outbox_action',
+        executor_model: 'deepseek-v4.1',
+        reviewer_model: 'minimax-m4',
+        difficulty: 'medium',
+      },
+      ten_second_box: {
+        done: 'Staged idempotent promotion payload and rollback command.',
+        proof: 'SHA-256 payload locked in action_outbox.',
+        unproven: ['External staging health probe'],
         silent_decisions: [],
       },
       gates: { kripke: 'true', danger_flags: [], unchecked_paths: [], can_quick_approve: true },
       compressed_milestones: [],
       attachments: { review_html_path: null, diff_ref: null, tournament_gems: [], second_opinion: null },
-      actions: ['approve', 'remind_later'],
+      actions: ['approve', 'reject'],
     },
     diff_preview: '',
-    archetype: 'decision',
-    story: {
-      why: 'Multiple recurring friction signals suggest updating verification defaults before running the next campaign.',
-      what_changed: [
-        'Observed 3 friction notes on missing negative assertions',
-        'Observed 1 grader_miss on silent fallback code',
-      ],
-      not_checked: ['Read-only synthesis; no repo changes'],
+    isolated_worktree: false,
+    flow_card: {
+      id: 'card-outbox-promote',
+      taskKey: 'REL-088',
+      projectId: 'portal-web',
+      projectName: 'portal-web',
+      isolatedWorktree: false,
+      kind: 'outbox_action',
+      priority: 'urgent',
+      status: 'needs_you',
+      title: 'Promote portal-web v2.14.0 to staging & update MR !412',
+      subtitle: 'Idempotent action_outbox · SHA-256 verified · Editable before execute',
+      createdAt: Date.parse('2026-12-27T09:50:00Z'),
+      capsule: {
+        kind: 'outbox_action',
+        targets: [
+          { type: 'deploy_promote', ref: 'portal-web:staging@v2.14.0', status: 'pending' },
+          { type: 'gitlab_mr', ref: 'MR !412', status: 'pending' },
+        ],
+        command: 'oc rollout restart deploy/portal-web -n staging && oc rollout status deploy/portal-web -n staging',
+        message_md: 'Promoted `v2.14.0` to `staging` after 14/14 LoginTests green.',
+        likely_failure_point: 'SSO callback secret rotation mismatch on staging pod startup.',
+        rollback_cmd: 'oc rollout undo deploy/portal-web -n staging',
+        edited_by_human: false,
+      },
       obligations: [],
+      pinnedAnnotations: [],
+      thread: [],
+      hydrated: {
+        payloadSha256: '9d2e71a8f3b0c4128e11a65d',
+        proofPills: [
+          { label: 'idempotency key locked', status: 'passed' },
+          { label: 'guardrails clear', status: 'passed' },
+        ],
+        telemetry: { workSec: 12, checksSec: 5, reviewSec: 0, credits: 0.04 },
+      },
     },
-    choices: [
-      {
-        id: 'opt-1',
-        label: 'Strict verification preset',
-        summary: 'Require fails-on-base check on all medium/difficult runs automatically.',
-        gets: 'Catches weak tests before cards reach your inbox.',
-        gives_up: 'Adds ~15s per worker run.',
-        recommended: true,
-        is_default: true,
-      },
-      {
-        id: 'opt-2',
-        label: 'Keep current defaults',
-        summary: 'Keep current verification checks only on difficult/auth runs.',
-        gets: 'Fastest iteration speed on small UI edits.',
-        gives_up: 'Higher risk of ungrounded cards on medium tasks.',
-        recommended: false,
-        is_default: false,
-      },
-    ],
-    living_handoff: makeHandoff('ws:zpd', 'Daily ZPD digest', ['Scanned read-only notes'], [], [], 'Review insight', 1),
+    living_handoff: makeHandoff('ws:outbox', 'Promote staging build', ['Built release artifact'], ['Awaiting human Execute'], [], 'Execute Outbox', 1),
     replies: [],
     is_read: false,
     is_flagged: false,
     remind_at: null,
     status: 'inbox',
-    created_at: '2026-12-27T07:30:00Z',
-    updated_at: '2026-12-27T07:30:00Z',
+    created_at: '2026-12-27T09:50:00Z',
+    updated_at: '2026-12-27T09:50:00Z',
+  },
+  {
+    id: 'card-watchdog-2strike',
+    campaign_id: null,
+    project_id: 'orca-slim',
+    project_name: 'orca-slim',
+    run_id: null,
+    mailbox_folder: 'inbox',
+    card_type: 'guard_ask',
+    severity: 'yellow',
+    title: '2-Strike Watchdog: Worker stalled after 2 cargo test retries',
+    summary: {
+      mailbox_folder: 'inbox',
+      card_type: 'guard_ask',
+      severity: 'yellow',
+      header: {
+        title: '2-Strike Watchdog: Worker stalled after 2 cargo test retries',
+        breadcrumb: 'orca-slim > Watchdog > 2-strike',
+        executor_model: 'deepseek-v4.1',
+        reviewer_model: null,
+        difficulty: 'easy',
+      },
+      ten_second_box: {
+        done: 'Halted retry loop automatically before burning credits.',
+        proof: 'Same linker lock error on Windows target dir twice in a row.',
+        unproven: ['Stale cargo lock owner'],
+        silent_decisions: [],
+      },
+      gates: { kripke: 'true', danger_flags: [], unchecked_paths: [], can_quick_approve: true },
+      compressed_milestones: [],
+      attachments: { review_html_path: null, diff_ref: null, tournament_gems: [], second_opinion: null },
+      actions: ['approve', 'reject'],
+    },
+    diff_preview: '',
+    isolated_worktree: false,
+    flow_card: {
+      id: 'card-watchdog-2strike',
+      taskKey: 'WD-019',
+      projectId: 'orca-slim',
+      projectName: 'orca-slim',
+      isolatedWorktree: false,
+      kind: 'watchdog',
+      priority: 'normal',
+      status: 'needs_you',
+      title: 'Worker stalled after 2 identical linker lock failures',
+      subtitle: '2-Strike guardrail halted retries · Review & dismiss or open Live Chat',
+      createdAt: Date.parse('2026-12-27T09:40:00Z'),
+      capsule: {
+        kind: 'watchdog',
+        severity: 'warn',
+        trigger: 'os error 32: The process cannot access the file target/debug/orca-daemon.exe because it is being used by another process (2 consecutive runs).',
+        recommended_action: 'Stop the lingering background daemon before re-running cargo test --workspace, or switch to Focus Workbench.',
+      },
+      obligations: [],
+      pinnedAnnotations: [],
+      thread: [],
+      hydrated: {
+        proofPills: [{ label: 'retries halted at 2', status: 'passed' }],
+        telemetry: { workSec: 9, checksSec: 0, reviewSec: 0, credits: 0.02 },
+      },
+    },
+    living_handoff: makeHandoff('ws:wd', '2-Strike Watchdog', ['Halted retry loop'], [], [], 'Inspect or dismiss', 1),
+    replies: [],
+    is_read: false,
+    is_flagged: false,
+    remind_at: null,
+    status: 'inbox',
+    created_at: '2026-12-27T09:40:00Z',
+    updated_at: '2026-12-27T09:40:00Z',
   },
 ]
 
@@ -857,14 +994,31 @@ interface V2State {
 
   dispatchHelm: (
     prompt: string,
-    opts?: {
-      projectId?: string | null
-      projectName?: string
-      worktreeId?: string | null
-      images?: Array<{ data: string; mime_type: string }>
-    },
+    opts?:
+      | string
+      | {
+          projectId?: string | null
+          projectName?: string
+          worktreeId?: string | null
+          images?: Array<{ data: string; mime_type: string }>
+        },
   ) => Promise<V2RunRecord | V2CardRecord | null>
   openSessionInLiveChat: (projectId: string | null, worktreeId: string | null, sessionId: string | null) => Promise<void>
+  openLiveChatForCard: (id: string) => void
+  actOnCard: (id: string, action: 'approve' | 'reject' | 'revert' | 'reopen') => void
+  answerForkCard: (id: string, optionIndex?: number, customText?: string) => Promise<void>
+  putAsideCard: (
+    id: string,
+    opts?: { untilIso?: string; draftReply?: string; selectedOptionId?: string },
+  ) => Promise<void>
+  saveCardPins: (id: string, pins: PinnedAnnotation[]) => Promise<void>
+  executeOutboxCard: (
+    id: string,
+    editedCommand?: string,
+    editedMessageMd?: string,
+    editedByHuman?: boolean,
+  ) => Promise<void>
+  rerunBenchCard: (id: string) => Promise<void>
   clearDispatchError: () => void
   performCardAction: (
     id: string,
@@ -962,8 +1116,9 @@ export const useV2Store = create<V2State>((set, get) => ({
 
   clearDispatchError: () => set({ dispatchError: null }),
 
-  dispatchHelm: async (rawPrompt, opts) => {
+  dispatchHelm: async (rawPrompt, rawOpts) => {
     const prompt = rawPrompt.trim()
+    const opts = typeof rawOpts === 'string' ? { projectId: rawOpts } : rawOpts
     const images = opts?.images ?? []
     if (!prompt && images.length === 0) return null
     const { dispatchDifficulty, dispatchMode, dispatchProject, modelCatalog } = get()
@@ -1091,6 +1246,173 @@ export const useV2Store = create<V2State>((set, get) => ({
     useLayoutStore.getState().setActiveWorkspace('build')
   },
 
+  openLiveChatForCard: (id) => {
+    const card = get().cards.find((c) => c.id === id)
+    if (!card) return
+    void get().openSessionInLiveChat(card.project_id, card.worktree_id ?? null, card.session_id ?? null)
+  },
+
+  actOnCard: (id, action) => {
+    void get().performCardAction(id, action)
+  },
+
+  answerForkCard: async (id, optionIndex, customText) => {
+    const now = new Date().toISOString()
+    const answerText = customText?.trim() || `Selected option #${optionIndex ?? 1}`
+    set((s) => ({
+      cards: s.cards.map((c) => {
+        if (c.id !== id) return c
+        const nextFlow = c.flow_card
+          ? {
+              ...c.flow_card,
+              status: 'revising',
+              putAside: undefined,
+              thread: [...c.flow_card.thread, { role: 'human', text: answerText, createdAt: now }],
+            }
+          : undefined
+        return {
+          ...c,
+          flow_card: nextFlow,
+          replies: [...c.replies, { text: answerText, at: now, from: 'human' }],
+          resolution: { status: 'revising', action: 'answer_fork', at: now, summary: answerText },
+          updated_at: now,
+        }
+      }),
+    }))
+    if (hasElectronBridge()) {
+      try {
+        const res = await v2CardsAction({
+          id,
+          action: 'answer_fork',
+          option_index: optionIndex,
+          custom_text: customText,
+        })
+        const mapped = res.card ? mapDaemonCard(res.card as Record<string, unknown>) : null
+        if (mapped) {
+          set((s) => ({ cards: s.cards.map((c) => (c.id === id ? mapped : c)) }))
+        }
+        ensureDaemonPolling(get)
+      } catch {
+        // leave optimistic revising state visible until refresh
+      }
+    }
+  },
+
+  putAsideCard: async (id, opts) => {
+    const now = new Date().toISOString()
+    const putAside = {
+      untilIso: opts?.untilIso,
+      draftReply: opts?.draftReply,
+      selectedOptionId: opts?.selectedOptionId,
+    }
+    set((s) => ({
+      cards: s.cards.map((c) => {
+        if (c.id !== id) return c
+        return {
+          ...c,
+          remind_at: opts?.untilIso ?? c.remind_at,
+          flow_card: c.flow_card ? { ...c.flow_card, status: 'put_aside', putAside } : undefined,
+          updated_at: now,
+        }
+      }),
+    }))
+    if (hasElectronBridge()) {
+      try {
+        const res = await v2CardsAction({
+          id,
+          action: 'put_aside',
+          until_iso: opts?.untilIso,
+          draft_reply: opts?.draftReply,
+          selected_option_id: opts?.selectedOptionId,
+        })
+        const mapped = res.card ? mapDaemonCard(res.card as Record<string, unknown>) : null
+        if (mapped) {
+          set((s) => ({ cards: s.cards.map((c) => (c.id === id ? mapped : c)) }))
+        }
+      } catch {
+        // keep optimistic local state
+      }
+    }
+  },
+
+  saveCardPins: async (id, pins) => {
+    const now = new Date().toISOString()
+    set((s) => ({
+      cards: s.cards.map((c) =>
+        c.id === id && c.flow_card
+          ? { ...c, flow_card: { ...c.flow_card, pinnedAnnotations: pins }, updated_at: now }
+          : c,
+      ),
+    }))
+    if (hasElectronBridge()) {
+      try {
+        const res = await v2CardsAction({
+          id,
+          action: 'save_pins',
+          pinned_annotations: pins,
+        })
+        const mapped = res.card ? mapDaemonCard(res.card as Record<string, unknown>) : null
+        if (mapped) {
+          set((s) => ({ cards: s.cards.map((c) => (c.id === id ? mapped : c)) }))
+        }
+      } catch {
+        // keep optimistic pins
+      }
+    }
+  },
+
+  executeOutboxCard: async (id, editedCommand, editedMessageMd, editedByHuman) => {
+    const now = new Date().toISOString()
+    set((s) => ({
+      cards: s.cards.map((c) => {
+        if (c.id !== id) return c
+        return {
+          ...c,
+          status: 'approved',
+          flow_card: c.flow_card
+            ? {
+                ...c.flow_card,
+                status: 'merged',
+                resolution: { action: 'execute_outbox', resolvedAt: now },
+              }
+            : undefined,
+          updated_at: now,
+        }
+      }),
+    }))
+    if (hasElectronBridge()) {
+      try {
+        const res = await v2CardsAction({
+          id,
+          action: 'execute_outbox',
+          edited_command: editedCommand,
+          edited_message_md: editedMessageMd,
+          edited_by_human: editedByHuman,
+        })
+        const mapped = res.card ? mapDaemonCard(res.card as Record<string, unknown>) : null
+        if (mapped) {
+          set((s) => ({ cards: s.cards.map((c) => (c.id === id ? mapped : c)) }))
+        }
+      } catch {
+        // surface via refresh
+        void get().refreshFromDaemon()
+      }
+    }
+  },
+
+  rerunBenchCard: async (id) => {
+    if (!hasElectronBridge()) return
+    try {
+      const res = await v2CardsAction({ id, action: 'rerun_bench' })
+      const mapped = res.card ? mapDaemonCard(res.card as Record<string, unknown>) : null
+      if (mapped) {
+        set((s) => ({ cards: s.cards.map((c) => (c.id === id ? mapped : c)) }))
+      }
+    } catch {
+      // ignore gracefully
+    }
+  },
+
   performCardAction: async (id, action, opts) => {
     const card = get().cards.find((c) => c.id === id)
     if (!card) return false
@@ -1199,6 +1521,7 @@ export const useV2Store = create<V2State>((set, get) => ({
             mailbox_folder: 'archive',
             status: 'rejected',
             is_read: true,
+            flow_card: c.flow_card ? { ...c.flow_card, status: 'discarded' } : undefined,
             resolution: {
               status: 'discarded',
               action: 'reject',
@@ -1246,6 +1569,17 @@ export const useV2Store = create<V2State>((set, get) => ({
             mailbox_folder: 'archive',
             status: 'approved',
             is_read: true,
+            flow_card: c.flow_card
+              ? {
+                  ...c.flow_card,
+                  status: 'merged',
+                  resolution: {
+                    action: c.isolated_worktree ? 'merge' : 'mark_done',
+                    commitSha: c.isolated_worktree ? 'd91a4f8' : undefined,
+                    resolvedAt: now,
+                  },
+                }
+              : undefined,
             resolution: c.isolated_worktree
               ? {
                   status: 'merged',
@@ -1306,6 +1640,13 @@ export const useV2Store = create<V2State>((set, get) => ({
           ? {
               ...c,
               replies: [...c.replies, { text: clean, at: now, from: 'human' }],
+              flow_card: c.flow_card
+                ? {
+                    ...c.flow_card,
+                    status: 'revising',
+                    thread: [...c.flow_card.thread, { role: 'human', text: clean, createdAt: now }],
+                  }
+                : undefined,
               resolution: {
                 status: 'revising',
                 action: 'reply',

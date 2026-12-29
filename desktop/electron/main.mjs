@@ -141,11 +141,10 @@ function buildAppMenu() {
       submenu: [
         { label: 'Command Palette...', accelerator: 'CmdOrCtrl+K', click: runCmd('workbench.toggleCommandPalette') },
         { type: 'separator' },
-        { label: 'Launch Home', accelerator: 'CmdOrCtrl+1', click: runCmd('workspace.home') },
-        { label: 'Email Mailbox', accelerator: 'CmdOrCtrl+2', click: runCmd('workspace.mailbox') },
-        { label: 'Bot Studio', accelerator: 'CmdOrCtrl+3', click: runCmd('workspace.bots') },
-        { label: 'Live Chat', accelerator: 'CmdOrCtrl+4', click: runCmd('workspace.build') },
-        { label: 'Memory Workspace', accelerator: 'CmdOrCtrl+5', click: runCmd('workspace.memory') },
+        { label: 'Flow Deck', accelerator: 'CmdOrCtrl+1', click: runCmd('workspace.flow') },
+        { label: 'Focus Workbench', accelerator: 'CmdOrCtrl+2', click: runCmd('workspace.build') },
+        { label: 'Campaign Live DAG', accelerator: 'CmdOrCtrl+3', click: runCmd('workbench.toggleDagDrawer') },
+        { label: 'All Copilot Sessions...', click: runCmd('sessions.openAllCopilot') },
         { type: 'separator' },
         { label: 'Toggle Sidebar', accelerator: 'CmdOrCtrl+B', click: runCmd('workbench.toggleSidebar') },
         { label: 'Toggle Terminal Dock', accelerator: 'CmdOrCtrl+`', click: runCmd('workbench.toggleTerminal') },
@@ -180,7 +179,7 @@ function createWindow() {
     width: 1320,
     height: 860,
     show: !backgroundLaunch,
-    backgroundColor: '#2a2a2a',
+    backgroundColor: '#0b0f16',
     title: 'Orca Slim',
     icon: resolveAppIcon(),
     webPreferences: {
@@ -200,8 +199,16 @@ function createWindow() {
     if (/^https?:\/\//i.test(url)) void shell.openExternal(url)
   })
   win.webContents.on('will-attach-webview', (event) => event.preventDefault())
+  const sendWindowState = () => {
+    if (!win.isDestroyed()) {
+      win.webContents.send('orca:window-state', { maximized: win.isMaximized() })
+    }
+  }
+  win.on('maximize', sendWindowState)
+  win.on('unmaximize', sendWindowState)
   win.webContents.on('did-finish-load', () => {
     win.webContents.send('orca:event', { method: 'bridge.status', params: { state: daemon.state } })
+    sendWindowState()
   })
   if (process.env.VITE_DEV_SERVER_URL) win.loadURL(process.env.VITE_DEV_SERVER_URL)
   else win.loadFile(path.join(__dirname, '../dist/index.html'))

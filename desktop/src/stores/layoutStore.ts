@@ -14,7 +14,7 @@ import type {
 export const STORAGE_KEY_V2 = 'orca.workbench.layout.v2'
 export const STORAGE_KEY_V1 = 'orca.workbench.layout.v1'
 
-export type ThemeMode = 'dark' | 'light' | 'sanguo'
+export type ThemeMode = 'dark' | 'light'
 export type WorktreeDialogMode = 'none' | 'worktree' | 'task_folder'
 
 export interface ConfirmDialogRequest {
@@ -40,7 +40,7 @@ export interface PersistedLayoutV2 {
 }
 
 export const DEFAULT_LAYOUT_V2: PersistedLayoutV2 = {
-  activeWorkspace: 'home',
+  activeWorkspace: 'flow',
   triageTab: 'gates',
   memoryTab: 'rules',
   fleetOverviewTab: 'bots',
@@ -52,16 +52,20 @@ export const DEFAULT_LAYOUT_V2: PersistedLayoutV2 = {
   theme: 'dark',
 }
 
-function isWorkspaceMode(v: unknown): v is WorkspaceMode {
-  return (
+function normalizeWorkspaceMode(v: unknown): WorkspaceMode {
+  if (v === 'build') return 'build'
+  if (
+    v === 'flow' ||
     v === 'home' ||
     v === 'mailbox' ||
     v === 'bots' ||
-    v === 'build' ||
     v === 'triage' ||
     v === 'fleet' ||
     v === 'memory'
-  )
+  ) {
+    return 'flow'
+  }
+  return DEFAULT_LAYOUT_V2.activeWorkspace
 }
 
 function isTriageTab(v: unknown): v is TriageTab {
@@ -81,7 +85,7 @@ function isBuildInspectorTab(v: unknown): v is BuildInspectorTab {
 }
 
 function isThemeMode(v: unknown): v is ThemeMode {
-  return v === 'dark' || v === 'light' || v === 'sanguo'
+  return v === 'dark' || v === 'light'
 }
 
 export function migrateLayoutV1ToV2(v1: Record<string, unknown>): PersistedLayoutV2 {
@@ -94,42 +98,16 @@ export function migrateLayoutV1ToV2(v1: Record<string, unknown>): PersistedLayou
 
   const rightOpen = v1.rightPaneOpen === true
   const rightTab = v1.rightPaneTab
-  const inboxExpanded = v1.inboxExpanded === true
-
-  if (inboxExpanded) {
-    next.activeWorkspace = 'triage'
-    next.triageTab = 'gates'
-    return next
-  }
-
-  if (rightOpen) {
-    if (rightTab === 'diff' || rightTab === 'editor') {
-      next.activeWorkspace = 'build'
-      next.buildInspectorOpen = true
-      next.buildInspectorTab = rightTab
-    } else if (rightTab === 'inbox') {
-      next.activeWorkspace = 'triage'
-      next.triageTab = 'gates'
-    } else if (rightTab === 'outbox') {
-      next.activeWorkspace = 'triage'
-      next.triageTab = 'outbox'
-    } else if (rightTab === 'review') {
-      next.activeWorkspace = 'triage'
-      next.triageTab = 'queue'
-    } else if (rightTab === 'scorecard') {
-      next.activeWorkspace = 'fleet'
-      next.fleetOverviewTab = 'bots'
-    } else if (rightTab === 'memory') {
-      next.activeWorkspace = 'memory'
-      next.memoryTab = 'rules'
-    } else if (rightTab === 'vault') {
-      next.activeWorkspace = 'memory'
-      next.memoryTab = 'vault'
-    }
-  } else if (rightTab === 'diff' || rightTab === 'editor') {
+  if (rightOpen && (rightTab === 'diff' || rightTab === 'editor')) {
+    next.activeWorkspace = 'build'
+    next.buildInspectorOpen = true
     next.buildInspectorTab = rightTab
+  } else {
+    next.activeWorkspace = 'flow'
+    if (rightTab === 'diff' || rightTab === 'editor') {
+      next.buildInspectorTab = rightTab
+    }
   }
-
   return next
 }
 
@@ -137,7 +115,7 @@ export function parsePersistedLayoutV2(raw: unknown): PersistedLayoutV2 {
   if (!raw || typeof raw !== 'object') return DEFAULT_LAYOUT_V2
   const p = raw as Record<string, unknown>
   return {
-    activeWorkspace: isWorkspaceMode(p.activeWorkspace) ? p.activeWorkspace : DEFAULT_LAYOUT_V2.activeWorkspace,
+    activeWorkspace: normalizeWorkspaceMode(p.activeWorkspace),
     triageTab: isTriageTab(p.triageTab) ? p.triageTab : DEFAULT_LAYOUT_V2.triageTab,
     memoryTab: isMemoryTab(p.memoryTab) ? p.memoryTab : DEFAULT_LAYOUT_V2.memoryTab,
     fleetOverviewTab: isFleetOverviewTab(p.fleetOverviewTab) ? p.fleetOverviewTab : DEFAULT_LAYOUT_V2.fleetOverviewTab,
@@ -153,9 +131,9 @@ export function parsePersistedLayoutV2(raw: unknown): PersistedLayoutV2 {
 export function applyThemeClass(theme: ThemeMode): void {
   if (typeof document === 'undefined') return
   const root = document.documentElement
-  root.classList.remove('dark', 'light', 'sanguo')
+  root.classList.remove('dark', 'light')
   root.classList.add(theme)
-  root.style.colorScheme = theme === 'light' ? 'light' : 'dark'
+  root.style.colorScheme = theme
 }
 
 function loadPersistedLayout(): PersistedLayoutV2 {
@@ -191,19 +169,19 @@ interface LayoutState extends PersistedLayoutV2 {
   activeBotChatId: string | null
   commandPaletteOpen: boolean
   sessionsModalOpen: boolean
+  dagDrawerOpen: boolean
   settingsOpen: boolean
   settingsTab: SettingsTab
   worktreeDialogMode: WorktreeDialogMode
   confirmDialog: ConfirmDialogRequest | null
   bridgeStatus: BridgeStatusState
 
-  // Derived compatibility aliases for legacy callers
+  // Derived compatibility aliases
   rightPaneOpen: boolean
   rightPaneTab: RightPaneTab
   bottomPaneOpen: boolean
   inboxExpanded: boolean
 
-  // Workspace navigation
   setActiveWorkspace: (workspace: WorkspaceMode) => void
   openTriage: (tab?: TriageTab) => void
   setTriageTab: (tab: TriageTab) => void
@@ -212,12 +190,9 @@ interface LayoutState extends PersistedLayoutV2 {
   setFleetOverviewTab: (tab: FleetOverviewTab) => void
   openMemory: (tab?: MemoryTab) => void
   setMemoryTab: (tab: MemoryTab) => void
-
-  // Bot chat navigation (routed harmoniously into Fleet workspace)
   openBotChat: (chatId: string) => void
   closeBotChat: () => void
 
-  // Build chrome controls
   setSidebarOpen: (open: boolean) => void
   toggleSidebar: () => void
   setBuildInspectorOpen: (open: boolean) => void
@@ -228,7 +203,6 @@ interface LayoutState extends PersistedLayoutV2 {
   setTerminalDockMaximized: (maximized: boolean) => void
   toggleTerminalDockMaximized: () => void
 
-  // Legacy compatibility actions mapped to layered model
   setRightPaneOpen: (open: boolean) => void
   toggleRightPane: (tab?: RightPaneTab) => void
   setRightPaneTab: (tab: RightPaneTab) => void
@@ -237,11 +211,12 @@ interface LayoutState extends PersistedLayoutV2 {
   setBottomPaneOpen: (open: boolean) => void
   toggleBottomPane: () => void
 
-  // Overlays & modals
   setCommandPaletteOpen: (open: boolean) => void
   toggleCommandPalette: () => void
   setSessionsModalOpen: (open: boolean) => void
   toggleSessionsModal: () => void
+  setDagDrawerOpen: (open: boolean) => void
+  toggleDagDrawer: () => void
   openSettings: (tab?: SettingsTab) => void
   setSettingsOpen: (open: boolean) => void
   setSettingsTab: (tab: SettingsTab) => void
@@ -249,10 +224,8 @@ interface LayoutState extends PersistedLayoutV2 {
   requestConfirm: (req: ConfirmDialogRequest) => void
   closeConfirm: () => void
   setBridgeStatus: (status: BridgeStatusState) => void
-  lastStandardTheme: 'dark' | 'light'
   setTheme: (theme: ThemeMode) => void
   toggleTheme: () => void
-  toggleSanguoTheme: () => void
 }
 
 const initial = loadPersistedLayout()
@@ -285,20 +258,17 @@ function derivedCompat(partial: {
     rightPaneOpen: partial.activeWorkspace === 'build' ? partial.buildInspectorOpen : false,
     rightPaneTab: partial.buildInspectorTab as RightPaneTab,
     bottomPaneOpen: partial.terminalDockOpen,
-    inboxExpanded: partial.activeWorkspace === 'triage' && partial.triageTab === 'gates',
-    activeBotChatId:
-      partial.activeWorkspace === 'fleet' && partial.fleetSelection !== 'overview'
-        ? partial.fleetSelection
-        : null,
+    inboxExpanded: false,
+    activeBotChatId: null,
   }
 }
 
 export const useLayoutStore = create<LayoutState>((set, get) => ({
   ...initial,
-  lastStandardTheme: initial.theme === 'light' ? 'light' : 'dark',
   fleetSelection: 'overview',
   commandPaletteOpen: false,
   sessionsModalOpen: false,
+  dagDrawerOpen: false,
   settingsOpen: false,
   settingsTab: 'project',
   worktreeDialogMode: 'none',
@@ -306,7 +276,8 @@ export const useLayoutStore = create<LayoutState>((set, get) => ({
   bridgeStatus: eventBus.getBridgeStatus(),
   ...derivedCompat({ ...initial, fleetSelection: 'overview' }),
 
-  setActiveWorkspace: (activeWorkspace) => {
+  setActiveWorkspace: (raw) => {
+    const activeWorkspace = normalizeWorkspaceMode(raw)
     set((s) => ({
       activeWorkspace,
       ...derivedCompat({ ...s, activeWorkspace }),
@@ -314,65 +285,46 @@ export const useLayoutStore = create<LayoutState>((set, get) => ({
     persistFromState(get())
   },
 
+  // Legacy routes converge cleanly into the 4-screen Flow Deck & Settings architecture.
   openTriage: (tab) => {
-    set((s) => {
-      const triageTab = tab ?? s.triageTab
-      const activeWorkspace: WorkspaceMode = 'triage'
-      return {
-        activeWorkspace,
-        triageTab,
-        ...derivedCompat({ ...s, activeWorkspace, triageTab }),
-      }
-    })
+    set((s) => ({
+      activeWorkspace: 'flow',
+      triageTab: tab ?? s.triageTab,
+      ...derivedCompat({ ...s, activeWorkspace: 'flow' }),
+    }))
     persistFromState(get())
   },
 
   setTriageTab: (triageTab) => {
-    set((s) => ({
-      triageTab,
-      ...derivedCompat({ ...s, triageTab }),
-    }))
+    set({ triageTab })
     persistFromState(get())
   },
 
   openFleet: (selection, overviewTab) => {
-    set((s) => {
-      const fleetSelection = selection ?? s.fleetSelection
-      const fleetOverviewTab = overviewTab ?? s.fleetOverviewTab
-      const activeWorkspace: WorkspaceMode = 'fleet'
-      return {
-        activeWorkspace,
-        fleetSelection,
-        fleetOverviewTab,
-        ...derivedCompat({ ...s, activeWorkspace, fleetSelection }),
-      }
+    if (overviewTab === 'campaigns') {
+      set({ dagDrawerOpen: true })
+      return
+    }
+    set({
+      fleetSelection: selection ?? get().fleetSelection,
+      fleetOverviewTab: overviewTab ?? get().fleetOverviewTab,
+      settingsOpen: true,
+      settingsTab: 'skills',
     })
-    persistFromState(get())
   },
 
-  setFleetSelection: (fleetSelection) => {
-    set((s) => ({
-      fleetSelection,
-      ...derivedCompat({ ...s, fleetSelection }),
-    }))
-  },
-
+  setFleetSelection: (fleetSelection) => set({ fleetSelection }),
   setFleetOverviewTab: (fleetOverviewTab) => {
     set({ fleetOverviewTab, fleetSelection: 'overview' })
     persistFromState(get())
   },
 
   openMemory: (tab) => {
-    set((s) => {
-      const memoryTab = tab ?? s.memoryTab
-      const activeWorkspace: WorkspaceMode = 'memory'
-      return {
-        activeWorkspace,
-        memoryTab,
-        ...derivedCompat({ ...s, activeWorkspace }),
-      }
+    set({
+      memoryTab: tab ?? get().memoryTab,
+      settingsOpen: true,
+      settingsTab: tab === 'skills' ? 'skills' : 'hooks',
     })
-    persistFromState(get())
   },
 
   setMemoryTab: (memoryTab) => {
@@ -380,26 +332,19 @@ export const useLayoutStore = create<LayoutState>((set, get) => ({
     persistFromState(get())
   },
 
-  openBotChat: (chatId) => {
-    set((s) => {
-      const activeWorkspace: WorkspaceMode = 'fleet'
-      return {
-        activeWorkspace,
-        fleetSelection: chatId,
-        ...derivedCompat({ ...s, activeWorkspace, fleetSelection: chatId }),
-      }
-    })
+  openBotChat: () => {
+    set((s) => ({
+      activeWorkspace: 'build',
+      ...derivedCompat({ ...s, activeWorkspace: 'build' }),
+    }))
     persistFromState(get())
   },
 
   closeBotChat: () => {
-    set((s) => {
-      const activeWorkspace: WorkspaceMode = 'build'
-      return {
-        activeWorkspace,
-        ...derivedCompat({ ...s, activeWorkspace }),
-      }
-    })
+    set((s) => ({
+      activeWorkspace: 'flow',
+      ...derivedCompat({ ...s, activeWorkspace: 'flow' }),
+    }))
     persistFromState(get())
   },
 
@@ -485,66 +430,41 @@ export const useLayoutStore = create<LayoutState>((set, get) => ({
     persistFromState(get())
   },
 
-  // Compatibility wrappers routed cleanly through the 4-workspace architecture
   setRightPaneOpen: (open) => get().setBuildInspectorOpen(open),
 
   toggleRightPane: (tab) => {
-    const s = get()
-    if (!tab) {
-      get().toggleBuildInspector()
+    if (!tab || tab === 'diff' || tab === 'editor') {
+      get().toggleBuildInspector(tab)
       return
     }
-    if (tab === 'diff' || tab === 'editor') {
-      get().toggleBuildInspector(tab)
-    } else if (tab === 'inbox') {
-      if (s.activeWorkspace === 'triage' && s.triageTab === 'gates') get().setActiveWorkspace('build')
-      else get().openTriage('gates')
-    } else if (tab === 'outbox') {
-      if (s.activeWorkspace === 'triage' && s.triageTab === 'outbox') get().setActiveWorkspace('build')
-      else get().openTriage('outbox')
-    } else if (tab === 'review') {
-      if (s.activeWorkspace === 'triage' && s.triageTab === 'queue') get().setActiveWorkspace('build')
-      else get().openTriage('queue')
+    if (tab === 'inbox' || tab === 'outbox' || tab === 'review') {
+      get().setActiveWorkspace('flow')
     } else if (tab === 'scorecard') {
-      if (s.activeWorkspace === 'fleet') get().setActiveWorkspace('build')
-      else get().openFleet('overview', 'bots')
-    } else if (tab === 'memory') {
-      if (s.activeWorkspace === 'memory' && s.memoryTab === 'rules') get().setActiveWorkspace('build')
-      else get().openMemory('rules')
-    } else if (tab === 'vault') {
-      if (s.activeWorkspace === 'memory' && s.memoryTab === 'vault') get().setActiveWorkspace('build')
-      else get().openMemory('vault')
+      get().openSettings('skills')
+    } else {
+      get().openSettings('hooks')
     }
   },
 
   setRightPaneTab: (tab) => {
     if (tab === 'diff' || tab === 'editor') get().openBuildInspector(tab)
-    else if (tab === 'inbox') get().openTriage('gates')
-    else if (tab === 'outbox') get().openTriage('outbox')
-    else if (tab === 'review') get().openTriage('queue')
-    else if (tab === 'scorecard') get().openFleet('overview', 'bots')
-    else if (tab === 'memory') get().openMemory('rules')
-    else if (tab === 'vault') get().openMemory('vault')
+    else get().setActiveWorkspace('flow')
   },
 
-  setInboxExpanded: (expanded) => {
-    if (expanded) get().openTriage('gates')
-    else get().setActiveWorkspace('build')
-  },
-
-  toggleInboxExpanded: () => {
-    const s = get()
-    if (s.activeWorkspace === 'triage') get().setActiveWorkspace('build')
-    else get().openTriage('gates')
-  },
-
+  setInboxExpanded: () => get().setActiveWorkspace('flow'),
+  toggleInboxExpanded: () => get().setActiveWorkspace('flow'),
   setBottomPaneOpen: (open) => get().setTerminalDockOpen(open),
   toggleBottomPane: () => get().toggleTerminalDock(),
 
   setCommandPaletteOpen: (commandPaletteOpen) => set({ commandPaletteOpen }),
   toggleCommandPalette: () => set((s) => ({ commandPaletteOpen: !s.commandPaletteOpen })),
-  setSessionsModalOpen: (sessionsModalOpen) => set({ sessionsModalOpen }),
-  toggleSessionsModal: () => set((s) => ({ sessionsModalOpen: !s.sessionsModalOpen })),
+  setSessionsModalOpen: (sessionsModalOpen) => set({ sessionsModalOpen, settingsOpen: sessionsModalOpen ? true : get().settingsOpen }),
+  toggleSessionsModal: () => {
+    const next = !get().sessionsModalOpen
+    set({ sessionsModalOpen: next, settingsOpen: next || get().settingsOpen })
+  },
+  setDagDrawerOpen: (dagDrawerOpen) => set({ dagDrawerOpen }),
+  toggleDagDrawer: () => set((s) => ({ dagDrawerOpen: !s.dagDrawerOpen })),
 
   openSettings: (tab) =>
     set((s) => ({
@@ -552,7 +472,8 @@ export const useLayoutStore = create<LayoutState>((set, get) => ({
       settingsTab: tab ?? s.settingsTab,
     })),
 
-  setSettingsOpen: (settingsOpen) => set({ settingsOpen }),
+  setSettingsOpen: (settingsOpen) =>
+    set({ settingsOpen, sessionsModalOpen: settingsOpen ? get().sessionsModalOpen : false }),
   setSettingsTab: (settingsTab) => set({ settingsTab }),
   setWorktreeDialogMode: (worktreeDialogMode) => set({ worktreeDialogMode }),
   requestConfirm: (confirmDialog) => set({ confirmDialog }),
@@ -560,30 +481,13 @@ export const useLayoutStore = create<LayoutState>((set, get) => ({
   setBridgeStatus: (bridgeStatus) => set({ bridgeStatus }),
   setTheme: (theme) => {
     applyThemeClass(theme)
-    set((s) => ({
-      theme,
-      lastStandardTheme: theme === 'sanguo' ? s.lastStandardTheme : theme,
-    }))
+    set({ theme })
     persistFromState(get())
   },
   toggleTheme: () => {
-    const cur = get().theme
-    const next: 'dark' | 'light' =
-      cur === 'light' ? 'dark' : cur === 'dark' ? 'light' : get().lastStandardTheme === 'dark' ? 'light' : 'dark'
+    const next: ThemeMode = get().theme === 'light' ? 'dark' : 'light'
     applyThemeClass(next)
-    set({ theme: next, lastStandardTheme: next })
-    persistFromState(get())
-  },
-  toggleSanguoTheme: () => {
-    const cur = get().theme
-    if (cur === 'sanguo') {
-      const restore = get().lastStandardTheme
-      applyThemeClass(restore)
-      set({ theme: restore })
-    } else {
-      applyThemeClass('sanguo')
-      set({ theme: 'sanguo', lastStandardTheme: cur })
-    }
+    set({ theme: next })
     persistFromState(get())
   },
 }))

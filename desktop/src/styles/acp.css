@@ -13,10 +13,6 @@
   font-size: var(--text-sm);
 }
 
-.acp-panel > :not(.sanguo-chat-flanks) {
-  position: relative;
-  z-index: 1;
-}
 
 .acp-panel > .acp-slim-header,
 .acp-panel > .acp-header {
@@ -27,9 +23,6 @@
   z-index: var(--z-panel);
 }
 
-.sanguo .acp-panel {
-  background: var(--chat-canvas);
-}
 
 /* Header & session strips (quiet hairlines on pane surface) */
 .acp-header {
@@ -408,9 +401,6 @@
   background: var(--chat-canvas);
 }
 
-.sanguo .acp-messages {
-  background: transparent;
-}
 
 .acp-messages-inner {
   width: var(--chat-content-width);
@@ -860,9 +850,6 @@
   border-color: color-mix(in srgb, var(--callout-note) 42%, var(--border));
 }
 
-.sanguo .acp-tool-run.live {
-  border-color: var(--border-strong);
-}
 
 .acp-tool-run-header {
   width: 100%;
@@ -1046,10 +1033,6 @@
   color: var(--callout-note);
 }
 
-.sanguo .acp-tool-status-dot.running,
-.sanguo .acp-tone-running {
-  color: var(--primary);
-}
 
 .acp-tool-chevron-btn {
   display: inline-flex;
@@ -1294,9 +1277,6 @@
   background: var(--chat-canvas);
 }
 
-.sanguo .acp-composer-wrap {
-  background: transparent;
-}
 
 .acp-composer-stage {
   position: relative;
@@ -1340,36 +1320,11 @@
 }
 
 /* Engraved bronze corner brackets (回纹角饰) in Sanguo campaign mode */
-.sanguo .acp-composer {
-  background-image:
-    linear-gradient(var(--primary), var(--primary)),
-    linear-gradient(var(--primary), var(--primary)),
-    linear-gradient(var(--primary), var(--primary)),
-    linear-gradient(var(--primary), var(--primary)),
-    linear-gradient(var(--primary), var(--primary)),
-    linear-gradient(var(--primary), var(--primary)),
-    linear-gradient(var(--primary), var(--primary)),
-    linear-gradient(var(--primary), var(--primary));
-  background-repeat: no-repeat;
-  background-size:
-    10px 1.5px, 1.5px 10px,
-    10px 1.5px, 1.5px 10px,
-    10px 1.5px, 1.5px 10px,
-    10px 1.5px, 1.5px 10px;
-  background-position:
-    top left, top left,
-    top right, top right,
-    bottom left, bottom left,
-    bottom right, bottom right;
-}
 
 .acp-composer:focus-within {
   border-color: var(--chat-focus-ring);
 }
 
-.sanguo .acp-composer:focus-within {
-  box-shadow: 0 0 0 var(--stroke-thin) var(--chat-focus-ring), var(--shadow-sm);
-}
 
 .acp-composer-row {
   display: flex;
@@ -1419,8 +1374,7 @@
   position: fixed;
   inset: 0;
   z-index: var(--z-modal);
-  background: rgb(0 0 0 / 0.5);
-  backdrop-filter: blur(4px);
+  background: rgb(0 0 0 / 0.52);
   display: flex;
   align-items: center;
   justify-content: center;

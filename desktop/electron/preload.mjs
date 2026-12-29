@@ -8,6 +8,11 @@ contextBridge.exposeInMainWorld('orca', {
     ipcRenderer.on('orca:event', handler)
     return () => ipcRenderer.removeListener('orca:event', handler)
   },
+  onWindowState: (cb) => {
+    const handler = (_event, payload) => cb(payload)
+    ipcRenderer.on('orca:window-state', handler)
+    return () => ipcRenderer.removeListener('orca:window-state', handler)
+  },
   pickDirectory: (opts = {}) => ipcRenderer.invoke('orca:pickDirectory', opts),
   pickFile: (opts = {}) => ipcRenderer.invoke('orca:pickFile', opts),
   revealInExplorer: (targetPath) => ipcRenderer.invoke('orca:revealInExplorer', targetPath),

@@ -129,7 +129,7 @@ export function V2Sidebar({ onNavigateMobile, onNewTask, className }: Props) {
         type="button"
         className="v2-btn v2-btn-primary v2-sidebar-cta"
         onClick={() => {
-          setActiveWorkspace('home')
+          setActiveWorkspace('flow')
           onNewTask?.()
         }}
       >
@@ -143,7 +143,7 @@ export function V2Sidebar({ onNavigateMobile, onNewTask, className }: Props) {
           {folderItems.map((f) => {
             const Icon = f.icon
             const active =
-              activeWorkspace === 'mailbox' &&
+              activeWorkspace === 'flow' &&
               !selectedCampaignId &&
               !selectedProjectId &&
               selectedFolder === f.id
@@ -154,7 +154,7 @@ export function V2Sidebar({ onNavigateMobile, onNewTask, className }: Props) {
                 className={`v2-folder-btn ${f.subtitle ? 'has-sub' : ''} ${active ? 'active' : ''}`}
                 onClick={() => {
                   setSelectedFolder(f.id)
-                  setActiveWorkspace('mailbox')
+                  setActiveWorkspace('flow')
                   onNavigateMobile?.('list')
                 }}
               >
@@ -183,7 +183,7 @@ export function V2Sidebar({ onNavigateMobile, onNewTask, className }: Props) {
             campaignIds.map((cid) => {
               const campCards = cards.filter((c) => c.campaign_id === cid)
               const open = isExpanded(cid)
-              const campActive = activeWorkspace === 'mailbox' && selectedCampaignId === cid
+              const campActive = activeWorkspace === 'flow' && selectedCampaignId === cid
               const label = cid === 'camp-blazor' ? 'Blazor Migration' : cid
               return (
                 <div key={cid} className="v2-camp-group">
@@ -193,7 +193,7 @@ export function V2Sidebar({ onNavigateMobile, onNewTask, className }: Props) {
                       className={`v2-folder-btn v2-camp-toggle ${campActive && mailboxSubView === 'cards' ? 'active' : ''}`}
                       onClick={() => {
                         setSelectedCampaign(cid, 'cards')
-                        setActiveWorkspace('mailbox')
+                        setActiveWorkspace('flow')
                         onNavigateMobile?.('list')
                       }}
                     >
@@ -226,7 +226,7 @@ export function V2Sidebar({ onNavigateMobile, onNewTask, className }: Props) {
                       title="Open Campaign Live Pipeline (DAG)"
                       onClick={() => {
                         setSelectedCampaign(cid, 'dag')
-                        setActiveWorkspace('mailbox')
+                        setActiveWorkspace('flow')
                         onNavigateMobile?.('detail')
                       }}
                     >
@@ -251,7 +251,7 @@ export function V2Sidebar({ onNavigateMobile, onNewTask, className }: Props) {
                             onClick={() => {
                               setSelectedCampaign(cid, 'cards')
                               selectCard(c.id)
-                              setActiveWorkspace('mailbox')
+                              setActiveWorkspace('flow')
                               onNavigateMobile?.('detail')
                             }}
                           >
@@ -293,10 +293,10 @@ export function V2Sidebar({ onNavigateMobile, onNewTask, className }: Props) {
               <button
                 key={proj.id}
                 type="button"
-                className={`v2-folder-btn ${activeWorkspace === 'mailbox' && selectedProjectId === proj.id ? 'active' : ''}`}
+                className={`v2-folder-btn ${activeWorkspace === 'flow' && selectedProjectId === proj.id ? 'active' : ''}`}
                 onClick={() => {
                   setSelectedProject(proj.id)
-                  setActiveWorkspace('mailbox')
+                  setActiveWorkspace('flow')
                   onNavigateMobile?.('list')
                 }}
               >
@@ -323,7 +323,7 @@ export function V2Sidebar({ onNavigateMobile, onNewTask, className }: Props) {
             type="button"
             className="v2-bot-chip"
             title="Open Bot Studio"
-            onClick={() => setActiveWorkspace('bots')}
+            onClick={() => setActiveWorkspace('flow')}
           >
             <Bot size={10} />
             <span>Studio</span>

@@ -8,7 +8,7 @@ const { DEFAULT_LAYOUT_V2, migrateLayoutV1ToV2, parsePersistedLayoutV2, useLayou
   '../src/stores/layoutStore.ts'
 )
 
-describe('layoutStore v1 -> v2 persistence migration', () => {
+describe('layoutStore v1 -> v2.2 persistence migration', () => {
   it('migrates Build inspector tabs, theme, sidebar, and terminal dock cleanly', () => {
     const res = migrateLayoutV1ToV2({
       sidebarOpen: false,
@@ -26,64 +26,43 @@ describe('layoutStore v1 -> v2 persistence migration', () => {
     assert.equal(res.theme, 'light')
   })
 
-  it('migrates legacy control-plane right-pane tabs into their dedicated workspaces', () => {
+  it('migrates legacy control-plane tabs and workspaces into flow deck', () => {
+    for (const legacy of ['home', 'mailbox', 'bots', 'triage', 'fleet', 'memory']) {
+      const parsed = parsePersistedLayoutV2({ activeWorkspace: legacy })
+      assert.equal(parsed.activeWorkspace, 'flow', `legacy ${legacy} should migrate to flow`)
+    }
     assert.equal(
       migrateLayoutV1ToV2({ rightPaneOpen: true, rightPaneTab: 'inbox' }).activeWorkspace,
-      'triage',
+      'flow',
     )
-    const outbox = migrateLayoutV1ToV2({ rightPaneOpen: true, rightPaneTab: 'outbox' })
-    assert.equal(outbox.activeWorkspace, 'triage')
-    assert.equal(outbox.triageTab, 'outbox')
-
-    const review = migrateLayoutV1ToV2({ rightPaneOpen: true, rightPaneTab: 'review' })
-    assert.equal(review.activeWorkspace, 'triage')
-    assert.equal(review.triageTab, 'queue')
-
-    const bots = migrateLayoutV1ToV2({ rightPaneOpen: true, rightPaneTab: 'scorecard' })
-    assert.equal(bots.activeWorkspace, 'fleet')
-
-    const vault = migrateLayoutV1ToV2({ rightPaneOpen: true, rightPaneTab: 'vault' })
-    assert.equal(vault.activeWorkspace, 'memory')
-    assert.equal(vault.memoryTab, 'vault')
-
-    const expandedInbox = migrateLayoutV1ToV2({ inboxExpanded: true, rightPaneOpen: false })
-    assert.equal(expandedInbox.activeWorkspace, 'triage')
-    assert.equal(expandedInbox.triageTab, 'gates')
+    assert.equal(
+      migrateLayoutV1ToV2({ rightPaneOpen: true, rightPaneTab: 'scorecard' }).activeWorkspace,
+      'flow',
+    )
+    assert.equal(
+      migrateLayoutV1ToV2({ inboxExpanded: true, rightPaneOpen: false }).activeWorkspace,
+      'flow',
+    )
   })
 
-  it('rejects corrupt v2 persisted values safely with defaults', () => {
+  it('rejects corrupt v2 values and retired sanguo theme safely with dark flow defaults', () => {
     const parsed = parsePersistedLayoutV2({
       activeWorkspace: 'invalid',
       triageTab: 123,
-      theme: 'neon',
+      theme: 'sanguo',
       sidebarOpen: 'yes',
     })
     assert.deepEqual(parsed, DEFAULT_LAYOUT_V2)
+    assert.equal(DEFAULT_LAYOUT_V2.activeWorkspace, 'flow')
+    assert.equal(DEFAULT_LAYOUT_V2.theme, 'dark')
   })
 
-  it('keeps normal toggle strictly dark <-> light while app icon toggles hidden sanguo theme', () => {
+  it('toggles strictly between dark and light themes', () => {
     useLayoutStore.getState().setTheme('dark')
     assert.equal(useLayoutStore.getState().theme, 'dark')
-
     useLayoutStore.getState().toggleTheme()
     assert.equal(useLayoutStore.getState().theme, 'light')
-
     useLayoutStore.getState().toggleTheme()
     assert.equal(useLayoutStore.getState().theme, 'dark')
-
-    // Click app icon -> enters hidden Sanguo campaign mode, remembers 'dark'
-    useLayoutStore.getState().toggleSanguoTheme()
-    assert.equal(useLayoutStore.getState().theme, 'sanguo')
-
-    // Click app icon again -> restores 'dark'
-    useLayoutStore.getState().toggleSanguoTheme()
-    assert.equal(useLayoutStore.getState().theme, 'dark')
-
-    // Switch to light, enter Sanguo, exit Sanguo -> restores 'light'
-    useLayoutStore.getState().setTheme('light')
-    useLayoutStore.getState().toggleSanguoTheme()
-    assert.equal(useLayoutStore.getState().theme, 'sanguo')
-    useLayoutStore.getState().toggleSanguoTheme()
-    assert.equal(useLayoutStore.getState().theme, 'light')
   })
 })

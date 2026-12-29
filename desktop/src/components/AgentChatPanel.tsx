@@ -40,8 +40,6 @@ import {
 import { PromptComposer, type AcpImageAttachment } from './acp/PromptComposer'
 import { SessionProgressTray } from './acp/SessionProgressTray'
 import { BuildWorkerStrip } from './bots/BuildWorkerStrip'
-import { SanguoBuildIcon, SanguoChatFlanks } from './workbench/SanguoArt'
-import { SANGUO_ASSETS } from './workbench/sanguoAssets'
 
 const PERMISSION_MODES: { value: PermissionMode; label: string }[] = [
   { value: 'ask', label: 'Ask' },
@@ -162,8 +160,6 @@ export function AgentChatPanel({ projectId, worktreeId }: Props) {
   const pendingCount = useAcpModalStore((s) => s.promptQueue.length)
   const openHandoffModal = useAcpModalStore((s) => s.openHandoffModal)
 
-  const theme = useLayoutStore((s) => s.theme)
-  const isSanguo = theme === 'sanguo'
   const terminalDockOpen = useLayoutStore((s) => s.terminalDockOpen)
   const setTerminalDockOpen = useLayoutStore((s) => s.setTerminalDockOpen)
   const openBotChat = useLayoutStore((s) => s.openBotChat)
@@ -528,29 +524,18 @@ export function AgentChatPanel({ projectId, worktreeId }: Props) {
   if (!projectId) {
     return (
       <div className="acp-panel">
-        {isSanguo && <SanguoChatFlanks />}
         <EmptyState
-          icon={
-            isSanguo ? (
-              <img src={SANGUO_ASSETS.appIcon} alt="" className="sanguo-hero-emblem" />
-            ) : (
-              <FolderOpen size={22} />
-            )
-          }
-          title={isSanguo ? '虎符已启 · 三国军机处' : 'Welcome to Orca Slim'}
-          description={
-            isSanguo
-              ? '择一本地仓以开军营，调度 Copilot 与 Antigravity 众将协同作战，审阅兵图差异并执掌终端。'
-              : 'Open a local repository or folder workspace to start chatting with Copilot or Antigravity, inspect diffs, and run persistent terminals.'
-          }
+          icon={<FolderOpen size={22} />}
+          title="Welcome to Orca Slim"
+          description="Open a local repository or folder workspace to start chatting with Copilot or Antigravity, inspect diffs, and run persistent terminals."
           action={
             <button
               type="button"
               className="primary"
               onClick={() => void pickAndRegisterProject()}
             >
-              {isSanguo ? <SanguoBuildIcon size={14} /> : <FolderOpen size={13} />}
-              <span>{isSanguo ? '开营入阵 · Open Project' : 'Open Project Folder'}</span>
+              <FolderOpen size={13} />
+              <span>Open Project Folder</span>
             </button>
           }
         />
@@ -562,7 +547,6 @@ export function AgentChatPanel({ projectId, worktreeId }: Props) {
 
   return (
     <div className="acp-panel" data-testid="agent-chat-panel">
-      {isSanguo && <SanguoChatFlanks />}
       {error && (
         <div className="acp-error-banner">
           <span>{error}</span>
@@ -1096,13 +1080,9 @@ export function AgentChatPanel({ projectId, worktreeId }: Props) {
         promptInFlight={promptInFlight}
         draftKey={queueKey}
         placeholder={
-          isSanguo
-            ? isLiveSession
-              ? '主公请下军令… (@lead / @worker / @ea，或 /command)'
-              : '主公请下军令，即刻发兵…'
-            : isLiveSession
-              ? 'Message, @mention, /command, or paste screenshot…'
-              : `Start a ${agent === 'copilot' ? 'Copilot' : 'Antigravity'} session by typing below…`
+          isLiveSession
+            ? 'Message, @mention, /command, or paste screenshot…'
+            : `Start a ${agent === 'copilot' ? 'Copilot' : 'Antigravity'} session by typing below…`
         }
         queuedMessages={sessionQueue}
         appendSnippet={quoteSnippet}

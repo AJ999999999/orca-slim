@@ -1,7 +1,6 @@
 import { Suspense, useEffect } from 'react'
 import { AgentChatPanel } from './components/AgentChatPanel'
 import { AcpModalHost } from './components/acp/AcpModalHost'
-import { CopilotSessionsModal } from './components/acp/CopilotSessionsModal'
 import {
   LazyCommandPalette,
   LazySettingsModal,
@@ -34,10 +33,29 @@ export function App() {
   const refresh = useWorkspaceStore((s) => s.refresh)
 
   const commandPaletteOpen = useLayoutStore((s) => s.commandPaletteOpen)
-  const sessionsModalOpen = useLayoutStore((s) => s.sessionsModalOpen)
   const settingsOpen = useLayoutStore((s) => s.settingsOpen)
 
   useEffect(() => {
+    // Support reproducible URL query seeds for headless visual verification.
+    if (typeof window !== 'undefined') {
+      const qs = new URLSearchParams(window.location.search)
+      if (qs.get('drawer') === 'dag') {
+        useLayoutStore.getState().setDagDrawerOpen(true)
+      }
+      if (qs.get('modal') === 'settings') {
+        useLayoutStore.getState().openSettings('project')
+      }
+    }
+
+    const orcaBridge = (
+      window as Window & {
+        orca?: { onWindowState?: (cb: (state: { maximized: boolean }) => void) => () => void }
+      }
+    ).orca
+    const stopWindowState = orcaBridge?.onWindowState?.(({ maximized }) => {
+      document.documentElement.setAttribute('data-window-maximized', maximized ? 'true' : 'false')
+    })
+
     // Wave 1 (Critical Path): workspace & daemon health + lightweight push subscriptions
     void refresh()
     const stopBridgeSync = initLayoutBridgeSync()
@@ -74,6 +92,7 @@ export function App() {
     const cancelPrefetch = scheduleIdlePrefetch()
 
     return () => {
+      stopWindowState?.()
       cancelWave2()
       cancelPrefetch()
       stopBridgeSync()
@@ -90,81 +109,46 @@ export function App() {
   useEffect(() => {
     const unregister = registerCommands([
       {
-        id: 'workspace.home',
-        title: 'Switch to Launch Home / Ask Helm',
-        subtitle: 'Command deck, health bar, priority inbox & resume context',
+        id: 'workspace.flow',
+        title: 'Switch to Flow Deck',
+        subtitle: 'Ask Helm, priority queue & polymorphic 10-second decision cards',
         category: 'Workspace',
         shortcut: 'Ctrl+1',
-        keywords: ['home', 'helm', 'launch', 'dispatch'],
-        run: () => useLayoutStore.getState().setActiveWorkspace('home'),
-      },
-      {
-        id: 'workspace.mailbox',
-        title: 'Switch to Email Mailbox',
-        subtitle: '3-column decision mailbox, proof cards & Live DAG',
-        category: 'Workspace',
-        shortcut: 'Ctrl+2',
-        keywords: ['mailbox', 'inbox', 'cards', 'dag', 'precedent'],
-        run: () => useLayoutStore.getState().setActiveWorkspace('mailbox'),
-      },
-      {
-        id: 'workspace.bots',
-        title: 'Switch to Bot Studio',
-        subtitle: 'Declarative bots/{id}/ config, SOUL & MEMORY',
-        category: 'Workspace',
-        shortcut: 'Ctrl+3',
-        keywords: ['bots', 'studio', 'support', 'ea', 'zpd'],
-        run: () => useLayoutStore.getState().setActiveWorkspace('bots'),
+        keywords: ['flow', 'deck', 'helm', 'inbox', 'cards', 'home'],
+        run: () => useLayoutStore.getState().setActiveWorkspace('flow'),
       },
       {
         id: 'workspace.build',
-        title: 'Switch to Live Chat / Terminal',
-        subtitle: 'Agent chat, diffs, file editor & terminal dock',
+        title: 'Switch to Focus Workbench',
+        subtitle: 'Agent chat, diffs, file editor, War Room & terminal dock',
         category: 'Workspace',
-        shortcut: 'Ctrl+4',
-        keywords: ['build', 'chat', 'code', 'live', 'terminal'],
+        shortcut: 'Ctrl+2',
+        keywords: ['build', 'focus', 'workbench', 'chat', 'code', 'terminal'],
         run: () => useLayoutStore.getState().setActiveWorkspace('build'),
       },
       {
-        id: 'workspace.triage',
-        title: 'Switch to Triage Workspace',
-        subtitle: 'Decision Gates, Action Outbox & Live Queue',
+        id: 'workbench.toggleDagDrawer',
+        title: 'Toggle Campaign Live DAG Drawer',
+        subtitle: 'Inspect running nodes, critical path & steering notes',
         category: 'Workspace',
-        keywords: ['triage', 'inbox', 'outbox', 'review', 'decision', 'gate', 'queue'],
-        run: () => useLayoutStore.getState().openTriage(),
-      },
-      {
-        id: 'workspace.fleet',
-        title: 'Switch to Fleet Workspace',
-        subtitle: 'Standing bots, War Room, scorecards & campaigns',
-        category: 'Workspace',
-        keywords: ['fleet', 'bots', 'warroom', 'scorecard', 'apps', 'campaigns'],
-        run: () => useLayoutStore.getState().openFleet(),
-      },
-      {
-        id: 'workspace.memory',
-        title: 'Switch to Memory Workspace',
-        subtitle: 'Ledger rules, AI Vault, 9–5 briefings & Watchdog health',
-        category: 'Workspace',
-        shortcut: 'Ctrl+5',
-        keywords: ['memory', 'ledger', 'vault', 'briefings', 'watchdog', 'knowledge'],
-        run: () => useLayoutStore.getState().openMemory(),
+        shortcut: 'Ctrl+3',
+        keywords: ['dag', 'campaign', 'pipeline', 'graph', 'drawer'],
+        run: () => useLayoutStore.getState().toggleDagDrawer(),
       },
       {
         id: 'workbench.toggleCommandPalette',
         title: 'Toggle Command Palette',
         category: 'Workbench',
-        shortcut: 'Ctrl+K',
         keywords: ['commands', 'palette', 'search'],
         run: () => useLayoutStore.getState().toggleCommandPalette(),
       },
       {
         id: 'sessions.openAllCopilot',
         title: 'All Copilot Sessions (Browse, Rename & Label)',
-        subtitle: 'Search all Orca & Copilot CLI sessions across workspaces',
+        subtitle: 'Opens inside Settings & Sessions split modal',
         category: 'Sessions',
         keywords: ['copilot', 'sessions', 'history', 'rename', 'label', 'resume', 'cli'],
-        run: () => useLayoutStore.getState().setSessionsModalOpen(true),
+        run: () => useLayoutStore.getState().openSettings('project'),
       },
       {
         id: 'workbench.openProjectFolder',
@@ -314,78 +298,33 @@ export function App() {
         },
       },
       {
-        id: 'workbench.toggleVault',
-        title: 'Open AI Vault & Insights',
-        category: 'Memory',
-        shortcut: 'Ctrl+Shift+V',
-        keywords: ['search', 'fts5', 'insights', 'memory', 'vault'],
-        run: () => useLayoutStore.getState().openMemory('vault'),
-      },
-      {
-        id: 'workbench.openMemoryRules',
-        title: 'Open Ledger Rules & Memory',
-        category: 'Memory',
-        keywords: ['ledger', 'rules', 'knowledge', 'promote'],
-        run: () => useLayoutStore.getState().openMemory('rules'),
-      },
-      {
-        id: 'workbench.openWatchdogHealth',
-        title: 'Open Watchdog & Setup Health',
-        category: 'Memory',
-        keywords: ['watchdog', 'health', 'briefings', 'waivers'],
-        run: () => useLayoutStore.getState().openMemory('health'),
-      },
-      {
-        id: 'workbench.toggleDecisionInbox',
-        title: 'Open Decision Gates (Triage)',
-        category: 'Triage',
-        shortcut: 'Ctrl+Shift+I',
-        keywords: ['inbox', 'decision', 'gate', 'review', 'pack'],
-        run: () => useLayoutStore.getState().openTriage('gates'),
-      },
-      {
-        id: 'workbench.openActionOutbox',
-        title: 'Open Action Outbox (Triage)',
-        category: 'Triage',
-        keywords: ['outbox', 'approve', 'jira', 'mr', 'deploy'],
-        run: () => useLayoutStore.getState().openTriage('outbox'),
-      },
-      {
-        id: 'workbench.toggleReviewQueue',
-        title: 'Open Live Queue & Pressure (Triage)',
-        category: 'Triage',
-        keywords: ['review', 'queue', 'scheduler', 'wip', 'rho'],
-        run: () => useLayoutStore.getState().openTriage('queue'),
-      },
-      {
-        id: 'workbench.toggleBotScorecard',
-        title: 'Open Bot Scorecard & Fleet',
-        category: 'Fleet',
-        shortcut: 'Ctrl+Shift+B',
-        keywords: ['bots', 'scorecard', 'eval', 'apps', 'campaigns'],
-        run: () => useLayoutStore.getState().openFleet('overview', 'bots'),
-      },
-      {
         id: 'workbench.openSettings',
-        title: 'Open Workspace Settings',
+        title: 'Open Settings & Copilot Sessions',
         category: 'Settings',
         shortcut: 'Ctrl+,',
-        keywords: ['config', 'env', 'project'],
+        keywords: ['config', 'env', 'project', 'sessions'],
         run: () => useLayoutStore.getState().openSettings('project'),
       },
       {
-        id: 'workbench.openMcpSettings',
-        title: 'Configure MCP Servers',
+        id: 'workbench.openHooksSettings',
+        title: 'Hooks, Guardrails & MCP Servers',
         category: 'Settings',
-        keywords: ['mcp', 'tools', 'stdio', 'http'],
-        run: () => useLayoutStore.getState().openSettings('mcp'),
+        keywords: ['hooks', 'guardrails', 'mcp', 'scripts', 'yaml'],
+        run: () => useLayoutStore.getState().openSettings('hooks'),
       },
       {
-        id: 'workbench.openHooksSettings',
-        title: 'Inspect & Run orca.yaml Hooks',
+        id: 'workbench.openRoutingSettings',
+        title: 'Model Routing & Auto-Discovery',
         category: 'Settings',
-        keywords: ['hooks', 'scripts', 'trust', 'yaml'],
-        run: () => useLayoutStore.getState().openSettings('hooks'),
+        keywords: ['routing', 'models', 'copilot', 'reviewer'],
+        run: () => useLayoutStore.getState().openSettings('routing'),
+      },
+      {
+        id: 'workbench.openSkillsSettings',
+        title: 'Skills Registry & Bot Studio',
+        category: 'Settings',
+        keywords: ['skills', 'bots', 'studio', 'soul'],
+        run: () => useLayoutStore.getState().openSettings('skills'),
       },
       {
         id: 'workbench.refreshWorkspace',
@@ -407,27 +346,17 @@ export function App() {
       if (!e.shiftKey && !e.altKey) {
         if (key === '1') {
           e.preventDefault()
-          useLayoutStore.getState().setActiveWorkspace('home')
+          useLayoutStore.getState().setActiveWorkspace('flow')
           return
         }
         if (key === '2') {
           e.preventDefault()
-          useLayoutStore.getState().setActiveWorkspace('mailbox')
+          useLayoutStore.getState().setActiveWorkspace('build')
           return
         }
         if (key === '3') {
           e.preventDefault()
-          useLayoutStore.getState().setActiveWorkspace('bots')
-          return
-        }
-        if (key === '4') {
-          e.preventDefault()
-          useLayoutStore.getState().setActiveWorkspace('build')
-          return
-        }
-        if (key === '5') {
-          e.preventDefault()
-          useLayoutStore.getState().openMemory()
+          useLayoutStore.getState().toggleDagDrawer()
           return
         }
         if (key === 'o') {
@@ -435,12 +364,7 @@ export function App() {
           void useWorkspaceStore.getState().pickAndRegisterProject()
           return
         }
-        if (key === 'k') {
-          e.preventDefault()
-          useLayoutStore.getState().toggleCommandPalette()
-          return
-        }
-        if (e.key === '`') {
+        if (key === '`') {
           e.preventDefault()
           useLayoutStore.getState().toggleTerminalDock()
           return
@@ -462,15 +386,9 @@ export function App() {
         } else if (key === 'e') {
           e.preventDefault()
           useLayoutStore.getState().toggleBuildInspector('editor')
-        } else if (key === 'v') {
+        } else if (key === 'p') {
           e.preventDefault()
-          useLayoutStore.getState().openMemory('vault')
-        } else if (key === 'i') {
-          e.preventDefault()
-          useLayoutStore.getState().openTriage('gates')
-        } else if (key === 'b') {
-          e.preventDefault()
-          useLayoutStore.getState().openFleet('overview', 'bots')
+          useLayoutStore.getState().toggleCommandPalette()
         }
       }
     }
@@ -498,7 +416,6 @@ export function App() {
           <LazySettingsModal />
         </Suspense>
       )}
-      {sessionsModalOpen && <CopilotSessionsModal />}
       <AcpModalHost projectId={activeProjectId} worktreeId={activeWorktreeId} />
     </>
   )

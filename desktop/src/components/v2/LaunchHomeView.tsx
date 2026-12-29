@@ -288,7 +288,7 @@ export function LaunchHomeView() {
                 className="v2-btn v2-btn-sm"
                 onClick={() => {
                   setSelectedFolder('inbox')
-                  setActiveWorkspace('mailbox')
+                  setActiveWorkspace('flow')
                 }}
               >
                 <span>Open Mailbox ({inboxCount})</span>
@@ -547,7 +547,7 @@ export function LaunchHomeView() {
                           onClick={() => {
                             selectCard(c.id)
                             setSelectedFolder('inbox')
-                            setActiveWorkspace('mailbox')
+                            setActiveWorkspace('flow')
                           }}
                         >
                           <span className={`v2-sev-dot v2-sev-${c.severity}`} aria-hidden="true" />
@@ -568,7 +568,7 @@ export function LaunchHomeView() {
                   className="v2-link-btn"
                   onClick={() => {
                     setSelectedFolder('inbox')
-                    setActiveWorkspace('mailbox')
+                    setActiveWorkspace('flow')
                   }}
                 >
                   <span>Open Mailbox</span>
@@ -589,7 +589,7 @@ export function LaunchHomeView() {
                       className="v2-resume-card"
                       onClick={() => {
                         setSelectedCampaign('camp-blazor', 'dag')
-                        setActiveWorkspace('mailbox')
+                        setActiveWorkspace('flow')
                       }}
                     >
                       <div className="v2-resume-top">
@@ -653,7 +653,7 @@ export function LaunchHomeView() {
                   className="v2-btn v2-sleep-cta"
                   onClick={() => {
                     setSelectedFolder('ea_maintenance')
-                    setActiveWorkspace('mailbox')
+                    setActiveWorkspace('flow')
                   }}
                 >
                   <Moon size={13} />

@@ -56,9 +56,13 @@ function parseLabelsInput(raw: string): string[] {
   return out
 }
 
-export function CopilotSessionsModal() {
-  const open = useLayoutStore((s) => s.sessionsModalOpen)
-  const setOpen = useLayoutStore((s) => s.setSessionsModalOpen)
+export function CopilotSessionsCatalog({
+  onOpened,
+  autoFocusSearch = false,
+}: {
+  onOpened?: () => void
+  autoFocusSearch?: boolean
+}) {
   const setActiveWorkspace = useLayoutStore((s) => s.setActiveWorkspace)
   const setTerminalDockOpen = useLayoutStore((s) => s.setTerminalDockOpen)
 
@@ -88,21 +92,8 @@ export function CopilotSessionsModal() {
   const [copiedKey, setCopiedKey] = useState<string | null>(null)
 
   useEffect(() => {
-    if (!open) return
     void loadAllCopilotSessions()
-  }, [open, loadAllCopilotSessions])
-
-  useEffect(() => {
-    if (!open) return
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && !editingKey) {
-        e.preventDefault()
-        setOpen(false)
-      }
-    }
-    window.addEventListener('keydown', onKeyDown)
-    return () => window.removeEventListener('keydown', onKeyDown)
-  }, [open, editingKey, setOpen])
+  }, [loadAllCopilotSessions])
 
   const allLabels = useMemo(() => {
     const counts = new Map<string, number>()
@@ -157,8 +148,6 @@ export function CopilotSessionsModal() {
     return { filtered: kept, hiddenNoiseCount: hiddenNoise }
   }, [allCopilotSessions, scope, activeWorktreeId, selectedLabel, query, showNoise])
 
-  if (!open) return null
-
   const startEdit = (item: CopilotSessionCatalogItem) => {
     setEditingKey(item.key)
     setTitleDraft(item.title ?? item.auto_name ?? '')
@@ -189,7 +178,7 @@ export function CopilotSessionsModal() {
       }
       await useSessionStore.getState().loadForWorktree(item.worktree_id)
       await selectSession(item.session_id)
-      setOpen(false)
+      onOpened?.()
       return
     }
     if (item.native_session_id && item.project_id && item.worktree_id) {
@@ -200,7 +189,7 @@ export function CopilotSessionsModal() {
         selectWorktree(item.worktree_id)
       }
       await attachNativeCliSession(item.project_id, item.worktree_id, item.native_session_id)
-      setOpen(false)
+      onOpened?.()
       return
     }
     if (item.native_session_id && item.cwd) {
@@ -218,7 +207,7 @@ export function CopilotSessionsModal() {
         if (targetWt) {
           selectWorktree(targetWt.id)
           await attachNativeCliSession(proj.id, targetWt.id, item.native_session_id)
-          setOpen(false)
+          onOpened?.()
         }
       }
     }
@@ -244,7 +233,7 @@ export function CopilotSessionsModal() {
     if (res.ptyId) {
       useTerminalStore.getState().selectPty(res.ptyId)
     }
-    setOpen(false)
+    onOpened?.()
   }
 
   const handleCopyResume = (item: CopilotSessionCatalogItem) => {
@@ -255,54 +244,39 @@ export function CopilotSessionsModal() {
   }
 
   return (
-    <div
-      className="acp-modal-backdrop"
-      data-testid="copilot-sessions-modal"
-      onClick={() => setOpen(false)}
-    >
-      <div className="acp-modal wide" onClick={(e) => e.stopPropagation()}>
-        <div className="acp-modal-header">
-          <div className="acp-modal-title">
-            <MessagesSquare size={16} />
-            <span>All Copilot Sessions</span>
-            <span className="acp-pill mono">
-              {filtered.length === allCopilotSessions.length
-                ? allCopilotSessions.length
-                : `${filtered.length} / ${allCopilotSessions.length}`}
-            </span>
-          </div>
-          <div className="row-tight">
-            <button
-              type="button"
-              className="acp-btn acp-btn-ghost acp-btn-xs"
-              disabled={loadingAllCopilot}
-              onClick={() => void loadAllCopilotSessions()}
-              title="Refresh sessions from Orca DB and ~/.copilot/session-state"
-            >
-              <RefreshCw size={12} className={loadingAllCopilot ? 'acp-spin' : undefined} />
-              <span>Refresh</span>
-            </button>
-            <button
-              type="button"
-              className="icon-btn"
-              onClick={() => setOpen(false)}
-              aria-label="Close Copilot sessions"
-            >
-              <X size={14} />
-            </button>
-          </div>
+    <div style={{ display: 'flex', flexDirection: 'column', flex: 1, minHeight: 0, minWidth: 0 }} data-testid="copilot-sessions-catalog">
+      <div className="acp-modal-header">
+        <div className="acp-modal-title">
+          <MessagesSquare size={15} />
+          <span>All Copilot Sessions</span>
+          <span className="acp-pill mono">
+            {filtered.length === allCopilotSessions.length
+              ? allCopilotSessions.length
+              : `${filtered.length} / ${allCopilotSessions.length}`}
+          </span>
         </div>
+        <button
+          type="button"
+          className="acp-btn acp-btn-ghost acp-btn-xs"
+          disabled={loadingAllCopilot}
+          onClick={() => void loadAllCopilotSessions()}
+          title="Refresh sessions from Orca DB and ~/.copilot/session-state"
+        >
+          <RefreshCw size={12} className={loadingAllCopilot ? 'acp-spin' : undefined} />
+          <span>Refresh</span>
+        </button>
+      </div>
 
-        <div className="acp-sessions-modal-toolbar">
-          <div className="acp-sessions-search-wrap">
-            <Search size={13} className="muted-icon" />
-            <input
-              className="acp-sessions-search-input"
-              placeholder="Search by name, label, project, folder, model, or session ID…"
-              value={query}
-              autoFocus
-              onChange={(e) => setQuery(e.target.value)}
-            />
+      <div className="acp-sessions-modal-toolbar">
+        <div className="acp-sessions-search-wrap">
+          <Search size={13} className="muted-icon" />
+          <input
+            className="acp-sessions-search-input"
+            placeholder="Search by name, label, project, folder, model, or session ID…"
+            value={query}
+            autoFocus={autoFocusSearch}
+            onChange={(e) => setQuery(e.target.value)}
+          />
             {query && (
               <button
                 type="button"
@@ -566,6 +540,46 @@ export function CopilotSessionsModal() {
             })
           )}
         </div>
+      </div>
+  )
+}
+
+export function CopilotSessionsModal() {
+  const open = useLayoutStore((s) => s.sessionsModalOpen)
+  const setOpen = useLayoutStore((s) => s.setSessionsModalOpen)
+
+  useEffect(() => {
+    if (!open) return
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault()
+        setOpen(false)
+      }
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [open, setOpen])
+
+  if (!open) return null
+
+  return (
+    <div
+      className="acp-modal-backdrop"
+      data-testid="copilot-sessions-modal"
+      onClick={() => setOpen(false)}
+    >
+      <div className="acp-modal wide lg-glass-overlay" onClick={(e) => e.stopPropagation()}>
+        <div style={{ display: 'flex', justifyContent: 'flex-end', padding: 'var(--space-1) var(--space-2) 0' }}>
+          <button
+            type="button"
+            className="icon-btn"
+            onClick={() => setOpen(false)}
+            aria-label="Close Copilot sessions"
+          >
+            <X size={14} />
+          </button>
+        </div>
+        <CopilotSessionsCatalog onOpened={() => setOpen(false)} autoFocusSearch />
       </div>
     </div>
   )

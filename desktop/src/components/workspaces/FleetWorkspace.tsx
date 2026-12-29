@@ -6,12 +6,9 @@ import { useLayoutStore } from '../../stores/layoutStore'
 import { BotHomeChatPanel } from '../bots/BotHomeChatPanel'
 import { BotScorecardPanel } from '../bots/BotScorecardPanel'
 import { PanelErrorBoundary } from '../workbench/PanelErrorBoundary'
-import { SanguoBotIcon, SanguoFleetIcon } from '../workbench/SanguoArt'
 
 export function FleetWorkspace() {
   const fleetSelection = useLayoutStore((s) => s.fleetSelection)
-  const theme = useLayoutStore((s) => s.theme)
-  const isSanguo = theme === 'sanguo'
   const setFleetSelection = useLayoutStore((s) => s.setFleetSelection)
   const openTriage = useLayoutStore((s) => s.openTriage)
 
@@ -64,13 +61,9 @@ export function FleetWorkspace() {
               className={`ws-master-row ${fleetSelection === GROUP_CHAT_ID ? 'active' : ''}`}
               onClick={() => setFleetSelection(GROUP_CHAT_ID)}
             >
-              {isSanguo ? (
-                <SanguoFleetIcon size={14} className="sanguo-vec-icon" />
-              ) : (
-                <Users size={13} className="muted-icon" />
-              )}
+              <Users size={13} className="muted-icon" />
               <span className="truncate" style={{ flex: 1 }}>
-                {isSanguo ? '中军帐 · War Room' : 'Multi-Bot War Room'}
+                Multi-Bot War Room
               </span>
               {(threads[GROUP_CHAT_ID]?.length ?? 0) > 0 && (
                 <span className="badge badge-muted mono">{threads[GROUP_CHAT_ID].length}</span>
@@ -105,11 +98,7 @@ export function FleetWorkspace() {
                     title={`${bot.display_name} (@${bot.bot_id}) · ${bot.active_items} active · ${bot.review_ready_count} ready`}
                   >
                     <span className={`bot-status-dot ${dotClass}`} />
-                    {isSanguo ? (
-                      <SanguoBotIcon botId={bot.bot_id} size={14} />
-                    ) : (
-                      <Bot size={12} className="muted-icon" />
-                    )}
+                    <Bot size={12} className="muted-icon" />
                     <span className="truncate" style={{ flex: 1 }}>
                       {bot.display_name}
                     </span>

@@ -155,18 +155,11 @@ select optgroup {
 }
 
 .dark select,
-.sanguo select {
-  color-scheme: dark;
-}
 
 .light select {
   color-scheme: light;
 }
 
-.sanguo select option:checked {
-  background-color: var(--accent);
-  color: var(--primary);
-}
 
 input::placeholder,
 textarea::placeholder {
@@ -523,10 +516,6 @@ button.secondary:disabled {
   border-radius: var(--shell-card-radius);
 }
 
-.wb-workspace-card > :not(.sanguo-war-map-bg) {
-  position: relative;
-  z-index: 1;
-}
 
 .wb-center-pane {
   height: 100%;
@@ -537,9 +526,6 @@ button.secondary:disabled {
   background: var(--chat-canvas);
 }
 
-.sanguo .wb-center-pane {
-  background: transparent;
-}
 
 /* 1px hairline split dividers with wide invisible grab zone */
 .wb-separator {
@@ -817,10 +803,6 @@ button.secondary:disabled {
   padding: var(--space-1) var(--space-1-5) var(--space-2) var(--space-2);
 }
 
-.wb-sidebar > :not(.sanguo-sidebar-ornament) {
-  position: relative;
-  z-index: 1;
-}
 
 .sidebar-section {
   padding: var(--space-1-5) 0 var(--space-2);
@@ -1640,8 +1622,7 @@ button.secondary:disabled {
 .modal-backdrop {
   position: fixed;
   inset: 0;
-  background: rgb(0 0 0 / 0.48);
-  backdrop-filter: blur(4px);
+  background: rgb(0 0 0 / 0.52);
   display: flex;
   align-items: center;
   justify-content: center;

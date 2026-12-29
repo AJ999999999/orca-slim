@@ -1,6 +1,6 @@
 /* Orca Slim Design Tokens — Single Source of Truth (see root DESIGN.md)
-   Primary foundation: Microsoft Fluent 2 (4px spatial grid, corner radius ramp, 1px strokes, 6-tier breakpoints)
-   Scoped layout principles: Apple HIG (hierarchy, progressive disclosure, whitespace restraint, safe areas) */
+   Amended to Duoasa/Liquid-Glass-Design-Spec (High-Density Electron Adaptation)
+   Theme classes: `.dark` and `.light` on <html> (Sanguo theme retired in v2.2 Phase 4). */
 
 @font-face {
   font-family: 'Geist';
@@ -12,7 +12,7 @@
 
 :root {
   /* -----------------------------------------------------------------------
-     Spacing Scale (Fluent 2 4px base unit + 2/6/10px icon-alignment steps)
+     Spacing Scale (Duoasa 4/8/10/12/16/20/24/32 + micro alignment steps)
      ----------------------------------------------------------------------- */
   --space-0: 0px;
   --space-0-5: 2px;
@@ -27,61 +27,66 @@
   --space-8: 32px;
   --space-10: 40px;
   --space-12: 48px;
+  --glass-group-spacing: var(--space-2-5);
 
   /* -----------------------------------------------------------------------
-     Corner Radius Ramp (Fluent 2)
+     Concentric Continuous Corner Radii (Duoasa tokens.json)
+     R_inner = max(0, R_outer - inset)
      ----------------------------------------------------------------------- */
   --radius-none: 0px;
-  --radius-xs: 2px;
-  --radius-sm: 4px;
-  --radius-md: 6px;
-  --radius-lg: 8px;
-  --radius-xl: 12px;
-  --radius: var(--radius-lg);
-  --radius-pill: 999px;
+  --radius-xs: 8px;
+  --radius-sm: 10px;
+  --radius-md: 12px;
+  --radius-lg: 14px;
+  --radius-xl: 16px;
+  --radius-2xl: 22px;
+  --radius-3xl: 24px;
+  --radius: var(--radius-md);
+  --radius-pill: 9999px;
+  --radius-window: var(--radius-xl);
 
   /* -----------------------------------------------------------------------
-     Stroke Widths (Fluent 2)
+     Hairline Strokes (1px default; 0.5px gated on HiDPI >= 1.5dppx)
      ----------------------------------------------------------------------- */
   --stroke-thin: 1px;
   --stroke-thick: 2px;
+  --lg-hairline-width: 1px;
 
   /* -----------------------------------------------------------------------
-     Control Heights & Shell Geometry
+     Control Heights (Duoasa 4 strict tiers) & Shell Geometry
      ----------------------------------------------------------------------- */
-  --control-h-xs: 22px;
-  --control-h-sm: 26px;
-  --control-h-md: 32px;
-  --control-h-lg: 36px;
+  --control-h-xs: 20px;
+  --control-h-sm: 28px;
+  --control-h-md: 36px;
+  --control-h-lg: 44px;
 
-  --app-header-height: var(--control-h-lg);
-  --topbar-height: var(--control-h-lg);
-  --rail-width: 44px;
+  --app-header-height: 38px;
+  --topbar-height: 38px;
   --statusbar-height: 24px;
-  --shell-card-inset: var(--space-1-5);
-  --shell-card-radius: var(--radius-lg);
+  --shell-card-inset: var(--space-2);
+  --shell-card-radius: var(--radius-md);
   --pill-height: var(--control-h-sm);
-  --pane-card-header-height: 28px;
+  --pane-card-header-height: 30px;
   --grid-card-min: 280px;
-  --chat-content-width: 76%;
-  --chat-flank-width: 12%;
-  --chat-content-max-width: 76%;
+  --chat-content-width: 82%;
+  --chat-flank-width: 9%;
+  --chat-content-max-width: 82%;
 
-  /* Safe-area insets (Apple HIG) */
+  /* Safe-area insets */
   --safe-top: env(safe-area-inset-top, 0px);
   --safe-right: env(safe-area-inset-right, 0px);
   --safe-bottom: env(safe-area-inset-bottom, 0px);
   --safe-left: env(safe-area-inset-left, 0px);
 
-  /* Reference breakpoints (Fluent 2 6-tier) */
+  /* Reference breakpoints */
   --bp-sm: 480px;
   --bp-md: 640px;
   --bp-lg: 1024px;
-  --bp-xl: 1366px;
+  --bp-xl: 1280px;
   --bp-2xl: 1920px;
 
   /* -----------------------------------------------------------------------
-     Typography Scale & Line Heights
+     Typography Scale (Duoasa 8-step + dense workbench compatibility)
      ----------------------------------------------------------------------- */
   --font-sans: 'Geist', 'Segoe UI Variable', 'Segoe UI', -apple-system, BlinkMacSystemFont, sans-serif;
   --font-mono:
@@ -93,13 +98,29 @@
   --text-sm: 13px;
   --text-base: 14px;
   --text-md: 15px;
-  --text-lg: 18px;
-  --text-xl: 22px;
+  --text-lg: 20px;
+  --text-xl: 24px;
 
   --leading-tight: 1.25;
   --leading-snug: 1.35;
   --leading-normal: 1.45;
   --leading-relaxed: 1.55;
+
+  /* Motion Tokens (Duoasa tokens.json) */
+  --motion-hover: 140ms ease-out;
+  --motion-press: 90ms ease-out;
+  --motion-disclosure: 240ms cubic-bezier(0.22, 1, 0.36, 1);
+  --motion-stage: 380ms cubic-bezier(0.22, 1, 0.36, 1);
+
+  /* Luminous Pastel Semantic Accents (Duoasa tokens.json) */
+  --lg-accent-blue: #5c94fa;
+  --lg-accent-emerald: #4cdb90;
+  --lg-accent-emerald-glass: rgba(46, 219, 122, 0.4);
+  --lg-accent-emerald-solid: #29b86b;
+  --lg-accent-amber: #fabe52;
+  --lg-accent-violet: #ad8fff;
+  --lg-accent-cyan: #52d1eb;
+  --lg-accent-coral: #ff7a75;
 
   /* Z-index layers */
   --z-panel: 10;
@@ -109,411 +130,355 @@
   --z-palette: 80;
 }
 
-/* Light theme (matches Orca :root) */
+@media (min-resolution: 1.5dppx) {
+  :root {
+    --lg-hairline-width: 0.5px;
+  }
+}
+
+html[data-window-maximized='true'] {
+  --radius-window: 0px;
+}
+
+/* Light theme (.light) */
 :root,
 .light {
   color-scheme: light;
 
-  --background: #ffffff;
+  --background: #f3f6fb;
   --editor-surface: #ffffff;
-  --foreground: #0a0a0a;
+  --foreground: #0f172a;
   --card: #ffffff;
-  --card-foreground: #0a0a0a;
-  --popover: #ffffff;
-  --popover-foreground: #0a0a0a;
-  --primary: #171717;
-  --primary-foreground: #fafafa;
-  --secondary: #f5f5f5;
-  --secondary-foreground: #171717;
-  --muted: #f5f5f5;
-  --muted-foreground: #696969;
-  --accent: #f5f5f5;
-  --accent-foreground: #171717;
-  --border: #e5e5e5;
-  --input: #e5e5e5;
-  --ring: #a1a1a1;
+  --card-foreground: #0f172a;
+  --popover: rgba(255, 255, 255, 0.92);
+  --popover-foreground: #0f172a;
+  --primary: #0f172a;
+  --primary-foreground: #f8fafc;
+  --secondary: #e8eef6;
+  --secondary-foreground: #0f172a;
+  --muted: #edf2f8;
+  --muted-foreground: #526074;
+  --accent: #e2e9f3;
+  --accent-foreground: #0f172a;
+  --border: rgba(15, 23, 42, 0.1);
+  --input: rgba(15, 23, 42, 0.14);
+  --ring: rgba(92, 148, 250, 0.55);
 
-  --worktree-sidebar: #f5f5f5;
-  --worktree-sidebar-foreground: #0a0a0a;
-  --worktree-sidebar-accent: #eaeaea;
-  --worktree-sidebar-accent-foreground: #171717;
-  --worktree-sidebar-border: #e5e5e5;
-  --worktree-sidebar-section-divider: #d4d4d8;
-  --sidebar: #fafafa;
-  --sidebar-border: #e5e5e5;
-  --shell-frame: var(--worktree-sidebar);
+  --worktree-sidebar: #eaf0f8;
+  --worktree-sidebar-foreground: #0f172a;
+  --worktree-sidebar-accent: #dde6f2;
+  --worktree-sidebar-accent-foreground: #0f172a;
+  --worktree-sidebar-border: rgba(15, 23, 42, 0.08);
+  --worktree-sidebar-section-divider: rgba(15, 23, 42, 0.12);
+  --sidebar: #f4f7fc;
+  --sidebar-border: rgba(15, 23, 42, 0.08);
+  --shell-frame: var(--background);
 
   --floating-surface: rgba(255, 255, 255, 0.88);
-  --dialog-surface: color-mix(in srgb, var(--background) 96%, transparent);
-  --floating-border: rgb(0 0 0 / 0.14);
-  --menu-border: rgb(0 0 0 / 0.08);
-  --menu-separator: rgb(0 0 0 / 0.07);
-  --shadow-floating: 0 10px 24px rgb(0 0 0 / 0.12);
-  --shadow-sm: 0 1px 2px rgb(0 0 0 / 0.06);
-  --shadow-md: 0 8px 24px rgb(0 0 0 / 0.12);
-  --shadow-lg: 0 16px 40px rgb(0 0 0 / 0.18);
+  --dialog-surface: rgba(255, 255, 255, 0.92);
+  --floating-border: rgba(15, 23, 42, 0.12);
+  --menu-border: rgba(15, 23, 42, 0.09);
+  --menu-separator: rgba(15, 23, 42, 0.07);
+  --shadow-floating: 0 10px 28px rgba(15, 23, 42, 0.12);
+  --shadow-sm: 0 1px 2px rgba(15, 23, 42, 0.06);
+  --shadow-md: 0 8px 24px rgba(15, 23, 42, 0.12);
+  --shadow-lg: 0 18px 42px rgba(15, 23, 42, 0.16);
 
-  --tab-contrast-mix: 12%;
-  --tab-active-base: var(--background);
+  /* Duoasa Liquid Glass Material Tokens (.light) */
+  --lg-shell-bg:
+    radial-gradient(960px 380px at 50% -10%, rgba(92, 148, 250, 0.18), transparent 64%),
+    radial-gradient(640px 280px at 88% 106%, rgba(82, 209, 235, 0.12), transparent 60%),
+    #edf2f9;
+  --lg-shell-bg-alert:
+    radial-gradient(960px 380px at 50% -10%, rgba(250, 190, 82, 0.2), transparent 64%),
+    #f3f0e8;
+  --lg-inset-matte: rgba(255, 255, 255, 0.92);
+  --lg-inset-card: rgba(243, 246, 251, 0.88);
+  --lg-status-pill: rgba(255, 255, 255, 0.72);
+  --lg-segment-track: rgba(15, 23, 42, 0.06);
+  --lg-input-field: rgba(255, 255, 255, 0.88);
+  --lg-hairline: rgba(15, 23, 42, 0.09);
+  --lg-hairline-strong: rgba(15, 23, 42, 0.16);
+  --lg-focus-ring: rgba(92, 148, 250, 0.65);
+  --lg-glass-ctrl-bg: linear-gradient(180deg, rgba(255, 255, 255, 0.86) 0%, rgba(241, 245, 249, 0.7) 100%);
+  --lg-glass-ctrl-border: rgba(15, 23, 42, 0.12);
+  --lg-glass-ctrl-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.95), 0 2px 6px rgba(15, 23, 42, 0.08);
+  --lg-glass-overlay-bg: rgba(255, 255, 255, 0.88);
+  --lg-glass-overlay-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.95), 0 16px 38px rgba(15, 23, 42, 0.16);
+  --lg-cta-emerald: linear-gradient(180deg, rgba(41, 184, 107, 0.96) 0%, rgba(20, 142, 82, 0.98) 100%);
+  --lg-cta-emerald-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.35), 0 4px 14px rgba(41, 184, 107, 0.25);
+  --lg-cta-indigo: linear-gradient(180deg, rgba(92, 148, 250, 0.95) 0%, rgba(56, 108, 224, 0.98) 100%);
+  --lg-banner-amber-bg: rgba(250, 190, 82, 0.14);
+  --lg-banner-amber-border: rgba(202, 138, 4, 0.36);
+
+  --tab-contrast-mix: 10%;
+  --tab-active-base: var(--card);
   --tab-active: color-mix(in srgb, var(--foreground) var(--tab-contrast-mix), var(--tab-active-base));
   --pill-hover-mix: 5%;
   --pill-hover-bg: color-mix(in srgb, var(--foreground) var(--pill-hover-mix), transparent);
-  --toolbar-field: color-mix(in srgb, black 5%, var(--shell-frame));
-  --split-divider: #d4d4d8;
-  --split-divider-hover: #71717a;
+  --toolbar-field: rgba(255, 255, 255, 0.72);
+  --split-divider: rgba(15, 23, 42, 0.1);
+  --split-divider-hover: rgba(92, 148, 250, 0.65);
 
-  /* Native chat tokens */
-  --chat-canvas: var(--background);
-  --chat-foreground: color-mix(in srgb, var(--foreground) 88%, var(--chat-canvas));
-  --chat-foreground-strong: color-mix(in srgb, var(--foreground) 98%, var(--chat-canvas));
+  --chat-canvas: var(--card);
+  --chat-foreground: color-mix(in srgb, var(--foreground) 90%, var(--chat-canvas));
+  --chat-foreground-strong: var(--foreground);
   --chat-foreground-faint: var(--muted-foreground);
   --chat-user-surface: color-mix(in srgb, var(--foreground) 4%, var(--chat-canvas));
-  --chat-user-border: color-mix(in srgb, var(--foreground) 8%, var(--chat-canvas));
-  --chat-code-surface: color-mix(in srgb, var(--foreground) 2.5%, var(--chat-canvas));
-  --chat-inline-code-surface: color-mix(in srgb, var(--foreground) 4.5%, var(--chat-canvas));
-  --chat-inline-code-border: color-mix(in srgb, var(--foreground) 9%, var(--chat-canvas));
-  --chat-composer-surface: var(--background);
-  --chat-composer-border: color-mix(in srgb, var(--foreground) 12%, var(--chat-canvas));
-  --chat-focus-ring: color-mix(in srgb, var(--foreground) 40%, transparent);
+  --chat-user-border: color-mix(in srgb, var(--foreground) 9%, var(--chat-canvas));
+  --chat-code-surface: rgba(15, 23, 42, 0.035);
+  --chat-inline-code-surface: rgba(15, 23, 42, 0.055);
+  --chat-inline-code-border: rgba(15, 23, 42, 0.09);
+  --chat-composer-surface: var(--card);
+  --chat-composer-border: rgba(15, 23, 42, 0.14);
+  --chat-focus-ring: rgba(92, 148, 250, 0.45);
 
-  /* Semantic & status (reserved strictly for state) */
-  --destructive: #e40014;
+  --destructive: #d93036;
   --destructive-foreground: #ffffff;
-  --status-success: #147638;
-  --status-success-bg: color-mix(in srgb, var(--status-success) 10%, transparent);
-  --status-success-border: color-mix(in srgb, var(--status-success) 25%, transparent);
-  --status-warning: #ca8a04;
-  --status-warning-text: color-mix(in srgb, var(--status-warning) 70%, var(--foreground));
-  --status-warning-bg: color-mix(in srgb, var(--status-warning) 10%, transparent);
-  --status-warning-border: color-mix(in srgb, var(--status-warning) 26%, transparent);
-  --agent-working: #eab308;
+  --status-success: #147a44;
+  --status-success-bg: rgba(41, 184, 107, 0.12);
+  --status-success-border: rgba(41, 184, 107, 0.28);
+  --status-warning: #b4690e;
+  --status-warning-text: #925408;
+  --status-warning-bg: rgba(250, 190, 82, 0.14);
+  --status-warning-border: rgba(202, 138, 4, 0.34);
+  --agent-working: #ca8a04;
   --agent-question: #ea580c;
   --unread: #3b82f6;
   --callout-note: #0969da;
-  --callout-important: #8250df;
+  --callout-important: #7c3aed;
 
-  /* Git decoration & diffs (only for git status / diff hunks) */
-  --git-decoration-added: #587c0c;
-  --git-decoration-modified: #895503;
-  --git-decoration-deleted: #ad0707;
-  --git-decoration-renamed: #007acc;
-  --git-decoration-untracked: #007100;
+  --git-decoration-added: #147a44;
+  --git-decoration-modified: #9a5b04;
+  --git-decoration-deleted: #b91c1c;
+  --git-decoration-renamed: #0284c7;
+  --git-decoration-untracked: #147a44;
   --diff-added: var(--git-decoration-added);
   --diff-removed: var(--git-decoration-deleted);
-  --diff-add-bg: color-mix(in srgb, var(--diff-added) 13%, transparent);
-  --diff-add-gutter: color-mix(in srgb, var(--diff-added) 26%, transparent);
-  --diff-del-bg: color-mix(in srgb, var(--diff-removed) 11%, transparent);
-  --diff-del-gutter: color-mix(in srgb, var(--diff-removed) 22%, transparent);
-  --diff-hunk-bg: color-mix(in srgb, var(--foreground) 4%, transparent);
+  --diff-add-bg: rgba(41, 184, 107, 0.12);
+  --diff-add-gutter: rgba(41, 184, 107, 0.24);
+  --diff-del-bg: rgba(217, 48, 54, 0.1);
+  --diff-del-gutter: rgba(217, 48, 54, 0.2);
+  --diff-hunk-bg: rgba(15, 23, 42, 0.045);
 
-  /* Terminal polarity */
-  --terminal-bg: #fafafa;
-  --terminal-fg: #18181b;
-  --terminal-cursor: #18181b;
-  --terminal-selection: rgb(24 24 27 / 0.16);
-  --terminal-header-fg: rgb(24 24 27 / 0.6);
+  --terminal-bg: #f8fafc;
+  --terminal-fg: #0f172a;
+  --terminal-cursor: #0f172a;
+  --terminal-selection: rgba(15, 23, 42, 0.14);
+  --terminal-header-fg: rgba(15, 23, 42, 0.62);
 
-  /* Jump palette selection recipe (Orca light-safe) */
-  --jump-palette-selection-bg: color-mix(in srgb, var(--foreground) 8%, var(--popover));
-  --jump-palette-selection-ring: color-mix(in srgb, var(--foreground) 12%, transparent);
+  --jump-palette-selection-bg: rgba(92, 148, 250, 0.12);
+  --jump-palette-selection-ring: rgba(92, 148, 250, 0.28);
 
-  /* Quiet legacy aliases so every sub-component automatically inherits Orca polarity */
+  /* Legacy aliases */
   --bg: var(--background);
   --bg-elevated: var(--card);
   --surface: var(--card);
   --surface-2: var(--secondary);
   --surface-3: color-mix(in srgb, var(--foreground) 9%, var(--background));
   --surface-hover: var(--accent);
-  --border-subtle: color-mix(in srgb, var(--foreground) 6%, transparent);
-  --border-strong: color-mix(in srgb, var(--foreground) 18%, transparent);
+  --border-subtle: rgba(15, 23, 42, 0.07);
+  --border-strong: rgba(15, 23, 42, 0.16);
   --text: var(--foreground);
   --text-secondary: color-mix(in srgb, var(--foreground) 72%, var(--background));
   --muted: var(--muted-foreground);
-  --text-subtle: color-mix(in srgb, var(--muted-foreground) 82%, var(--background));
+  --text-subtle: #64748b;
   --accent-color: var(--primary);
-  --accent-soft: color-mix(in srgb, var(--foreground) 8%, transparent);
+  --accent-soft: rgba(92, 148, 250, 0.12);
   --green: var(--status-success);
   --green-soft: var(--status-success-bg);
   --red: var(--destructive);
-  --red-soft: color-mix(in srgb, var(--destructive) 10%, transparent);
+  --red-soft: rgba(217, 48, 54, 0.1);
   --amber: var(--status-warning-text);
   --amber-soft: var(--status-warning-bg);
   --purple: var(--callout-important);
-  --purple-soft: color-mix(in srgb, var(--callout-important) 10%, transparent);
+  --purple-soft: rgba(124, 58, 237, 0.1);
   --cyan: var(--callout-note);
-  --cyan-soft: color-mix(in srgb, var(--callout-note) 10%, transparent);
-  --scrollbar-thumb: rgb(0 0 0 / 0.16);
-  --scrollbar-thumb-hover: rgb(0 0 0 / 0.28);
+  --cyan-soft: rgba(9, 105, 218, 0.1);
+  --scrollbar-thumb: rgba(15, 23, 42, 0.16);
+  --scrollbar-thumb-hover: rgba(15, 23, 42, 0.28);
 }
 
-/* Dark theme (matches Orca .dark) */
+/* Dark theme (.dark) — Duoasa Obsidian-Sapphire Liquid Glass */
 .dark {
   color-scheme: dark;
 
-  --background: #0a0a0a;
-  --editor-surface: #1e1e1e;
-  --foreground: #f0f0f0;
-  --card: #171717;
-  --card-foreground: #f0f0f0;
-  --popover: #171717;
-  --popover-foreground: #f0f0f0;
-  --primary: #e5e5e5;
-  --primary-foreground: #171717;
-  --secondary: #262626;
-  --secondary-foreground: #f0f0f0;
-  --muted: #262626;
-  --muted-foreground: #acacac;
-  --accent: #404040;
-  --accent-foreground: #f0f0f0;
-  --border: rgb(255 255 255 / 0.08);
-  --input: rgb(255 255 255 / 0.15);
-  --ring: #737373;
+  --background: #0b0f16;
+  --editor-surface: #0e131c;
+  --foreground: rgba(255, 255, 255, 0.96);
+  --card: #111620;
+  --card-foreground: rgba(255, 255, 255, 0.96);
+  --popover: rgba(16, 21, 30, 0.92);
+  --popover-foreground: rgba(255, 255, 255, 0.96);
+  --primary: rgba(255, 255, 255, 0.92);
+  --primary-foreground: #0f0f0f;
+  --secondary: #18202d;
+  --secondary-foreground: rgba(255, 255, 255, 0.92);
+  --muted: #18202d;
+  --muted-foreground: rgba(255, 255, 255, 0.62);
+  --accent: #222d40;
+  --accent-foreground: rgba(255, 255, 255, 0.96);
+  --border: rgba(255, 255, 255, 0.08);
+  --input: rgba(255, 255, 255, 0.14);
+  --ring: rgba(255, 255, 255, 0.38);
 
-  --worktree-sidebar: #2a2a2a;
-  --worktree-sidebar-foreground: #f0f0f0;
-  --worktree-sidebar-accent: #353535;
-  --worktree-sidebar-accent-foreground: #f0f0f0;
-  --worktree-sidebar-border: rgb(255 255 255 / 0.08);
-  --worktree-sidebar-section-divider: rgb(255 255 255 / 0.14);
-  --sidebar: #171717;
-  --sidebar-border: rgb(255 255 255 / 0.08);
-  --shell-frame: var(--worktree-sidebar);
+  --worktree-sidebar: #101621;
+  --worktree-sidebar-foreground: rgba(255, 255, 255, 0.94);
+  --worktree-sidebar-accent: #1c2636;
+  --worktree-sidebar-accent-foreground: rgba(255, 255, 255, 0.96);
+  --worktree-sidebar-border: rgba(255, 255, 255, 0.075);
+  --worktree-sidebar-section-divider: rgba(255, 255, 255, 0.12);
+  --sidebar: #111722;
+  --sidebar-border: rgba(255, 255, 255, 0.075);
+  --shell-frame: var(--background);
 
-  --floating-surface: rgba(18, 18, 18, 0.88);
-  --dialog-surface: rgba(23, 23, 23, 0.96);
-  --floating-border: rgb(255 255 255 / 0.14);
-  --menu-border: rgb(255 255 255 / 0.09);
-  --menu-separator: rgb(255 255 255 / 0.1);
-  --shadow-floating: 0 10px 24px rgb(0 0 0 / 0.42);
-  --shadow-sm: 0 1px 2px rgb(0 0 0 / 0.3);
-  --shadow-md: 0 8px 24px rgb(0 0 0 / 0.46);
-  --shadow-lg: 0 16px 48px rgb(0 0 0 / 0.6);
+  --floating-surface: rgba(16, 21, 30, 0.86);
+  --dialog-surface: rgba(16, 21, 30, 0.9);
+  --floating-border: rgba(255, 255, 255, 0.14);
+  --menu-border: rgba(255, 255, 255, 0.09);
+  --menu-separator: rgba(255, 255, 255, 0.08);
+  --shadow-floating: 0 12px 30px rgba(0, 0, 0, 0.48);
+  --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.35);
+  --shadow-md: 0 10px 28px rgba(0, 0, 0, 0.5);
+  --shadow-lg: 0 18px 46px rgba(0, 0, 0, 0.62);
+
+  /* Duoasa Liquid Glass Material Tokens (.dark) */
+  --lg-shell-bg:
+    radial-gradient(920px 360px at 50% -12%, rgba(92, 148, 250, 0.16), transparent 65%),
+    radial-gradient(640px 280px at 85% 108%, rgba(82, 209, 235, 0.08), transparent 60%),
+    #0b0f16;
+  --lg-shell-bg-alert:
+    radial-gradient(920px 360px at 50% -12%, rgba(250, 190, 82, 0.16), transparent 65%),
+    #0b0f16;
+  --lg-inset-matte: rgba(14, 18, 26, 0.9);
+  --lg-inset-card: rgba(0, 0, 0, 0.24);
+  --lg-status-pill: rgba(0, 0, 0, 0.24);
+  --lg-segment-track: rgba(0, 0, 0, 0.28);
+  --lg-input-field: rgba(0, 0, 0, 0.36);
+  --lg-hairline: rgba(255, 255, 255, 0.075);
+  --lg-hairline-strong: rgba(255, 255, 255, 0.14);
+  --lg-focus-ring: rgba(255, 255, 255, 0.38);
+  --lg-glass-ctrl-bg: linear-gradient(180deg, rgba(255, 255, 255, 0.11) 0%, rgba(255, 255, 255, 0.035) 100%);
+  --lg-glass-ctrl-border: rgba(255, 255, 255, 0.16);
+  --lg-glass-ctrl-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.24), 0 2px 8px rgba(0, 0, 0, 0.34);
+  --lg-glass-overlay-bg: rgba(16, 21, 30, 0.84);
+  --lg-glass-overlay-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.22), 0 18px 44px rgba(0, 0, 0, 0.56);
+  --lg-cta-emerald: linear-gradient(180deg, rgba(76, 219, 144, 0.9) 0%, rgba(24, 154, 98, 0.95) 100%);
+  --lg-cta-emerald-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.42), 0 0 18px rgba(76, 219, 144, 0.24);
+  --lg-cta-indigo: linear-gradient(180deg, rgba(92, 148, 250, 0.9) 0%, rgba(67, 86, 218, 0.94) 100%);
+  --lg-banner-amber-bg: rgba(250, 190, 82, 0.1);
+  --lg-banner-amber-border: rgba(250, 190, 82, 0.34);
 
   --tab-contrast-mix: 18%;
   --tab-active-base: var(--background);
   --tab-active: color-mix(in srgb, var(--foreground) var(--tab-contrast-mix), var(--tab-active-base));
-  --pill-hover-mix: 6%;
+  --pill-hover-mix: 7%;
   --pill-hover-bg: color-mix(in srgb, var(--foreground) var(--pill-hover-mix), transparent);
-  --toolbar-field: color-mix(in srgb, white 6%, var(--shell-frame));
-  --split-divider: rgb(255 255 255 / 0.1);
-  --split-divider-hover: #a1a1aa;
+  --toolbar-field: rgba(0, 0, 0, 0.28);
+  --split-divider: rgba(255, 255, 255, 0.08);
+  --split-divider-hover: rgba(92, 148, 250, 0.65);
 
-  /* Native chat tokens */
-  --chat-canvas: color-mix(in srgb, #171717 20%, #0a0a0a);
-  --chat-foreground: color-mix(in srgb, var(--foreground) 88%, var(--chat-canvas));
-  --chat-foreground-strong: color-mix(in srgb, var(--foreground) 98%, var(--chat-canvas));
-  --chat-foreground-faint: color-mix(in srgb, var(--foreground) 58%, var(--chat-canvas));
-  --chat-user-surface: color-mix(in srgb, var(--foreground) 7%, var(--chat-canvas));
-  --chat-user-border: color-mix(in srgb, var(--foreground) 7%, var(--chat-canvas));
-  --chat-code-surface: color-mix(in srgb, var(--foreground) 4%, transparent);
-  --chat-inline-code-surface: color-mix(in srgb, var(--foreground) 7%, transparent);
-  --chat-inline-code-border: color-mix(in srgb, var(--foreground) 9%, transparent);
-  --chat-composer-surface: color-mix(in srgb, var(--foreground) 4.5%, var(--chat-canvas));
-  --chat-composer-border: color-mix(in srgb, var(--foreground) 11%, var(--chat-canvas));
-  --chat-focus-ring: color-mix(in srgb, var(--foreground) 45%, transparent);
+  --chat-canvas: #0d121a;
+  --chat-foreground: rgba(255, 255, 255, 0.9);
+  --chat-foreground-strong: rgba(255, 255, 255, 0.98);
+  --chat-foreground-faint: rgba(255, 255, 255, 0.52);
+  --chat-user-surface: rgba(255, 255, 255, 0.06);
+  --chat-user-border: rgba(255, 255, 255, 0.08);
+  --chat-code-surface: rgba(0, 0, 0, 0.28);
+  --chat-inline-code-surface: rgba(255, 255, 255, 0.07);
+  --chat-inline-code-border: rgba(255, 255, 255, 0.09);
+  --chat-composer-surface: rgba(0, 0, 0, 0.34);
+  --chat-composer-border: rgba(255, 255, 255, 0.12);
+  --chat-focus-ring: rgba(92, 148, 250, 0.5);
 
-  /* Semantic & status */
-  --destructive: #ff6568;
-  --destructive-foreground: #450a0a;
-  --status-success: #86efac;
-  --status-success-bg: color-mix(in srgb, var(--status-success) 10%, transparent);
-  --status-success-border: color-mix(in srgb, var(--status-success) 24%, transparent);
-  --status-warning: #eab308;
-  --status-warning-text: var(--status-warning);
-  --status-warning-bg: color-mix(in srgb, var(--status-warning) 10%, transparent);
-  --status-warning-border: color-mix(in srgb, var(--status-warning) 24%, transparent);
-  --agent-working: #eab308;
-  --agent-question: #f97316;
-  --unread: #60a5fa;
-  --callout-note: #4493f8;
-  --callout-important: #ab7df8;
+  --destructive: #ff7a75;
+  --destructive-foreground: #2c0b0a;
+  --status-success: #4cdb90;
+  --status-success-bg: rgba(76, 219, 144, 0.12);
+  --status-success-border: rgba(76, 219, 144, 0.28);
+  --status-warning: #fabe52;
+  --status-warning-text: #fabe52;
+  --status-warning-bg: rgba(250, 190, 82, 0.12);
+  --status-warning-border: rgba(250, 190, 82, 0.3);
+  --agent-working: #fabe52;
+  --agent-question: #fb923c;
+  --unread: #5c94fa;
+  --callout-note: #52d1eb;
+  --callout-important: #ad8fff;
 
-  /* Git decoration & diffs */
-  --git-decoration-added: #81b88b;
-  --git-decoration-modified: #e2c08d;
-  --git-decoration-deleted: #c74e39;
-  --git-decoration-renamed: #73c991;
-  --git-decoration-untracked: #73c991;
+  --git-decoration-added: #4cdb90;
+  --git-decoration-modified: #fabe52;
+  --git-decoration-deleted: #ff7a75;
+  --git-decoration-renamed: #52d1eb;
+  --git-decoration-untracked: #4cdb90;
   --diff-added: var(--git-decoration-added);
   --diff-removed: var(--git-decoration-deleted);
-  --diff-add-bg: color-mix(in srgb, var(--diff-added) 16%, transparent);
-  --diff-add-gutter: color-mix(in srgb, var(--diff-added) 30%, transparent);
-  --diff-del-bg: color-mix(in srgb, var(--diff-removed) 18%, transparent);
-  --diff-del-gutter: color-mix(in srgb, var(--diff-removed) 32%, transparent);
-  --diff-hunk-bg: color-mix(in srgb, var(--foreground) 5%, transparent);
+  --diff-add-bg: rgba(76, 219, 144, 0.14);
+  --diff-add-gutter: rgba(76, 219, 144, 0.26);
+  --diff-del-bg: rgba(255, 122, 117, 0.16);
+  --diff-del-gutter: rgba(255, 122, 117, 0.28);
+  --diff-hunk-bg: rgba(255, 255, 255, 0.045);
 
-  /* Terminal polarity */
-  --terminal-bg: #0a0a0a;
-  --terminal-fg: #f0f0f0;
-  --terminal-cursor: #e5e5e5;
-  --terminal-selection: rgb(255 255 255 / 0.18);
-  --terminal-header-fg: rgb(255 255 255 / 0.5);
+  --terminal-bg: #0b0f16;
+  --terminal-fg: rgba(255, 255, 255, 0.92);
+  --terminal-cursor: #5c94fa;
+  --terminal-selection: rgba(92, 148, 250, 0.26);
+  --terminal-header-fg: rgba(255, 255, 255, 0.52);
 
-  /* Jump palette selection recipe */
-  --jump-palette-selection-bg: color-mix(in srgb, var(--foreground) 11%, var(--popover));
-  --jump-palette-selection-ring: color-mix(in srgb, var(--foreground) 14%, transparent);
+  --jump-palette-selection-bg: rgba(92, 148, 250, 0.16);
+  --jump-palette-selection-ring: rgba(92, 148, 250, 0.32);
 
   /* Legacy aliases */
   --bg: var(--background);
-  --bg-elevated: #141414;
+  --bg-elevated: #0e131c;
   --surface: var(--card);
   --surface-2: var(--secondary);
-  --surface-3: #303030;
-  --surface-hover: #2d2d2d;
-  --border-subtle: rgb(255 255 255 / 0.06);
-  --border-strong: rgb(255 255 255 / 0.16);
+  --surface-3: #222d40;
+  --surface-hover: #1d2738;
+  --border-subtle: rgba(255, 255, 255, 0.07);
+  --border-strong: rgba(255, 255, 255, 0.18);
   --text: var(--foreground);
-  --text-secondary: color-mix(in srgb, var(--foreground) 72%, var(--background));
+  --text-secondary: rgba(255, 255, 255, 0.72);
   --muted: var(--muted-foreground);
-  --text-subtle: #828282;
+  --text-subtle: rgba(255, 255, 255, 0.46);
   --accent-color: var(--primary);
-  --accent-soft: color-mix(in srgb, var(--foreground) 10%, transparent);
+  --accent-soft: rgba(92, 148, 250, 0.14);
   --green: var(--status-success);
   --green-soft: var(--status-success-bg);
   --red: var(--destructive);
-  --red-soft: color-mix(in srgb, var(--destructive) 12%, transparent);
+  --red-soft: rgba(255, 122, 117, 0.14);
   --amber: var(--status-warning-text);
   --amber-soft: var(--status-warning-bg);
   --purple: var(--callout-important);
-  --purple-soft: color-mix(in srgb, var(--callout-important) 12%, transparent);
+  --purple-soft: rgba(173, 143, 255, 0.14);
   --cyan: var(--callout-note);
-  --cyan-soft: color-mix(in srgb, var(--callout-note) 12%, transparent);
-  --scrollbar-thumb: rgb(255 255 255 / 0.14);
-  --scrollbar-thumb-hover: rgb(255 255 255 / 0.24);
+  --cyan-soft: rgba(82, 209, 235, 0.14);
+  --scrollbar-thumb: rgba(255, 255, 255, 0.14);
+  --scrollbar-thumb-hover: rgba(255, 255, 255, 0.24);
 }
 
-/* Sanguo theme (三国 · Obsidian Ink, Midnight Indigo & Antique Bronze-Gold — matched to Sanguo Orca Swarm icon) */
-.sanguo {
-  color-scheme: dark;
+/* 4-Tier Accessibility Fallbacks (Duoasa liquid-glass.md §3) */
+@media (prefers-reduced-transparency: reduce) {
+  .dark {
+    --lg-inset-matte: #0e121a;
+    --lg-inset-card: rgba(0, 0, 0, 0.45);
+    --lg-glass-overlay-bg: #121822;
+    --lg-hairline: rgba(255, 255, 255, 0.24);
+    --lg-hairline-strong: rgba(255, 255, 255, 0.3);
+  }
+  .light {
+    --lg-inset-matte: #ffffff;
+    --lg-glass-overlay-bg: #f8fafc;
+    --lg-hairline: rgba(15, 23, 42, 0.22);
+    --lg-hairline-strong: rgba(15, 23, 42, 0.3);
+  }
+}
 
-  --background: #0b121c;
-  --editor-surface: #0e1622;
-  --foreground: #f2ede2;
-  --card: #101926;
-  --card-foreground: #f2ede2;
-  --popover: #111b29;
-  --popover-foreground: #f2ede2;
-  --primary: #d6b172;
-  --primary-foreground: #0b121c;
-  --secondary: #192638;
-  --secondary-foreground: #f2ede2;
-  --muted: #192638;
-  --muted-foreground: #9ea8b8;
-  --accent: #223249;
-  --accent-foreground: #f2ede2;
-  --border: rgb(214 177 114 / 0.2);
-  --input: rgb(214 177 114 / 0.3);
-  --ring: #d6b172;
-
-  --worktree-sidebar: #121c2a;
-  --worktree-sidebar-foreground: #f2ede2;
-  --worktree-sidebar-accent: #1b293d;
-  --worktree-sidebar-accent-foreground: #f2ede2;
-  --worktree-sidebar-border: rgb(214 177 114 / 0.2);
-  --worktree-sidebar-section-divider: rgb(214 177 114 / 0.28);
-  --sidebar: #101926;
-  --sidebar-border: rgb(214 177 114 / 0.22);
-  --shell-frame: var(--worktree-sidebar);
-
-  --floating-surface: rgba(14, 22, 34, 0.92);
-  --dialog-surface: rgba(16, 25, 38, 0.97);
-  --floating-border: rgb(214 177 114 / 0.24);
-  --menu-border: rgb(214 177 114 / 0.16);
-  --menu-separator: rgb(214 177 114 / 0.14);
-  --shadow-floating: 0 10px 24px rgb(4 8 15 / 0.56);
-  --shadow-sm: 0 1px 2px rgb(4 8 15 / 0.36);
-  --shadow-md: 0 8px 24px rgb(4 8 15 / 0.54);
-  --shadow-lg: 0 16px 48px rgb(4 8 15 / 0.68);
-
-  --tab-contrast-mix: 16%;
-  --tab-active-base: var(--background);
-  --tab-active: color-mix(in srgb, var(--primary) var(--tab-contrast-mix), var(--tab-active-base));
-  --pill-hover-mix: 9%;
-  --pill-hover-bg: color-mix(in srgb, var(--primary) var(--pill-hover-mix), transparent);
-  --toolbar-field: color-mix(in srgb, var(--primary) 7%, var(--shell-frame));
-  --split-divider: rgb(214 177 114 / 0.2);
-  --split-divider-hover: #d6b172;
-
-  /* Native chat tokens */
-  --chat-canvas: color-mix(in srgb, #101926 24%, #0b121c);
-  --chat-foreground: color-mix(in srgb, var(--foreground) 90%, var(--chat-canvas));
-  --chat-foreground-strong: color-mix(in srgb, var(--foreground) 99%, var(--chat-canvas));
-  --chat-foreground-faint: color-mix(in srgb, var(--foreground) 60%, var(--chat-canvas));
-  --chat-user-surface: color-mix(in srgb, var(--primary) 9%, var(--chat-canvas));
-  --chat-user-border: rgb(214 177 114 / 0.28);
-  --chat-code-surface: color-mix(in srgb, var(--foreground) 4%, transparent);
-  --chat-inline-code-surface: color-mix(in srgb, var(--primary) 10%, transparent);
-  --chat-inline-code-border: rgb(214 177 114 / 0.24);
-  --chat-composer-surface: color-mix(in srgb, #192638 45%, var(--chat-canvas));
-  --chat-composer-border: rgb(214 177 114 / 0.34);
-  --chat-focus-ring: rgb(214 177 114 / 0.72);
-
-  /* Semantic & status (cinnabar red, celadon jade, amber gold, porcelain blue) */
-  --destructive: #d9483b;
-  --destructive-foreground: #fff5f3;
-  --status-success: #6bc49c;
-  --status-success-bg: color-mix(in srgb, var(--status-success) 12%, transparent);
-  --status-success-border: color-mix(in srgb, var(--status-success) 28%, transparent);
-  --status-warning: #e5b553;
-  --status-warning-text: var(--status-warning);
-  --status-warning-bg: color-mix(in srgb, var(--status-warning) 12%, transparent);
-  --status-warning-border: color-mix(in srgb, var(--status-warning) 28%, transparent);
-  --agent-working: #e5b553;
-  --agent-question: #e87a4a;
-  --unread: #6ea8e5;
-  --callout-note: #6ea8e5;
-  --callout-important: #c996e8;
-
-  /* Git decoration & diffs */
-  --git-decoration-added: #6bc49c;
-  --git-decoration-modified: #e5b553;
-  --git-decoration-deleted: #d9483b;
-  --git-decoration-renamed: #6ea8e5;
-  --git-decoration-untracked: #6bc49c;
-  --diff-added: var(--git-decoration-added);
-  --diff-removed: var(--git-decoration-deleted);
-  --diff-add-bg: color-mix(in srgb, var(--diff-added) 15%, transparent);
-  --diff-add-gutter: color-mix(in srgb, var(--diff-added) 28%, transparent);
-  --diff-del-bg: color-mix(in srgb, var(--diff-removed) 18%, transparent);
-  --diff-del-gutter: color-mix(in srgb, var(--diff-removed) 32%, transparent);
-  --diff-hunk-bg: color-mix(in srgb, var(--primary) 7%, transparent);
-
-  /* Terminal polarity */
-  --terminal-bg: #0b121c;
-  --terminal-fg: #f2ede2;
-  --terminal-cursor: #d6b172;
-  --terminal-selection: rgb(214 177 114 / 0.22);
-  --terminal-header-fg: rgb(242 237 226 / 0.56);
-
-  /* Jump palette selection recipe */
-  --jump-palette-selection-bg: color-mix(in srgb, var(--primary) 14%, var(--popover));
-  --jump-palette-selection-ring: rgb(214 177 114 / 0.3);
-
-  /* Legacy aliases */
-  --bg: var(--background);
-  --bg-elevated: #0e1724;
-  --surface: var(--card);
-  --surface-2: var(--secondary);
-  --surface-3: #223249;
-  --surface-hover: #1c2a3e;
-  --border-subtle: rgb(214 177 114 / 0.12);
-  --border-strong: rgb(214 177 114 / 0.4);
-  --text: var(--foreground);
-  --text-secondary: color-mix(in srgb, var(--foreground) 76%, var(--background));
-  --muted: var(--muted-foreground);
-  --text-subtle: #7c899e;
-  --accent-color: var(--primary);
-  --accent-soft: color-mix(in srgb, var(--primary) 13%, transparent);
-  --green: var(--status-success);
-  --green-soft: var(--status-success-bg);
-  --red: var(--destructive);
-  --red-soft: color-mix(in srgb, var(--destructive) 14%, transparent);
-  --amber: var(--status-warning-text);
-  --amber-soft: var(--status-warning-bg);
-  --purple: var(--callout-important);
-  --purple-soft: color-mix(in srgb, var(--callout-important) 12%, transparent);
-  --cyan: var(--callout-note);
-  --cyan-soft: color-mix(in srgb, var(--callout-note) 12%, transparent);
-  --scrollbar-thumb: rgb(214 177 114 / 0.18);
-  --scrollbar-thumb-hover: rgb(214 177 114 / 0.34);
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    transition-duration: 0.01ms !important;
+    animation-duration: 0.01ms !important;
+  }
 }

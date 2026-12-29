@@ -174,6 +174,7 @@ export interface V2CardRecord {
   base_branch?: string | null
   resolution?: V2CardResolution | null
   checked_obligations?: number[]
+  flow_card?: FlowCard
   mailbox_folder: Exclude<V2MailboxFolder, 'flagged' | 'reminders'>
   card_type: V2CardType
   severity: V2CardSeverity
@@ -312,4 +313,188 @@ export interface V2LiveModelCatalog {
   models: V2LiveModelEntry[]
   routes: Record<string, V2ResolvedTierRoute>
   updated_at: string
+}
+
+// ============================================================================
+// Orca Slim v2.2 Polymorphic Flow Card Contracts (mirrors orca-protocol/flow_card.rs)
+// ============================================================================
+
+export interface DecisionForkOption {
+  title: string
+  recommended?: boolean
+  gets: string
+  trade_off: string
+  risk: 'low' | 'med' | 'high' | string
+  scope: string
+  reversible: 'yes' | 'partial' | 'no' | string
+}
+
+export interface OutboxTargetRef {
+  type: 'deploy_promote' | 'jira_reply' | 'gitlab_mr' | string
+  ref: string
+  status?: 'pending' | 'succeeded' | 'failed'
+}
+
+export type WorkerCardCapsule =
+  | {
+      kind: 'merge_lite'
+      impact: string
+      silent_decision?: string
+      unchecked?: string
+      after_merge?: string
+    }
+  | {
+      kind: 'decision_fork'
+      anchor: string
+      discovery: string
+      options: DecisionForkOption[]
+    }
+  | {
+      kind: 'benchmark_perf'
+      baseline_path: string
+      candidate_path: string
+      change_chips: string[]
+      unchecked?: string
+    }
+  | {
+      kind: 'visual_ui'
+      report_path: string
+      unchecked?: string
+    }
+  | {
+      kind: 'outbox_action'
+      targets: OutboxTargetRef[]
+      command?: string
+      message_md?: string
+      likely_failure_point: string
+      rollback_cmd: string
+      edited_by_human?: boolean
+    }
+  | {
+      kind: 'watchdog'
+      severity: 'info' | 'warn' | 'critical' | string
+      trigger: string
+      recommended_action: string
+    }
+
+export interface FlowCardResolution {
+  action: 'merge' | 'discard' | 'revert' | 'execute_outbox' | 'answer_fork' | 'mark_done' | string
+  commitSha?: string
+  revertSha?: string
+  payloadSha256?: string
+  error?: string
+  resolvedAt: string
+}
+
+export interface FlowCardPutAside {
+  untilIso?: string
+  draftReply?: string
+  selectedOptionId?: string
+}
+
+export interface FlowCardObligation {
+  id: string
+  text: string
+  checked: boolean
+  runId?: string
+}
+
+export interface PinnedAnnotation {
+  id: string
+  viewport: 'desktop' | 'compact' | 'mobile' | string
+  xPct: number
+  yPct: number
+  note: string
+}
+
+export interface FlowCardThreadEntry {
+  role: 'human' | 'helm' | 'worker' | string
+  text: string
+  createdAt: string
+}
+
+export interface FlowCardHydrated {
+  touchedFiles?: Array<{ path: string; added: number; removed: number }>
+  diffPeek?: string
+  codeAnchorSnippet?: {
+    path: string
+    startLine: number
+    highlightLine: number
+    lines: string[]
+  }
+  proofPills?: Array<{
+    label: string
+    status: 'passed' | 'failed' | 'not_verified' | string
+    rawOutput?: string
+  }>
+  riskRadar?: {
+    level: 'low' | 'medium' | 'high' | string
+    score: number
+    axes: Array<{ axis: string; score: number; reason: string }>
+  }
+  benchmark?: {
+    baseSha: string
+    cliVersion: string
+    samples: number
+    host: string
+    kpis: Array<{ label: string; before: string; after: string; delta: string }>
+    bars: Array<{ label: string; beforeMs: number; afterMs: number }>
+  }
+  visualReport?: {
+    viewports: Array<{
+      size: string
+      darkPassed: boolean
+      lightPassed: boolean
+      beforePng: string
+      afterPng: string
+      pixelDeltaPct: number
+    }>
+    consoleErrors: number
+    overflowPx: number
+    tokensValid: boolean
+    note?: string
+  }
+  telemetry?: {
+    workSec: number
+    checksSec: number
+    reviewSec: number
+    credits: number
+    criticBadge?: string
+  }
+  outboxId?: string
+  payloadSha256?: string
+  rawLogRef?: string
+}
+
+export interface FlowCard {
+  id: string
+  taskKey: string
+  projectId: string
+  projectName: string
+  branch?: string
+  isolatedWorktree: boolean
+  kind: WorkerCardCapsule['kind']
+  priority: 'urgent' | 'normal' | string
+  status:
+    | 'needs_you'
+    | 'revising'
+    | 'put_aside'
+    | 'merged'
+    | 'discarded'
+    | 'reverted'
+    | 'conflict'
+    | 'failed'
+    | string
+  title: string
+  subtitle: string
+  createdAt: number
+  sessionId?: string
+  worktreeId?: string
+  capsule: WorkerCardCapsule
+  resolution?: FlowCardResolution
+  putAside?: FlowCardPutAside
+  obligations: FlowCardObligation[]
+  pinnedAnnotations: PinnedAnnotation[]
+  thread: FlowCardThreadEntry[]
+  hydrated: FlowCardHydrated
 }

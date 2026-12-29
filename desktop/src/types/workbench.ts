@@ -1,6 +1,6 @@
 import type { McpServerConfig } from '../rpc'
 
-export type WorkspaceMode = 'home' | 'mailbox' | 'bots' | 'build' | 'triage' | 'fleet' | 'memory'
+export type WorkspaceMode = 'flow' | 'build'
 export type BuildInspectorTab = 'diff' | 'editor' | 'war-room'
 export type TriageTab = 'gates' | 'outbox' | 'queue'
 export type MemoryTab = 'rules' | 'skills' | 'vault' | 'briefings' | 'health'
@@ -333,7 +333,7 @@ export interface DecisionGateSummary {
   updated_at: number
 }
 
-export type ReviewTheme = 'dark' | 'light' | 'sanguo'
+export type ReviewTheme = 'dark' | 'light'
 export type ReviewHostAction = 'next' | 'prev' | 'palette' | 'toggle_sidebar'
 
 export type UpgradePolicy = 'exact' | 'propose_after_eval' | 'auto_after_eval'
@@ -443,7 +443,7 @@ export interface EvalReportResult {
 
 export type DiffViewMode = 'unified' | 'side-by-side' | 'combined'
 export type DiffScope = 'unstaged' | 'staged' | 'branch'
-export type SettingsTab = 'project' | 'routing' | 'skills' | 'mcp' | 'hooks'
+export type SettingsTab = 'project' | 'hooks' | 'routing' | 'skills'
 
 export interface WorktreeGitSummary {
   dirtyCount: number

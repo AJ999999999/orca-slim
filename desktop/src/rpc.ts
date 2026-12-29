@@ -597,6 +597,7 @@ declare global {
       openExternal: (url: string) => Promise<boolean>
       copyText: (text: string) => Promise<boolean>
       readText?: () => Promise<string>
+      onWindowState?: (cb: (state: { maximized: boolean }) => void) => () => void
     }
   }
 }
@@ -610,6 +611,12 @@ export async function daemonRpc<T = unknown>(
   }
   return window.orca.rpc<T>(method, params)
 }
+
+export const sessionSteer = (session_id: string, text: string) =>
+  daemonRpc<{ outcome: string; steered: boolean; reason?: string }>('session.steer', {
+    session_id,
+    text,
+  })
 
 export interface VerdictSubmitParams {
   gate_id: string
@@ -1290,6 +1297,11 @@ export const v2CardsAction = (params: {
     | 'reopen'
     | 'toggle_obligation'
     | 'run_obligation'
+    | 'answer_fork'
+    | 'put_aside'
+    | 'save_pins'
+    | 'execute_outbox'
+    | 'rerun_bench'
   remind_at?: string
   allowed_prefixes?: string[]
   allowed_suffixes?: string[]
@@ -1297,6 +1309,15 @@ export const v2CardsAction = (params: {
   choice_text?: string
   index?: number
   indices?: number[]
+  option_index?: number
+  custom_text?: string
+  until_iso?: string
+  draft_reply?: string
+  selected_option_id?: string
+  pinned_annotations?: import('./types/v2').PinnedAnnotation[]
+  edited_command?: string
+  edited_message_md?: string
+  edited_by_human?: boolean
 }) => daemonRpc<Record<string, unknown>>('v2.cards.action', params)
 
 export const v2RoutingGet = () =>

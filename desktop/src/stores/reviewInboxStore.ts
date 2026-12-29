@@ -307,7 +307,7 @@ export const useReviewInboxStore = create<ReviewInboxState>((set, get) => ({
 export function initReviewInboxSync(): () => void {
   const syncAppropriate = () => {
     const { activeWorkspace, triageTab } = useLayoutStore.getState()
-    if (activeWorkspace === 'triage' && triageTab === 'gates') {
+    if (activeWorkspace === 'flow' && triageTab === 'gates') {
       void useReviewInboxStore.getState().refresh()
     } else {
       void useReviewInboxStore.getState().refreshListOnly()

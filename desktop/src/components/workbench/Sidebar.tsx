@@ -28,7 +28,6 @@ import { useBotChatStore } from '../../stores/botChatStore'
 import { useLayoutStore } from '../../stores/layoutStore'
 import { useSessionStore } from '../../stores/sessionStore'
 import { useWorkspaceStore } from '../../stores/workspaceStore'
-import { SanguoSidebarOrnament } from './SanguoArt'
 
 export function Sidebar() {
   const {
@@ -63,7 +62,6 @@ export function Sidebar() {
     })),
   )
 
-  const theme = useLayoutStore((s) => s.theme)
   const setWorktreeDialogMode = useLayoutStore((s) => s.setWorktreeDialogMode)
   const openBuildInspector = useLayoutStore((s) => s.openBuildInspector)
   const openFleet = useLayoutStore((s) => s.openFleet)
@@ -93,7 +91,6 @@ export function Sidebar() {
 
   return (
     <aside className="wb-sidebar" data-testid="workbench-sidebar">
-      {theme === 'sanguo' && <SanguoSidebarOrnament dense={worktrees.length + sessions.length > 6} />}
       <div className="sidebar-section">
         <div className="section-title">
           <button

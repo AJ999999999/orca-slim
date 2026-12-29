@@ -115,7 +115,7 @@ export const useBotScorecardStore = create<BotScorecardState>((set, get) => ({
 
 export function initBotScorecardSync(): () => void {
   const refreshIfVisible = () => {
-    if (useLayoutStore.getState().activeWorkspace === 'fleet') {
+    if (useLayoutStore.getState().settingsOpen) {
       void useBotScorecardStore.getState().refresh()
     }
   }

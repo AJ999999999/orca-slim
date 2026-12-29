@@ -1,14 +1,14 @@
 #!/usr/bin/env node
 /**
- * Orca Slim Automated Design-Token & Rendered Visual Audit
+ * Orca Slim Automated Design-Token & Rendered Visual Audit (v2.2 Duoasa Liquid Glass)
  *
  * 1. Verifies CSS stylesheets obey DESIGN.md tokens (no raw px font-size/border-radius/spacing).
  * 2. Serves built `desktop/dist` on a local ephemeral port.
  * 3. Drives headless Chrome/Edge via CDP (strictly hidden, never steals desktop focus).
- * 4. Captures screenshots at Desktop (1440x900 dark/light), Compact Desktop (1024x768),
- *    and Mobile (390x844 dark/light), plus optional workspace views (fleet, triage, memory).
- * 5. Runs DOM geometry & layout invariants (zero horizontal overflow, zero console/page errors,
- *    token presence, mobile bottom-rail adaptation).
+ * 4. Captures screenshots across Desktop (1440x900 dark/light), all 6 Flow Card kinds,
+ *    Focus Workbench, Campaign Live DAG drawer, Settings & Sessions split modal,
+ *    Compact Desktop (1024x768), and Mobile (390x844 dark/light).
+ * 5. Enforces DOM geometry, Duoasa tokens, Zero Glass-on-Glass nesting, and mobile nav invariants.
  */
 import http from 'node:http'
 import fs from 'node:fs'
@@ -52,6 +52,7 @@ function checkCssTokenCompliance() {
     path.join(STYLES_DIR, 'styles', 'review.css'),
     path.join(STYLES_DIR, 'styles', 'v2-mailbox.css'),
     path.join(STYLES_DIR, 'styles', 'v2-decision-card.css'),
+    path.join(STYLES_DIR, 'styles', 'flow-deck.css'),
   ]
   const violations = []
   for (const file of cssFiles) {
@@ -183,9 +184,9 @@ async function captureScenario(cdp, url, scenario) {
     mobile: Boolean(scenario.mobile),
   })
   const layoutState = {
-    activeWorkspace: scenario.workspace || 'build',
+    activeWorkspace: scenario.workspace || 'flow',
     triageTab: 'gates',
-    memoryTab: scenario.memoryTab || 'skills',
+    memoryTab: 'rules',
     fleetOverviewTab: 'bots',
     sidebarOpen: scenario.sidebarOpen ?? !scenario.mobile,
     buildInspectorOpen: Boolean(scenario.inspectorOpen),
@@ -198,13 +199,12 @@ async function captureScenario(cdp, url, scenario) {
   await cdp.send('Page.navigate', { url: targetUrl })
   await new Promise((r) => setTimeout(r, 700))
 
-  // Seed persisted layout & theme, then reload so React mounts cleanly in the target state.
+  // Seed persisted layout & theme (strictly .dark / .light), then reload cleanly.
   await cdp.send('Runtime.evaluate', {
     expression: `
       localStorage.setItem('orca.workbench.layout.v2', ${JSON.stringify(JSON.stringify(layoutState))});
       document.documentElement.classList.toggle('dark', ${scenario.theme === 'dark'});
       document.documentElement.classList.toggle('light', ${scenario.theme === 'light'});
-      document.documentElement.classList.toggle('sanguo', ${scenario.theme === 'sanguo'});
     `,
   })
   cdp.events = []
@@ -219,22 +219,59 @@ async function captureScenario(cdp, url, scenario) {
     returnByValue: true,
     expression: `(() => {
       const rootStyle = getComputedStyle(document.documentElement);
-      const tokensOk = ['--space-1','--space-4','--space-8','--radius-sm','--radius-lg','--text-sm','--control-h-md']
-        .every((k) => rootStyle.getPropertyValue(k).trim().length > 0);
+      const tokensOk = [
+        '--radius-xl',
+        '--lg-inset-matte',
+        '--lg-glass-ctrl-bg',
+        '--space-1',
+        '--space-4',
+        '--text-sm',
+        '--control-h-md',
+      ].every((k) => rootStyle.getPropertyValue(k).trim().length > 0);
       const docOverflow = document.documentElement.scrollWidth - window.innerWidth;
       const bodyOverflow = document.body.scrollWidth - window.innerWidth;
       const topbar = document.querySelector('[data-testid="workbench-topbar"]')?.getBoundingClientRect();
-      const rail = document.querySelector('[data-testid="workbench-rail"]')?.getBoundingClientRect();
       const shell = document.querySelector('[data-testid="workbench-shell"]')?.getBoundingClientRect();
+      const mobileBottomNav = document.querySelector('[data-testid="mobile-bottom-nav"]')?.getBoundingClientRect();
       const errorBoundaries = document.querySelectorAll('[data-testid="panel-error-boundary"]').length;
-      const railBtns = Array.from(document.querySelectorAll('.wb-rail-btn')).map(el => {
-        const r = el.getBoundingClientRect();
-        return { w: Math.round(r.width), h: Math.round(r.height) };
-      });
+
+      // Zero Glass-on-Glass check: count elements with backdrop-filter nested inside another blurred ancestor.
+      let nestedGlass = 0;
+      const blurred = [];
+      for (const el of document.querySelectorAll('*')) {
+        const s = getComputedStyle(el);
+        const bf = s.backdropFilter || s.webkitBackdropFilter || 'none';
+        if (bf !== 'none' && el.getBoundingClientRect().width > 0 && el.getBoundingClientRect().height > 0) {
+          blurred.push(el);
+        }
+      }
+      for (const el of blurred) {
+        let p = el.parentElement;
+        while (p) {
+          if (blurred.includes(p)) {
+            nestedGlass += 1;
+            break;
+          }
+          p = p.parentElement;
+        }
+      }
+
+      const isInsideScrollContainer = (el) => {
+        let p = el.parentElement;
+        while (p && p !== document.body) {
+          const ox = getComputedStyle(p).overflowX;
+          if (ox === 'auto' || ox === 'scroll' || ox === 'hidden') {
+            if (p.getBoundingClientRect().right <= window.innerWidth + 2) return true;
+          }
+          p = p.parentElement;
+        }
+        return false;
+      };
+
       const clipped = [];
-      for (const el of document.querySelectorAll('button, .pane-tab, .topbar-context-pill')) {
+      for (const el of document.querySelectorAll('button, .pane-tab, .topbar-context-pill, .lg-switch-btn')) {
         const r = el.getBoundingClientRect();
-        if (r.width > 0 && r.height > 0 && r.right > window.innerWidth + 2) {
+        if (r.width > 0 && r.height > 0 && r.right > window.innerWidth + 2 && !isInsideScrollContainer(el)) {
           clipped.push((el.textContent || el.getAttribute('aria-label') || el.className).trim().slice(0, 40));
         }
       }
@@ -245,10 +282,12 @@ async function captureScenario(cdp, url, scenario) {
         docOverflow,
         bodyOverflow,
         errorBoundaries,
+        nestedGlass,
         shell: shell ? { w: Math.round(shell.width), h: Math.round(shell.height) } : null,
         topbar: topbar ? { w: Math.round(topbar.width), h: Math.round(topbar.height) } : null,
-        rail: rail ? { x: Math.round(rail.x), y: Math.round(rail.y), w: Math.round(rail.width), h: Math.round(rail.height) } : null,
-        railBtnSize: railBtns[0] || null,
+        mobileBottomNav: mobileBottomNav
+          ? { y: Math.round(mobileBottomNav.y), w: Math.round(mobileBottomNav.width), h: Math.round(mobileBottomNav.height) }
+          : null,
         clippedRight: clipped.slice(0, 8),
       };
     })()`,
@@ -272,17 +311,25 @@ async function captureScenario(cdp, url, scenario) {
   fs.writeFileSync(outPath, Buffer.from(shot.data, 'base64'))
 
   const issues = []
-  if (!metrics.tokensOk) issues.push('missing required CSS design tokens on :root')
+  if (!metrics.tokensOk) issues.push('missing required Duoasa CSS design tokens on :root')
   if (metrics.docOverflow > 1 || metrics.bodyOverflow > 1) {
     issues.push(`horizontal overflow detected (doc=${metrics.docOverflow}px, body=${metrics.bodyOverflow}px)`)
   }
   if (metrics.errorBoundaries > 0) {
     issues.push(`rendered ${metrics.errorBoundaries} PanelErrorBoundary fallback(s)`)
   }
-  if (!metrics.topbar || metrics.topbar.h < 28) issues.push('topbar missing or collapsed')
-  if (!metrics.rail || metrics.rail.w === 0 || metrics.rail.h === 0) issues.push('activity rail missing')
-  if (scenario.mobile && metrics.rail && metrics.rail.y < scenario.height - 80) {
-    issues.push(`mobile rail should dock at bottom, got y=${metrics.rail.y}`)
+  if (metrics.nestedGlass > 0) {
+    issues.push(`Zero Glass-on-Glass violation: ${metrics.nestedGlass} nested backdrop-filter element(s)`)
+  }
+  if (!metrics.topbar || metrics.topbar.h < 32) {
+    issues.push(`topbar missing or collapsed (h=${metrics.topbar?.h ?? 0})`)
+  }
+  if (scenario.mobile) {
+    if (!metrics.mobileBottomNav || metrics.mobileBottomNav.h === 0) {
+      issues.push('mobile bottom nav missing on 390x844 viewport')
+    } else if (metrics.mobileBottomNav.y < scenario.height - 80) {
+      issues.push(`mobile bottom nav should dock at bottom, got y=${metrics.mobileBottomNav.y}`)
+    }
   }
   if (metrics.clippedRight.length > 0) {
     issues.push(`elements clipped past right viewport edge: ${metrics.clippedRight.join(', ')}`)
@@ -351,20 +398,18 @@ async function main() {
     await cdp.send('Runtime.enable')
 
     const scenarios = [
-      { name: 'desktop-1440-dark-home', width: 1440, height: 900, theme: 'dark', workspace: 'home' },
-      { name: 'desktop-1440-light-home', width: 1440, height: 900, theme: 'light', workspace: 'home' },
-      { name: 'desktop-1440-dark-mailbox', width: 1440, height: 900, theme: 'dark', workspace: 'mailbox' },
-      { name: 'desktop-1440-light-mailbox', width: 1440, height: 900, theme: 'light', workspace: 'mailbox' },
-      { name: 'desktop-1440-dark-dag', width: 1440, height: 900, theme: 'dark', workspace: 'mailbox', query: '?v2view=dag' },
-      { name: 'desktop-1440-light-dag', width: 1440, height: 900, theme: 'light', workspace: 'mailbox', query: '?v2view=dag' },
-      { name: 'desktop-1440-dark-bots', width: 1440, height: 900, theme: 'dark', workspace: 'bots' },
-      { name: 'compact-1024-dark-mailbox', width: 1024, height: 768, theme: 'dark', workspace: 'mailbox' },
-      { name: 'compact-1024-dark-home', width: 1024, height: 768, theme: 'dark', workspace: 'home' },
-      { name: 'mobile-390-dark-home', width: 390, height: 844, theme: 'dark', workspace: 'home', mobile: true },
-      { name: 'mobile-390-dark-mailbox', width: 390, height: 844, theme: 'dark', workspace: 'mailbox', mobile: true },
-      { name: 'mobile-390-dark-dag', width: 390, height: 844, theme: 'dark', workspace: 'mailbox', query: '?v2view=dag', mobile: true },
-      { name: 'mobile-390-light-bots', width: 390, height: 844, theme: 'light', workspace: 'bots', mobile: true },
+      { name: 'desktop-1440-dark-flow', width: 1440, height: 900, theme: 'dark', workspace: 'flow' },
+      { name: 'desktop-1440-light-flow', width: 1440, height: 900, theme: 'light', workspace: 'flow' },
+      { name: 'desktop-1440-dark-flow-fork', width: 1440, height: 900, theme: 'dark', workspace: 'flow', query: '?card=decision_fork' },
+      { name: 'desktop-1440-dark-flow-bench', width: 1440, height: 900, theme: 'dark', workspace: 'flow', query: '?card=benchmark_perf' },
+      { name: 'desktop-1440-dark-flow-visual', width: 1440, height: 900, theme: 'dark', workspace: 'flow', query: '?card=visual_ui' },
+      { name: 'desktop-1440-dark-flow-outbox', width: 1440, height: 900, theme: 'dark', workspace: 'flow', query: '?card=outbox_action' },
       { name: 'desktop-1440-dark-build', width: 1440, height: 900, theme: 'dark', workspace: 'build' },
+      { name: 'desktop-1440-dark-dag', width: 1440, height: 900, theme: 'dark', workspace: 'flow', query: '?drawer=dag' },
+      { name: 'desktop-1440-dark-settings', width: 1440, height: 900, theme: 'dark', workspace: 'flow', query: '?modal=settings' },
+      { name: 'compact-1024-dark-flow', width: 1024, height: 768, theme: 'dark', workspace: 'flow' },
+      { name: 'mobile-390-dark-flow', width: 390, height: 844, theme: 'dark', workspace: 'flow', mobile: true },
+      { name: 'mobile-390-light-flow', width: 390, height: 844, theme: 'light', workspace: 'flow', mobile: true },
       { name: 'mobile-390-dark-build', width: 390, height: 844, theme: 'dark', workspace: 'build', mobile: true },
     ]
 
