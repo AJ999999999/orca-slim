@@ -13,6 +13,7 @@ mod dispatch_work;
 mod dream_court;
 mod eval_toolchain;
 mod events;
+mod flow_hydration;
 mod gate;
 mod ledger;
 mod memory_lifecycle;

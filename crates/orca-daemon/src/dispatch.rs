@@ -3966,8 +3966,46 @@ async fn handle_v2_helm_dispatch_live(
         }
         .normalize();
 
+        let card_id = format!("card-{}", bg_run.id);
+        let (flow_card, used_prose_rescue) = crate::flow_hydration::build_flow_card_from_synthesis(
+            crate::flow_hydration::FlowCardBuildCtx {
+                card_id: card_id.clone(),
+                task_key: format!(
+                    "{}-{}",
+                    bg_project
+                        .name
+                        .chars()
+                        .filter(|c| c.is_ascii_alphanumeric())
+                        .take(4)
+                        .collect::<String>()
+                        .to_ascii_uppercase(),
+                    &bg_run.id[bg_run.id.len().saturating_sub(4)..].to_ascii_uppercase()
+                ),
+                project_id: bg_project.id.clone(),
+                project_name: bg_project.name.clone(),
+                branch: bg_task_branch.clone(),
+                isolated_worktree: bg_isolated_worktree,
+                priority: if kripke != "true" { "urgent" } else { "normal" }.into(),
+                title: summary.header.title.clone(),
+                subtitle: bg_task_branch
+                    .clone()
+                    .unwrap_or_else(|| format!("{} > {}", bg_project.name, bg_dispatch_mode)),
+                created_at: Utc::now().timestamp_millis(),
+                session_id: Some(bg_session_id.clone()),
+                worktree_id: Some(bg_worktree.id.clone()),
+                worktree_root: wt_path,
+                data_dir: bg_state.v2.store.data_dir(),
+                base_sha: bg_base_sha.as_deref(),
+                cli_version: "1.0.129",
+                raw_diff: &raw_diff,
+                critic_badge: Some(bg_reviewer_label.clone()),
+                raw_log_ref: Some(format!("session://{bg_session_id}")),
+            },
+            &synth,
+        );
+
         let card = crate::store::CardRow {
-            id: format!("card-{}", bg_run.id),
+            id: card_id,
             campaign_id: bg_run.campaign_id.clone(),
             project_id: bg_project.id.clone(),
             run_id: Some(bg_run.id.clone()),
@@ -4001,6 +4039,8 @@ async fn handle_v2_helm_dispatch_live(
                 "choices": synth.choices,
                 "obligations": synth.story.obligations,
                 "time_breakdown": synth.time_breakdown,
+                "capsule_mode": if used_prose_rescue { "prose_rescue" } else { "structured" },
+                "flow_card": flow_card,
                 "replies": []
             })
             .to_string(),
@@ -4099,7 +4139,8 @@ async fn resynthesize_card_in_place(
         .split('>')
         .last()
         .map(str::trim)
-        .unwrap_or("direct");
+        .unwrap_or("direct")
+        .to_string();
     let exec_label = summary.header.executor_model.clone();
     let rev_label = summary
         .header
@@ -4111,7 +4152,7 @@ async fn resynthesize_card_in_place(
         &card.title,
         &events,
         &wt_path,
-        mode,
+        &mode,
         &exec_label,
         &rev_label,
         &matzinger,
@@ -4160,6 +4201,67 @@ async fn resynthesize_card_in_place(
         obj.insert("choices".into(), json!(synth.choices));
         obj.insert("obligations".into(), json!(synth.story.obligations));
         obj.insert("time_breakdown".into(), json!(synth.time_breakdown));
+        let proj_name = obj
+            .get("project_name")
+            .and_then(Value::as_str)
+            .unwrap_or("project")
+            .to_string();
+        let branch = obj
+            .get("task_branch")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        let isolated_wt = obj
+            .get("isolated_worktree")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let wt_id = obj
+            .get("worktree_id")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        let prev_pins: Vec<orca_protocol::PinnedAnnotation> = obj
+            .get("flow_card")
+            .and_then(|fc| fc.get("pinnedAnnotations"))
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .unwrap_or_default();
+        let (mut flow_card, used_rescue) = crate::flow_hydration::build_flow_card_from_synthesis(
+            crate::flow_hydration::FlowCardBuildCtx {
+                card_id: card.id.clone(),
+                task_key: format!(
+                    "{}-{}",
+                    proj_name
+                        .chars()
+                        .filter(|c| c.is_ascii_alphanumeric())
+                        .take(4)
+                        .collect::<String>()
+                        .to_ascii_uppercase(),
+                    &card.id[card.id.len().saturating_sub(4)..].to_ascii_uppercase()
+                ),
+                project_id: card.project_id.clone(),
+                project_name: proj_name,
+                branch: branch.clone(),
+                isolated_worktree: isolated_wt,
+                priority: if kripke != "true" { "urgent" } else { "normal" }.into(),
+                title: summary.header.title.clone(),
+                subtitle: branch.unwrap_or_else(|| mode.to_string()),
+                created_at: Utc::now().timestamp_millis(),
+                session_id: Some(session_id.clone()),
+                worktree_id: wt_id,
+                worktree_root: &wt_path,
+                data_dir: state.v2.store.data_dir(),
+                base_sha: base_sha.as_deref(),
+                cli_version: "1.0.129",
+                raw_diff: &raw_diff,
+                critic_badge: Some(rev_label.clone()),
+                raw_log_ref: Some(format!("session://{session_id}")),
+            },
+            &synth,
+        );
+        flow_card.pinned_annotations = prev_pins;
+        obj.insert(
+            "capsule_mode".into(),
+            json!(if used_rescue { "prose_rescue" } else { "structured" }),
+        );
+        obj.insert("flow_card".into(), serde_json::to_value(&flow_card).unwrap_or(Value::Null));
         if mark_revised {
             let task_branch = obj.get("task_branch").cloned().unwrap_or(Value::Null);
             let target_branch = obj.get("base_branch").cloned().unwrap_or(Value::Null);
@@ -4379,48 +4481,66 @@ fn spawn_card_followup_turn(
 ) {
     tokio::spawn(async move {
         let mut recovered_prefix = String::new();
-        let (session_id, acp, native_id_opt) = match session_id_opt {
-            Some(ref sid) => match ensure_live_session(&state, sid).await {
-                Ok(acp) => {
-                    let nid = state
-                        .core_db
-                        .get_agent_session(sid)
-                        .ok()
-                        .flatten()
-                        .and_then(|r| r.native_session_id);
-                    (sid.clone(), acp, nid)
-                }
-                Err(resume_err) => {
-                    tracing::warn!(
-                        "followup session resume failed for card {card_id} ({}); spawning fresh session",
-                        resume_err.1
-                    );
-                    match start_recovery_session_for_card(&state, &card_id).await {
-                        Ok((new_sid, new_acp, new_nid, prefix)) => {
-                            recovered_prefix = prefix;
-                            (new_sid, new_acp, Some(new_nid))
-                        }
-                        Err(rec_err) => {
-                            let msg = format!(
-                                "Resume failed: {} | Recovery failed: {rec_err}",
-                                resume_err.1
-                            );
-                            record_followup_error(&state, &card_id, &msg).await;
-                            return;
+        // Fast path: reuse warm suspended session parked by `decision_fork` / `[ORCA_SUSPEND_FOR_CARD]`.
+        let suspended_hit = match state.suspended_sessions.take(&card_id).await {
+            Some(entry) => Some(entry),
+            None => match session_id_opt.as_deref() {
+                Some(sid) => state.suspended_sessions.take(sid).await,
+                None => None,
+            },
+        };
+        let (session_id, acp, native_id_opt) = if let Some(entry) = suspended_hit {
+            let sid = session_id_opt.clone().unwrap_or_else(|| entry.run_id.clone());
+            state
+                .active_sessions
+                .lock()
+                .await
+                .insert(sid.clone(), Arc::clone(&entry.session));
+            (sid, entry.session, Some(entry.native_session_id))
+        } else {
+            match session_id_opt {
+                Some(ref sid) => match ensure_live_session(&state, sid).await {
+                    Ok(acp) => {
+                        let nid = state
+                            .core_db
+                            .get_agent_session(sid)
+                            .ok()
+                            .flatten()
+                            .and_then(|r| r.native_session_id);
+                        (sid.clone(), acp, nid)
+                    }
+                    Err(resume_err) => {
+                        tracing::warn!(
+                            "followup session resume failed for card {card_id} ({}); spawning fresh session",
+                            resume_err.1
+                        );
+                        match start_recovery_session_for_card(&state, &card_id).await {
+                            Ok((new_sid, new_acp, new_nid, prefix)) => {
+                                recovered_prefix = prefix;
+                                (new_sid, new_acp, Some(new_nid))
+                            }
+                            Err(rec_err) => {
+                                let msg = format!(
+                                    "Resume failed: {} | Recovery failed: {rec_err}",
+                                    resume_err.1
+                                );
+                                record_followup_error(&state, &card_id, &msg).await;
+                                return;
+                            }
                         }
                     }
-                }
-            },
-            None => match start_recovery_session_for_card(&state, &card_id).await {
-                Ok((new_sid, new_acp, new_nid, prefix)) => {
-                    recovered_prefix = prefix;
-                    (new_sid, new_acp, Some(new_nid))
-                }
-                Err(rec_err) => {
-                    record_followup_error(&state, &card_id, &rec_err).await;
-                    return;
-                }
-            },
+                },
+                None => match start_recovery_session_for_card(&state, &card_id).await {
+                    Ok((new_sid, new_acp, new_nid, prefix)) => {
+                        recovered_prefix = prefix;
+                        (new_sid, new_acp, Some(new_nid))
+                    }
+                    Err(rec_err) => {
+                        record_followup_error(&state, &card_id, &rec_err).await;
+                        return;
+                    }
+                },
+            }
         };
 
         let turn_id = Uuid::new_v4().to_string();
@@ -5276,6 +5396,419 @@ async fn handle_v2_cards_action_live(
             let updated = state.v2.store.get_card(&id).map_err(internal)?;
             Ok(json!({ "ok": true, "card": updated }))
         }
+        "answer_fork" => {
+            let option_index = params
+                .get("option_index")
+                .and_then(Value::as_u64)
+                .map(|n| n as usize);
+            let custom_text = params
+                .get("custom_text")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let answer_msg = if let Some(custom) = custom_text {
+                custom.to_string()
+            } else if let Some(idx) = option_index {
+                let opt_title = payload
+                    .pointer(&format!("/flow_card/capsule/options/{}/title", idx.saturating_sub(1)))
+                    .and_then(Value::as_str)
+                    .unwrap_or("selected option");
+                format!("Decision fork answer: selected option #{idx} ({opt_title}). Proceed with this option.")
+            } else {
+                return Err((-32602, "answer_fork requires option_index or custom_text".into()));
+            };
+            let session_id_opt = payload
+                .get("session_id")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            let resolution = json!({
+                "status": "revising",
+                "action": "answer_fork",
+                "at": now_rfc,
+                "summary": answer_msg,
+            });
+            if let Some(obj) = payload.as_object_mut() {
+                obj.remove("put_aside");
+                obj.insert("resolution".into(), resolution.clone());
+                if let Some(fc) = obj.get_mut("flow_card").and_then(Value::as_object_mut) {
+                    fc.insert("status".into(), json!("revising"));
+                    fc.insert("putAside".into(), Value::Null);
+                    let thread = fc
+                        .entry("thread")
+                        .or_insert_with(|| json!([]))
+                        .as_array_mut();
+                    if let Some(arr) = thread {
+                        arr.push(json!({
+                            "role": "human",
+                            "text": answer_msg,
+                            "createdAt": now_rfc,
+                        }));
+                    }
+                }
+            }
+            state
+                .v2
+                .store
+                .update_card(
+                    &card.project_id,
+                    &id,
+                    None,
+                    Some("inbox".into()),
+                    Some(1),
+                    None,
+                    None,
+                    None,
+                    Some(payload.to_string()),
+                )
+                .map_err(internal)?;
+            spawn_card_followup_turn(Arc::clone(state), id.clone(), session_id_opt, answer_msg, Vec::new());
+            let updated = state.v2.store.get_card(&id).map_err(internal)?;
+            Ok(json!({ "ok": true, "resuming": true, "card": updated, "resolution": resolution }))
+        }
+        "put_aside" => {
+            let until_iso = params
+                .get("until_iso")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            let draft_reply = params
+                .get("draft_reply")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            let selected_option_id = params
+                .get("selected_option_id")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            let put_aside_val = json!({
+                "untilIso": until_iso,
+                "draftReply": draft_reply,
+                "selectedOptionId": selected_option_id,
+            });
+            if let Some(obj) = payload.as_object_mut() {
+                obj.insert("put_aside".into(), put_aside_val.clone());
+                if let Some(fc) = obj.get_mut("flow_card").and_then(Value::as_object_mut) {
+                    fc.insert("status".into(), json!("put_aside"));
+                    fc.insert("putAside".into(), put_aside_val.clone());
+                }
+            }
+            state
+                .v2
+                .store
+                .update_card(
+                    &card.project_id,
+                    &id,
+                    None,
+                    None,
+                    Some(1),
+                    None,
+                    until_iso,
+                    None,
+                    Some(payload.to_string()),
+                )
+                .map_err(internal)?;
+            let updated = state.v2.store.get_card(&id).map_err(internal)?;
+            Ok(json!({ "ok": true, "put_aside": put_aside_val, "card": updated }))
+        }
+        "save_pins" => {
+            let pins: Vec<orca_protocol::PinnedAnnotation> = match params.get("pinned_annotations") {
+                Some(v) => serde_json::from_value(v.clone())
+                    .map_err(|e| (-32602, format!("invalid pinned_annotations: {e}")))?,
+                None => Vec::new(),
+            };
+            let pins_json = serde_json::to_value(&pins).map_err(internal)?;
+            if let Some(obj) = payload.as_object_mut() {
+                if let Some(fc) = obj.get_mut("flow_card").and_then(Value::as_object_mut) {
+                    fc.insert("pinnedAnnotations".into(), pins_json.clone());
+                } else {
+                    obj.insert("pinned_annotations".into(), pins_json.clone());
+                }
+            }
+            state
+                .v2
+                .store
+                .update_card(
+                    &card.project_id,
+                    &id,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    Some(payload.to_string()),
+                )
+                .map_err(internal)?;
+            let updated = state.v2.store.get_card(&id).map_err(internal)?;
+            Ok(json!({ "ok": true, "pinned_annotations": pins_json, "card": updated }))
+        }
+        "execute_outbox" => {
+            let mut targets: Vec<orca_protocol::OutboxTargetRef> = payload
+                .pointer("/flow_card/capsule/targets")
+                .and_then(|v| serde_json::from_value(v.clone()).ok())
+                .unwrap_or_default();
+            if targets.is_empty() {
+                if let Some(v) = params.get("targets") {
+                    targets = serde_json::from_value(v.clone()).unwrap_or_default();
+                }
+            }
+            let command = params
+                .get("edited_command")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .or_else(|| {
+                    payload
+                        .pointer("/flow_card/capsule/command")
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                });
+            let message_md = params
+                .get("edited_message_md")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .or_else(|| {
+                    payload
+                        .pointer("/flow_card/capsule/message_md")
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                });
+            let edited_by_human = params
+                .get("edited_by_human")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+                || params.get("edited_command").is_some()
+                || params.get("edited_message_md").is_some();
+            let retry_failed_only = params
+                .get("retry_failed_only")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+
+            if edited_by_human {
+                crate::flow_hydration::validate_outbox_payload_guardrails(
+                    command.as_deref(),
+                    message_md.as_deref(),
+                )
+                .map_err(|msg| (-32003, msg))?;
+            }
+
+            let sha = crate::flow_hydration::compute_outbox_payload_sha256(
+                &targets,
+                command.as_deref(),
+                message_md.as_deref(),
+            );
+            let outbox_id = params
+                .get("outbox_id")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .or_else(|| {
+                    payload
+                        .pointer("/flow_card/hydrated/outboxId")
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                })
+                .unwrap_or_else(|| format!("outbox-{}", &sha[..16]));
+
+            if let Ok(Some(existing)) = state.core_db.get_action_outbox(&outbox_id) {
+                if existing.status == "executed" && !retry_failed_only {
+                    return Ok(json!({
+                        "ok": true,
+                        "idempotent_replay": true,
+                        "payload_sha256": sha,
+                        "outbox": existing,
+                        "card": card,
+                    }));
+                }
+            }
+
+            let preview_md = message_md
+                .clone()
+                .or_else(|| command.clone())
+                .unwrap_or_else(|| card.title.clone());
+            let target_type = targets
+                .first()
+                .map(|t| crate::flow_hydration::map_outbox_target_type(&t.target_type))
+                .unwrap_or("mr_note")
+                .to_string();
+            let target_ref = targets.first().map(|t| t.target_ref.clone());
+
+            let outbox_rec = match state.core_db.get_action_outbox(&outbox_id).map_err(internal)? {
+                Some(existing) if existing.status == "approved" || existing.status == "executed" => existing,
+                Some(_) | None => {
+                    let existing_opt = state.core_db.get_action_outbox(&outbox_id).map_err(internal)?;
+                    if existing_opt.is_none() {
+                        state
+                            .core_db
+                            .insert_action_outbox(&orca_storage::NewActionOutboxInput {
+                                id: outbox_id.clone(),
+                                bot_id: "worker".into(),
+                                project_id: Some(card.project_id.clone()),
+                                work_item_id: card.run_id.clone(),
+                                app_name: card.project_id.clone(),
+                                target_type,
+                                target_ref,
+                                title: card.title.clone(),
+                                preview_md: preview_md.clone(),
+                                payload_json: json!({
+                                    "payload_sha256": sha,
+                                    "targets": targets,
+                                    "command": command,
+                                    "message_md": message_md,
+                                    "retry_failed_only": retry_failed_only,
+                                })
+                                .to_string(),
+                                evidence_status: if card.kripke == "true" {
+                                    "verified"
+                                } else {
+                                    "not_verified"
+                                }
+                                .into(),
+                                likely_failure_point: payload
+                                    .pointer("/flow_card/capsule/likely_failure_point")
+                                    .and_then(Value::as_str)
+                                    .map(str::to_string),
+                                now_ms,
+                            })
+                            .map_err(internal)?;
+                    }
+                    let approved = state
+                        .core_db
+                        .decide_action_outbox(
+                            &outbox_id,
+                            "approved",
+                            Some("human"),
+                            if edited_by_human {
+                                Some(preview_md.as_str())
+                            } else {
+                                None
+                            },
+                            now_ms,
+                        )
+                        .map_err(internal)?;
+                    if edited_by_human {
+                        let _ = state.core_db.record_governance_event(
+                            "outbox_edited",
+                            Some(&card.project_id),
+                            Some(&outbox_id),
+                            &json!({ "payload_sha256": sha }).to_string(),
+                            now_ms,
+                        );
+                    }
+                    let _ = state.core_db.record_governance_event(
+                        "outbox_approved",
+                        Some(&card.project_id),
+                        Some(&outbox_id),
+                        &json!({ "payload_sha256": sha, "edited": edited_by_human }).to_string(),
+                        now_ms,
+                    );
+                    approved
+                }
+            };
+
+            let updated_targets: Vec<orca_protocol::OutboxTargetRef> = targets
+                .into_iter()
+                .map(|mut t| {
+                    if !retry_failed_only || t.status.as_deref() == Some("failed") {
+                        t.status = Some("pending".into());
+                    }
+                    t
+                })
+                .collect();
+            if let Some(obj) = payload.as_object_mut() {
+                obj.insert(
+                    "resolution".into(),
+                    json!({
+                        "status": "approved",
+                        "action": "execute_outbox",
+                        "at": now_rfc,
+                        "payload_sha256": sha,
+                        "outbox_id": outbox_id,
+                    }),
+                );
+                if let Some(fc) = obj.get_mut("flow_card").and_then(Value::as_object_mut) {
+                    fc.insert(
+                        "resolution".into(),
+                        json!({
+                            "action": "execute_outbox",
+                            "payloadSha256": sha,
+                            "resolvedAt": now_rfc,
+                        }),
+                    );
+                    if let Some(cap) = fc.get_mut("capsule").and_then(Value::as_object_mut) {
+                        cap.insert("targets".into(), serde_json::to_value(&updated_targets).unwrap_or(json!([])));
+                        cap.insert("edited_by_human".into(), json!(edited_by_human));
+                    }
+                }
+            }
+            state
+                .v2
+                .store
+                .update_card(
+                    &card.project_id,
+                    &id,
+                    None,
+                    Some("approved".into()),
+                    Some(1),
+                    None,
+                    None,
+                    None,
+                    Some(payload.to_string()),
+                )
+                .map_err(internal)?;
+            let updated = state.v2.store.get_card(&id).map_err(internal)?;
+            Ok(json!({
+                "ok": true,
+                "payload_sha256": sha,
+                "outbox": outbox_rec,
+                "card": updated,
+            }))
+        }
+        "rerun_bench" => {
+            let wt_path = wt_path_opt
+                .ok_or_else(|| (-32004, "no worktree path available for rerun_bench".into()))?;
+            let baseline_path = payload
+                .pointer("/flow_card/capsule/baseline_path")
+                .and_then(Value::as_str)
+                .ok_or_else(|| (-32602, "card does not contain a benchmark_perf capsule".into()))?
+                .to_string();
+            let candidate_path = payload
+                .pointer("/flow_card/capsule/candidate_path")
+                .and_then(Value::as_str)
+                .ok_or_else(|| (-32602, "benchmark_perf capsule missing candidate_path".into()))?
+                .to_string();
+            let sha = base_sha.as_deref().unwrap_or("unknown");
+            let bench = crate::flow_hydration::hydrate_benchmark_perf(
+                &wt_path,
+                state.v2.store.data_dir(),
+                &card.project_id,
+                sha,
+                &baseline_path,
+                &candidate_path,
+                "1.0.129",
+            )
+            .map_err(|e| (-32000, e))?;
+            if let Some(obj) = payload.as_object_mut() {
+                if let Some(fc) = obj.get_mut("flow_card").and_then(Value::as_object_mut) {
+                    if let Some(hyd) = fc.get_mut("hydrated").and_then(Value::as_object_mut) {
+                        hyd.insert("benchmark".into(), serde_json::to_value(&bench).unwrap_or(Value::Null));
+                    }
+                }
+            }
+            state
+                .v2
+                .store
+                .update_card(
+                    &card.project_id,
+                    &id,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    Some(payload.to_string()),
+                )
+                .map_err(internal)?;
+            let updated = state.v2.store.get_card(&id).map_err(internal)?;
+            Ok(json!({ "ok": true, "benchmark": bench, "card": updated }))
+        }
         "archive" => {
             if payload.get("resolution").is_none() {
                 if let Some(obj) = payload.as_object_mut() {
@@ -5376,12 +5909,15 @@ async fn handle_v2_cards_reply_live(
     params: &Value,
 ) -> Result<Value, (i32, String)> {
     let id = req_str(params, "id")?;
-    let reply_text = params
+    let mut reply_text = params
         .get("text")
         .and_then(Value::as_str)
         .unwrap_or("")
         .trim()
         .to_string();
+    let incoming_pins: Option<Vec<orca_protocol::PinnedAnnotation>> = params
+        .get("pinned_annotations")
+        .and_then(|v| serde_json::from_value(v.clone()).ok());
     let mut res = crate::v2_rpc::try_handle_v2_rpc(&state.v2, "v2.cards.reply", params)
         .await
         .ok_or_else(|| (-32601, "v2.cards.reply unavailable".into()))?
@@ -5396,9 +5932,33 @@ async fn handle_v2_cards_reply_live(
         if let Ok(Some(card)) = state.v2.store.get_card(&id) {
             let mut payload: Value =
                 serde_json::from_str(&card.payload_json).unwrap_or_else(|_| json!({}));
+            let active_pins: Vec<orca_protocol::PinnedAnnotation> = incoming_pins
+                .clone()
+                .or_else(|| {
+                    payload
+                        .pointer("/flow_card/pinnedAnnotations")
+                        .and_then(|v| serde_json::from_value(v.clone()).ok())
+                })
+                .unwrap_or_default();
+            if !active_pins.is_empty() {
+                let prefix = active_pins
+                    .iter()
+                    .map(|p| p.format_for_revision())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                reply_text = format!("{prefix}\n\n{reply_text}");
+            }
             let task_branch = payload.get("task_branch").cloned().unwrap_or(Value::Null);
             let target_branch = payload.get("base_branch").cloned().unwrap_or(Value::Null);
             if let Some(obj) = payload.as_object_mut() {
+                if let Some(pins) = incoming_pins {
+                    if let Some(fc) = obj.get_mut("flow_card").and_then(Value::as_object_mut) {
+                        fc.insert(
+                            "pinnedAnnotations".into(),
+                            serde_json::to_value(pins).unwrap_or(json!([])),
+                        );
+                    }
+                }
                 obj.insert(
                     "resolution".into(),
                     json!({
@@ -5671,5 +6231,149 @@ mod v2_helm_worktree_tests {
         assert!(!repo.join("junk.txt").exists());
         assert!(std::fs::read_to_string(repo.join("README.md")).unwrap().contains("line two"));
         assert!(run_git(&repo, &["rev-parse", "--verify", branch]).is_err());
+    }
+
+    #[tokio::test]
+    async fn phase3_outbox_idempotency_guardrails_put_aside_and_pins() {
+        let dir = tempfile::tempdir().unwrap();
+        let core_db = CoreDb::open(&dir.path().join("orca-core.db")).unwrap();
+        let index_db = IndexDb::open_in_memory().unwrap();
+        let v2 = Arc::new(
+            crate::v2_rpc::V2Runtime::init(dir.path(), dir.path(), &dir.path().join("ledger"))
+                .unwrap(),
+        );
+        let state = Arc::new(DaemonState {
+            endpoint: "test".into(),
+            core_db,
+            index_db,
+            pty_host: PtyHost::new(dir.path().join("sb")),
+            active_sessions: Mutex::new(HashMap::new()),
+            compaction: Mutex::new(IdleCompactionController::new(orca_acp::CompactionConfig::default())),
+            scheduler: Mutex::new(crate::scheduler_loop::SchedulerRuntime::new(
+                crate::scheduler_loop::SchedulerConfig::default(),
+            )),
+            event_bus: EventBus::new(),
+            mcp_host: SharedMcpHost::new(),
+            pending_prompts: Mutex::new(HashMap::new()),
+            brain_observers: Mutex::new(HashMap::new()),
+            watchers: WorktreeWatcherRegistry::new(),
+            self_writes: Arc::new(SelfWriteRegistry::new()),
+            ledger_dir: dir.path().join("ledger"),
+            hmac_secret: b"secret".to_vec(),
+            consult_semaphores: [Arc::new(Semaphore::new(2)), Arc::new(Semaphore::new(2))],
+            consult_counts: Mutex::new(HashMap::new()),
+            acp_pool: Arc::new(WarmAcpPool::default()),
+            suspended_sessions: Arc::new(SuspendedSessionRegistry::default()),
+            v2,
+            shutdown: Arc::new(Notify::new()),
+        });
+
+        let now = Utc::now().to_rfc3339();
+        state
+            .v2
+            .store
+            .upsert_card(&crate::store::CardRow {
+                id: "card-out-1".into(),
+                campaign_id: None,
+                project_id: "p1".into(),
+                run_id: None,
+                mailbox_folder: "inbox".into(),
+                card_type: "review_verdict".into(),
+                severity: "blue".into(),
+                title: "Promote API".into(),
+                summary_json: "{}".into(),
+                payload_json: json!({
+                    "flow_card": {
+                        "capsule": {
+                            "kind": "outbox_action",
+                            "targets": [{ "type": "deploy_promote", "ref": "prod-api", "status": "pending" }],
+                            "command": "oc rollout status deploy/api",
+                            "likely_failure_point": "readiness timeout",
+                            "rollback_cmd": "oc rollout undo deploy/api",
+                            "edited_by_human": false
+                        },
+                        "hydrated": {},
+                        "pinnedAnnotations": []
+                    }
+                })
+                .to_string(),
+                kripke: "true".into(),
+                danger_flags_json: "[]".into(),
+                action_hash: None,
+                is_read: 0,
+                is_flagged: 0,
+                remind_at: None,
+                status: "inbox".into(),
+                created_at: now.clone(),
+                updated_at: now,
+            })
+            .unwrap();
+
+        // Unsafe human edit is rejected by Layer-0 outbox guardrails.
+        let bad = handle_v2_cards_action_live(
+            &state,
+            &json!({
+                "id": "card-out-1",
+                "action": "execute_outbox",
+                "edited_by_human": true,
+                "edited_command": "git push --force origin main"
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(bad.0, -32003);
+
+        // Safe execution approves action_outbox record and marks idempotent replay once executed.
+        let ok = handle_v2_cards_action_live(
+            &state,
+            &json!({ "id": "card-out-1", "action": "execute_outbox" }),
+        )
+        .await
+        .unwrap();
+        let outbox_id = ok["outbox"]["id"].as_str().unwrap().to_string();
+        state
+            .core_db
+            .mark_action_outbox_executed(&outbox_id, "executed", "ok-receipt", 1000)
+            .unwrap();
+        let replay = handle_v2_cards_action_live(
+            &state,
+            &json!({ "id": "card-out-1", "action": "execute_outbox" }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(replay["idempotent_replay"], json!(true));
+
+        // put_aside and save_pins persist cleanly on flow_card.
+        let aside = handle_v2_cards_action_live(
+            &state,
+            &json!({
+                "id": "card-out-1",
+                "action": "put_aside",
+                "until_iso": "2026-12-30T09:00:00Z",
+                "draft_reply": "check metrics first",
+                "selected_option_id": "opt-2"
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(aside["put_aside"]["draftReply"], "check metrics first");
+
+        let pins = handle_v2_cards_action_live(
+            &state,
+            &json!({
+                "id": "card-out-1",
+                "action": "save_pins",
+                "pinned_annotations": [{
+                    "id": "pin-1",
+                    "viewport": "desktop",
+                    "xPct": 25.0,
+                    "yPct": 50.0,
+                    "note": "align header"
+                }]
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(pins["pinned_annotations"][0]["note"], "align header");
     }
 }

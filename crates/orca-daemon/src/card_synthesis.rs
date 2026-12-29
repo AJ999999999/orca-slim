@@ -89,7 +89,7 @@ pub struct SynthesizedCard {
     pub milestones: Vec<CompressedMilestone>,
 }
 
-pub const SUMMARY_CONTRACT_FOOTER: &str = "\n\n---\nWhen finished, end your final response concisely with:\n- Why: <one sentence rationale>\n- Changed: <comma-separated file paths, or 'none'>\n- Proof: <exact verification command(s) + result>\n- Unproven: <gaps not checked, or 'none'>\n- Silent decisions: <assumptions made, or 'none'>\n- Needs you: <manual steps or numbered decision options with (default), or 'none'>";
+pub const SUMMARY_CONTRACT_FOOTER: &str = "\n\n---\nWhen finished, end your final response concisely with:\n- Why: <one sentence rationale>\n- Changed: <comma-separated file paths, or 'none'>\n- Proof: <exact verification command(s) + result>\n- Unproven: <gaps not checked, or 'none'>\n- Silent decisions: <assumptions made, or 'none'>\n- Needs you: <manual steps or numbered decision options with (default), or 'none'>\nOptionally append a compact ```orca-card JSON micro-capsule matching merge_lite | decision_fork | benchmark_perf | visual_ui | outbox_action.";
 
 const MAX_RAW_LOG_BYTES: usize = 24_576;
 const MAX_FINAL_REPORT_BYTES: usize = 8_192;
