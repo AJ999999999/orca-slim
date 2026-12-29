@@ -2,8 +2,10 @@ import { useEffect, useMemo, useRef, useState } from 'react'
 import {
   ArrowRight,
   Check,
+  ChevronDown,
   Compass,
   FolderGit2,
+  FolderPlus,
   GitBranch,
   Layers,
   MessageSquare,
@@ -23,6 +25,7 @@ import {
   getSlashCandidates,
 } from '../../utils/projectRouter'
 import { ExperiencePulseBar, useExperiencePulse } from '../acp/ExperiencePulseBar'
+import { Popover } from '../ui/Popover'
 
 interface StreamEntry {
   key: string
@@ -81,6 +84,7 @@ export function HelmCommandWorkspace() {
 
   const [draft, setDraft] = useState('')
   const [pinnedProjectId, setPinnedProjectId] = useState<string | null>(null)
+  const [projectPickerOpen, setProjectPickerOpen] = useState(false)
   const [slashIndex, setSlashIndex] = useState(0)
   const [dragActive, setDragActive] = useState(false)
   const textareaRef = useRef<HTMLTextAreaElement>(null)
@@ -233,12 +237,9 @@ export function HelmCommandWorkspace() {
           ? 'pinned'
           : 'default'
 
-  const cyclePinnedProject = () => {
-    if (projects.length === 0) return
-    const curId = pinnedProject?.id ?? routeMatch.project?.id ?? null
-    const idx = projects.findIndex((p) => p.id === curId)
-    const next = projects[(idx + 1) % projects.length]
-    setPinnedProjectId(next.id)
+  const pinProject = (projectId: string) => {
+    setPinnedProjectId(projectId)
+    setProjectPickerOpen(false)
   }
 
   return (
@@ -536,27 +537,81 @@ export function HelmCommandWorkspace() {
                       e.target.value = ''
                     }}
                   />
-                  {routeMatch.project && (
-                    <span className="hc-target-chip" title="Click to cycle target project">
-                      <button
-                        type="button"
-                        className="hc-target-btn"
-                        onClick={cyclePinnedProject}
-                      >
-                        <FolderGit2 size={11} />
-                        <span>{routeMatch.project.name}</span>
-                        <span className="hc-target-src">{targetChipSource}</span>
-                      </button>
-                      {pinnedProject && (
+                  {projects.length === 0 ? (
+                    <button
+                      type="button"
+                      className="hc-target-chip hc-target-add"
+                      onClick={() => void pickAndRegisterProject()}
+                      data-testid="helm-add-project"
+                    >
+                      <FolderPlus size={11} />
+                      <span>Add Project</span>
+                    </button>
+                  ) : (
+                    <span className="hc-target-wrap">
+                      <span className="hc-target-chip" title="Change target project">
                         <button
                           type="button"
-                          className="hc-target-clear"
-                          aria-label="Clear pinned project"
-                          onClick={() => setPinnedProjectId(null)}
+                          className="hc-target-btn"
+                          onClick={() => setProjectPickerOpen((v) => !v)}
+                          aria-haspopup="listbox"
+                          aria-expanded={projectPickerOpen}
+                          data-testid="helm-project-picker-btn"
                         >
-                          <X size={10} />
+                          <FolderGit2 size={11} />
+                          <span>{routeMatch.project?.name ?? 'Select project'}</span>
+                          <span className="hc-target-src">{targetChipSource}</span>
+                          <ChevronDown size={10} className="muted-icon" />
                         </button>
-                      )}
+                        {pinnedProject && (
+                          <button
+                            type="button"
+                            className="hc-target-clear"
+                            aria-label="Clear pinned project"
+                            onClick={() => setPinnedProjectId(null)}
+                          >
+                            <X size={10} />
+                          </button>
+                        )}
+                      </span>
+
+                      <Popover
+                        open={projectPickerOpen}
+                        onClose={() => setProjectPickerOpen(false)}
+                        align="left"
+                        side="top"
+                        width={280}
+                      >
+                        <div className="switcher-section" role="listbox" aria-label="Target project">
+                          <div className="switcher-label">Projects</div>
+                          {projects.map((p) => (
+                            <button
+                              key={p.id}
+                              type="button"
+                              role="option"
+                              aria-selected={p.id === routeMatch.project?.id}
+                              className={`switcher-row ${p.id === routeMatch.project?.id ? 'active' : ''}`}
+                              onClick={() => pinProject(p.id)}
+                            >
+                              <FolderGit2 size={12} className="muted-icon" />
+                              <span className="truncate">{p.name}</span>
+                            </button>
+                          ))}
+                        </div>
+                        <div className="switcher-footer">
+                          <button
+                            type="button"
+                            className="switcher-row"
+                            onClick={() => {
+                              setProjectPickerOpen(false)
+                              void pickAndRegisterProject()
+                            }}
+                          >
+                            <FolderPlus size={12} className="muted-icon" />
+                            <span>Add Project Folder…</span>
+                          </button>
+                        </div>
+                      </Popover>
                     </span>
                   )}
                 </div>
