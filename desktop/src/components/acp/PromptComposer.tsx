@@ -4,6 +4,7 @@ import {
   useRef,
   useState,
   type ClipboardEvent,
+  type DragEvent,
   type FormEvent,
   type KeyboardEvent,
   type ReactNode,
@@ -27,6 +28,11 @@ import {
   X,
 } from 'lucide-react'
 import type { AcpImageAttachment, QueuedMessage } from '../../stores/botChatStore'
+import {
+  MAX_TEXT_FILE_BYTES,
+  filesFromDataTransfer,
+  isTextLikeFile,
+} from '../../utils/attachments'
 
 export type { AcpImageAttachment }
 
@@ -50,6 +56,7 @@ export interface ComposerAttachment {
   size: number
   previewUrl?: string
   base64Data?: string
+  textContent?: string
   loading?: boolean
 }
 
@@ -161,6 +168,7 @@ export function PromptComposer({
   const [text, setText] = useState(() => loadDraft(draftKey))
   const [attachments, setAttachments] = useState<ComposerAttachment[]>([])
   const [attachWarning, setAttachWarning] = useState<string | null>(null)
+  const [dragActive, setDragActive] = useState(false)
   const [mentionQuery, setMentionQuery] = useState<string | null>(null)
   const [mentionIdx, setMentionIdx] = useState(0)
   const [slashQuery, setSlashQuery] = useState<string | null>(null)
@@ -312,13 +320,14 @@ export function PromptComposer({
         continue
       }
       const id = `att-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`
+      const wantsText = !isImage && isTextLikeFile(file) && file.size <= MAX_TEXT_FILE_BYTES
       next.push({
         id,
         name: file.name || (isImage ? 'screenshot.png' : 'attachment'),
         mime: file.type || 'application/octet-stream',
         size: file.size,
         previewUrl: isImage ? URL.createObjectURL(file) : undefined,
-        loading: isImage,
+        loading: isImage || wantsText,
       })
       if (isImage) {
         const reader = new FileReader()
@@ -338,6 +347,19 @@ export function PromptComposer({
           )
         }
         reader.readAsDataURL(file)
+      } else if (wantsText) {
+        void file
+          .text()
+          .then((content) => {
+            setAttachments((prev) =>
+              prev.map((a) => (a.id === id ? { ...a, textContent: content, loading: false } : a)),
+            )
+          })
+          .catch(() => {
+            setAttachments((prev) =>
+              prev.map((a) => (a.id === id ? { ...a, loading: false } : a)),
+            )
+          })
       }
     }
     if (warnings.length > 0) {
@@ -367,11 +389,30 @@ export function PromptComposer({
   }
 
   const handlePaste = (e: ClipboardEvent<HTMLTextAreaElement>) => {
-    const files = Array.from(e.clipboardData?.files ?? [])
+    const files = filesFromDataTransfer(e.clipboardData)
     if (files.length > 0) {
       e.preventDefault()
       addFiles(files)
     }
+  }
+
+  const handleDragOver = (e: DragEvent<HTMLDivElement>) => {
+    if (!Array.from(e.dataTransfer?.types ?? []).includes('Files')) return
+    e.preventDefault()
+    e.dataTransfer.dropEffect = 'copy'
+    if (!dragActive) setDragActive(true)
+  }
+
+  const handleDragLeave = (e: DragEvent<HTMLDivElement>) => {
+    if (!e.currentTarget.contains(e.relatedTarget as Node | null)) setDragActive(false)
+  }
+
+  const handleDrop = (e: DragEvent<HTMLDivElement>) => {
+    const files = filesFromDataTransfer(e.dataTransfer)
+    setDragActive(false)
+    if (files.length === 0) return
+    e.preventDefault()
+    addFiles(files)
   }
 
   const submit = () => {
@@ -406,10 +447,13 @@ export function PromptComposer({
     const nonImageAtts = attachments.filter(
       (a) => !(a.mime.startsWith('image/') && Boolean(a.base64Data)),
     )
-    const attSuffix =
-      nonImageAtts.length > 0
-        ? `\n\n${nonImageAtts.map((a) => `[Attached: ${a.name} (${a.mime}, ${formatBytes(a.size)})]`).join('\n')}`
-        : ''
+    const textAtts = nonImageAtts.filter((a) => typeof a.textContent === 'string')
+    const noteAtts = nonImageAtts.filter((a) => typeof a.textContent !== 'string')
+    const attBlocks = [
+      ...textAtts.map((a) => `--- Attached file: ${a.name} ---\n${a.textContent}`),
+      ...noteAtts.map((a) => `[Attached: ${a.name} (${a.mime}, ${formatBytes(a.size)})]`),
+    ]
+    const attSuffix = attBlocks.length > 0 ? `\n\n${attBlocks.join('\n\n')}` : ''
     const payload = `${trimmed}${attSuffix}`.trim()
     const imgsOpt = imageAttachments.length > 0 ? imageAttachments : undefined
 
@@ -485,7 +529,12 @@ export function PromptComposer({
   }
 
   return (
-    <div className="acp-composer-wrap">
+    <div
+      className={`acp-composer-wrap ${dragActive ? 'drag-active' : ''}`}
+      onDragOver={handleDragOver}
+      onDragLeave={handleDragLeave}
+      onDrop={handleDrop}
+    >
       <div className="acp-composer-stage">
       {queuedMessages.length > 0 && (
         <div
@@ -805,7 +854,7 @@ export function PromptComposer({
             type="button"
             className="icon-btn"
             style={{ alignSelf: 'flex-end', marginBottom: 4 }}
-            title="Attach file or image (or paste screenshot)"
+            title="Attach file or image (or paste / drop it here)"
             aria-label="Attach file"
             disabled={disabled}
             onClick={() => fileInputRef.current?.click()}
@@ -875,7 +924,7 @@ export function PromptComposer({
             <>
               <span>
                 Enter {promptInFlight && onQueue ? 'queue' : 'send'} · @ mention · / command · Ctrl+V
-                image
+                or drop an image / file
               </span>
               <span>{promptInFlight ? 'Streaming…' : 'Ready'}</span>
             </>

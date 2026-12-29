@@ -132,6 +132,14 @@
 }
 
 /* Ask Helm Bar */
+.fd-ask-stack {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1-5);
+  flex-shrink: 0;
+  min-width: 0;
+}
+
 .fd-ask-bar {
   display: flex;
   align-items: center;
@@ -145,6 +153,84 @@
 
 .fd-ask-bar:focus-within {
   border-color: var(--lg-focus-ring);
+}
+
+.fd-ask-bar.drag-active {
+  border-color: var(--lg-accent-blue);
+  background: var(--lg-segment-track);
+}
+
+.fd-attach-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: var(--control-h-sm);
+  width: var(--control-h-sm);
+  border-radius: var(--radius-pill);
+  border: none;
+  background: transparent;
+  color: var(--muted-foreground);
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.fd-attach-btn:hover {
+  color: var(--foreground);
+  background: var(--pill-hover-bg);
+}
+
+.fd-attach-strip {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-1-5);
+  min-width: 0;
+}
+
+.fd-attach-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  max-width: 100%;
+  height: var(--control-h-xs);
+  padding-inline: var(--space-2);
+  border-radius: var(--radius-pill);
+  border: var(--lg-hairline-width) solid var(--lg-hairline);
+  background: var(--lg-status-pill);
+  color: var(--foreground);
+  font-size: var(--text-2xs);
+}
+
+.fd-attach-thumb {
+  width: 14px;
+  height: 14px;
+  object-fit: cover;
+  border-radius: var(--radius-xs);
+}
+
+.fd-attach-rm {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: none;
+  background: transparent;
+  color: var(--muted-foreground);
+  cursor: pointer;
+  padding: var(--space-0);
+}
+
+.fd-attach-rm:hover {
+  color: var(--foreground);
+}
+
+.fd-attach-warning {
+  display: flex;
+  align-items: center;
+  gap: var(--space-1-5);
+  padding: var(--space-1) var(--space-2);
+  border-radius: var(--radius-sm);
+  border: var(--lg-hairline-width) solid var(--lg-accent-amber);
+  color: var(--foreground);
+  font-size: var(--text-2xs);
 }
 
 .fd-ask-input {

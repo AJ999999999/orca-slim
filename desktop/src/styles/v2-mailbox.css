@@ -658,6 +658,10 @@
   padding-right: var(--space-12);
 }
 
+.v2-composer-box.drag-active .v2-composer-textarea {
+  border-color: var(--lg-accent-blue);
+}
+
 .v2-textarea:focus {
   outline: var(--stroke-thick) solid var(--ring);
   outline-offset: 0;

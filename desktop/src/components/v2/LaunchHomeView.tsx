@@ -22,6 +22,7 @@ import { useLayoutStore } from '../../stores/layoutStore'
 import { useV2Store } from '../../stores/v2Store'
 import { useWorkspaceStore } from '../../stores/workspaceStore'
 import type { V2Difficulty, V2DispatchMode } from '../../types/v2'
+import { filesFromDataTransfer } from '../../utils/attachments'
 import { V2Sidebar } from './V2Sidebar'
 import { compactModelName, formatRelativeTime, getTimeGreeting } from './v2Utils'
 
@@ -60,6 +61,7 @@ export function LaunchHomeView() {
   const [images, setImages] = useState<PendingImage[]>([])
   const [textFiles, setTextFiles] = useState<PendingTextFile[]>([])
   const [drawerOpen, setDrawerOpen] = useState(false)
+  const [dragActive, setDragActive] = useState(false)
   const fileInputRef = useRef<HTMLInputElement | null>(null)
   const textareaRef = useRef<HTMLTextAreaElement | null>(null)
 
@@ -167,17 +169,10 @@ export function LaunchHomeView() {
   }
 
   const handlePaste = (e: ClipboardEvent<HTMLTextAreaElement>) => {
-    const items = Array.from(e.clipboardData?.items ?? [])
-    const imgFiles: File[] = []
-    for (const item of items) {
-      if (item.type.startsWith('image/')) {
-        const f = item.getAsFile()
-        if (f) imgFiles.push(f)
-      }
-    }
-    if (imgFiles.length > 0) {
+    const files = filesFromDataTransfer(e.clipboardData)
+    if (files.length > 0) {
       e.preventDefault()
-      void addFiles(imgFiles)
+      void addFiles(files)
     }
   }
 
@@ -305,12 +300,30 @@ export function LaunchHomeView() {
                 </h1>
               </div>
 
-              <div className="v2-composer-box">
+              <div
+                className={`v2-composer-box ${dragActive ? 'drag-active' : ''}`}
+                onDragOver={(e) => {
+                  if (!Array.from(e.dataTransfer?.types ?? []).includes('Files')) return
+                  e.preventDefault()
+                  e.dataTransfer.dropEffect = 'copy'
+                  if (!dragActive) setDragActive(true)
+                }}
+                onDragLeave={(e) => {
+                  if (!e.currentTarget.contains(e.relatedTarget as Node | null)) setDragActive(false)
+                }}
+                onDrop={(e) => {
+                  const files = filesFromDataTransfer(e.dataTransfer)
+                  setDragActive(false)
+                  if (files.length === 0) return
+                  e.preventDefault()
+                  void addFiles(files)
+                }}
+              >
                 <textarea
                   ref={textareaRef}
                   className="v2-textarea v2-composer-textarea"
                   autoFocus
-                  placeholder="Describe a task, bug fix, or batch campaign… (paste screenshot with Ctrl+V)"
+                  placeholder="Describe a task, bug fix, or batch campaign… (paste or drop a screenshot with Ctrl+V)"
                   value={prompt}
                   onPaste={handlePaste}
                   onChange={(e) => setPrompt(e.target.value)}

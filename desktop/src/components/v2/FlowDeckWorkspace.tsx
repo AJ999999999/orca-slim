@@ -1,9 +1,10 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
-import { Send, Sparkles } from 'lucide-react'
+import { Paperclip, Send, Sparkles, X } from 'lucide-react'
 import { useLayoutStore } from '../../stores/layoutStore'
 import { useV2Store } from '../../stores/v2Store'
 import { useWorkspaceStore } from '../../stores/workspaceStore'
 import type { FlowCard, PinnedAnnotation, V2CardRecord } from '../../types/v2'
+import { filesFromDataTransfer, usePendingAttachments } from '../../utils/attachments'
 import { ExperiencePulseBar, useExperiencePulse } from '../acp/ExperiencePulseBar'
 import { FlowCardRenderer } from './FlowCardRenderer'
 
@@ -123,7 +124,10 @@ export function FlowDeckWorkspace() {
   const [selectedOptionIndex, setSelectedOptionIndex] = useState(1)
   const [forensicOpen, setForensicOpen] = useState(false)
   const [mobilePane, setMobilePane] = useState<'queue' | 'card'>('card')
+  const [dragActive, setDragActive] = useState(false)
   const askRef = useRef<HTMLInputElement>(null)
+  const fileRef = useRef<HTMLInputElement>(null)
+  const pending = usePendingAttachments()
 
   const pulse = useExperiencePulse(activeProjectId, activeProject?.name ?? null)
 
@@ -218,30 +222,81 @@ export function FlowDeckWorkspace() {
   }, [activeCard, filtered, selectedOptionIndex, actOnCard, answerForkCard, executeOutboxCard, openLiveChatForCard, putAsideCard])
 
   const submitAskHelm = () => {
-    if (!askText.trim()) return
-    dispatchHelm(askText.trim(), activeProjectId ?? undefined)
+    const prompt = pending.withTextFiles(askText)
+    const images = pending.dispatchImages()
+    if (!prompt && images.length === 0) return
+    void dispatchHelm(prompt, {
+      projectId: activeProjectId ?? undefined,
+      projectName: activeProject?.name,
+      images,
+    })
     setAskText('')
+    pending.clear()
   }
 
   return (
     <div className="fd-root" data-testid="flow-deck-workspace">
       {/* Ask Helm Compact Command Bar */}
+      <div className="fd-ask-stack">
       <form
-        className="fd-ask-bar"
+        className={`fd-ask-bar ${dragActive ? 'drag-active' : ''}`}
         data-testid="flow-ask-helm"
         onSubmit={(e) => {
           e.preventDefault()
           submitAskHelm()
         }}
+        onDragOver={(e) => {
+          if (Array.from(e.dataTransfer?.types ?? []).includes('Files')) {
+            e.preventDefault()
+            e.dataTransfer.dropEffect = 'copy'
+            if (!dragActive) setDragActive(true)
+          }
+        }}
+        onDragLeave={(e) => {
+          if (!e.currentTarget.contains(e.relatedTarget as Node | null)) setDragActive(false)
+        }}
+        onDrop={(e) => {
+          const files = filesFromDataTransfer(e.dataTransfer)
+          if (files.length === 0) return
+          e.preventDefault()
+          setDragActive(false)
+          void pending.addFiles(files)
+        }}
       >
         <Sparkles size={14} style={{ color: 'var(--lg-accent-blue)', flexShrink: 0 }} />
+        <input
+          ref={fileRef}
+          type="file"
+          multiple
+          hidden
+          onChange={(e) => {
+            const picked = Array.from(e.target.files ?? [])
+            if (picked.length > 0) void pending.addFiles(picked)
+            e.target.value = ''
+          }}
+        />
+        <button
+          type="button"
+          className="fd-attach-btn"
+          title="Attach screenshot or file (or paste / drop it here)"
+          aria-label="Attach screenshot or file"
+          onClick={() => fileRef.current?.click()}
+        >
+          <Paperclip size={13} />
+        </button>
         <input
           ref={askRef}
           type="text"
           className="fd-ask-input"
-          placeholder="Ask Helm to dispatch an isolated worktree task… (Ctrl+K)"
+          placeholder="Ask Helm to dispatch an isolated worktree task… (Ctrl+K · paste or drop a screenshot)"
           value={askText}
           onChange={(e) => setAskText(e.target.value)}
+          onPaste={(e) => {
+            const files = filesFromDataTransfer(e.clipboardData)
+            if (files.length === 0) return
+            e.preventDefault()
+            void pending.addFiles(files)
+          }}
         />
         <div className="fd-mode-group" role="tablist" aria-label="Dispatch mode">
           <button
@@ -271,11 +326,53 @@ export function FlowDeckWorkspace() {
         >
           <span>DeepSeek → MiniMax</span>
         </button>
-        <button type="submit" className="fd-send-btn" disabled={!askText.trim()}>
+        <button
+          type="submit"
+          className="fd-send-btn"
+          disabled={!askText.trim() && pending.attachments.length === 0}
+        >
           <Send size={12} />
           <span>Dispatch</span>
         </button>
       </form>
+
+      {pending.attachments.length > 0 && (
+        <div className="fd-attach-strip" data-testid="flow-ask-attachments">
+          {pending.attachments.map((att) => (
+            <span key={att.id} className="fd-attach-chip">
+              {att.kind === 'image' ? (
+                <img src={att.previewUrl} alt={att.name} className="fd-attach-thumb" />
+              ) : (
+                <Paperclip size={11} />
+              )}
+              <span className="truncate">{att.name}</span>
+              <button
+                type="button"
+                className="fd-attach-rm"
+                aria-label={`Remove ${att.name}`}
+                onClick={() => pending.remove(att.id)}
+              >
+                <X size={10} />
+              </button>
+            </span>
+          ))}
+        </div>
+      )}
+
+      {pending.warning && (
+        <div className="fd-attach-warning" role="status">
+          <span>{pending.warning}</span>
+          <button
+            type="button"
+            className="fd-attach-rm"
+            aria-label="Dismiss attachment warning"
+            onClick={pending.dismissWarning}
+          >
+            <X size={10} />
+          </button>
+        </div>
+      )}
+      </div>
 
       {/* Mobile Queue / Card toggle */}
       <div className="fd-mobile-toggle-bar">
