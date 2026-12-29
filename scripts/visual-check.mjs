@@ -400,6 +400,8 @@ async function main() {
     const scenarios = [
       { name: 'desktop-1440-dark-flow', width: 1440, height: 900, theme: 'dark', workspace: 'flow' },
       { name: 'desktop-1440-light-flow', width: 1440, height: 900, theme: 'light', workspace: 'flow' },
+      { name: 'desktop-1440-dark-flow-merge', width: 1440, height: 900, theme: 'dark', workspace: 'flow', query: '?card=merge_lite' },
+      { name: 'desktop-1440-light-flow-merge', width: 1440, height: 900, theme: 'light', workspace: 'flow', query: '?card=merge_lite' },
       { name: 'desktop-1440-dark-flow-fork', width: 1440, height: 900, theme: 'dark', workspace: 'flow', query: '?card=decision_fork' },
       { name: 'desktop-1440-dark-flow-bench', width: 1440, height: 900, theme: 'dark', workspace: 'flow', query: '?card=benchmark_perf' },
       { name: 'desktop-1440-dark-flow-visual', width: 1440, height: 900, theme: 'dark', workspace: 'flow', query: '?card=visual_ui' },

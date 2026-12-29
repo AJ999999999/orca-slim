@@ -227,25 +227,161 @@ fn is_execute_tool(name: &str, kind: &str) -> bool {
         || nl.contains("verify")
 }
 
+fn split_shell_subcommands(cmd: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let bytes = cmd.as_bytes();
+    let mut start = 0;
+    let mut i = 0;
+    let mut quote: Option<u8> = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'\'' || b == b'"' {
+            quote = Some(b);
+            i += 1;
+            continue;
+        }
+        if b == b';' {
+            parts.push(&cmd[start..i]);
+            i += 1;
+            start = i;
+            continue;
+        }
+        if b == b'&' && i + 1 < bytes.len() && bytes[i + 1] == b'&' {
+            parts.push(&cmd[start..i]);
+            i += 2;
+            start = i;
+            continue;
+        }
+        i += 1;
+    }
+    if start <= cmd.len() {
+        parts.push(&cmd[start..]);
+    }
+    parts
+}
+
+fn strip_trailing_display_pipes(sub: &str) -> &str {
+    let mut s = sub.trim();
+    loop {
+        let lower = s.to_ascii_lowercase();
+        if let Some(idx) = lower.rfind("| select-object") {
+            s = s[..idx].trim();
+            continue;
+        }
+        if let Some(idx) = lower.rfind("| select ") {
+            s = s[..idx].trim();
+            continue;
+        }
+        if lower.ends_with("2>&1") {
+            s = s[..s.len() - 4].trim();
+            continue;
+        }
+        break;
+    }
+    s
+}
+
+fn extract_verify_subcommand(cmd: &str) -> Option<String> {
+    let rejected_heads = [
+        "cd",
+        "set-location",
+        "test-path",
+        "get-content",
+        "get-childitem",
+        "select-string",
+        "remove-item",
+        "new-item",
+        "copy-item",
+        "move-item",
+        "git",
+        "ls",
+        "cat",
+        "head",
+        "tail",
+        "dir",
+        "rm",
+        "del",
+        "echo",
+    ];
+    let script_verify_tokens = ["test", "check", "verify", "lint", "guardrails"];
+    for raw in split_shell_subcommands(cmd) {
+        let cleaned = strip_trailing_display_pipes(raw);
+        if cleaned.is_empty() {
+            continue;
+        }
+        let lower = cleaned.to_ascii_lowercase();
+        let head = lower
+            .split_whitespace()
+            .next()
+            .unwrap_or("")
+            .trim_start_matches('(');
+        if rejected_heads.contains(&head) {
+            continue;
+        }
+        if lower == "node --version"
+            || lower == "npm --version"
+            || lower == "node -v"
+            || lower == "npm -v"
+        {
+            continue;
+        }
+        let explicit_runner = lower.contains("cargo test")
+            || lower.contains("cargo build")
+            || lower.contains("cargo check")
+            || lower.contains("cargo clippy")
+            || (lower.contains("npm ")
+                && (lower.contains("build") || lower.contains("test") || lower.contains("lint")))
+            || (lower.contains("pnpm ")
+                && (lower.contains("build")
+                    || lower.contains("test")
+                    || lower.contains("check")
+                    || lower.contains("tc:")
+                    || lower.contains("lint")))
+            || (lower.contains("yarn ") && (lower.contains("build") || lower.contains("test")))
+            || lower.contains("dotnet test")
+            || lower.contains("dotnet build")
+            || lower.contains("pytest")
+            || lower.contains("unittest")
+            || lower.contains("vitest")
+            || lower.contains("jest")
+            || lower.contains("tsc")
+            || lower.contains("eslint")
+            || lower.contains("oxlint")
+            || lower.contains("ruff")
+            || lower.contains("mypy")
+            || lower.contains("playwright")
+            || lower.contains("verify.ps1")
+            || lower.contains("visual-check")
+            || lower.contains("guardrails");
+        let is_verify_script = matches!(head, "node" | "python" | "python3" | "pwsh" | "powershell")
+            && cleaned
+                .split(|c: char| c.is_whitespace() || c == '"' || c == '\'')
+                .filter(|tok| !tok.is_empty())
+                .skip(1)
+                .any(|tok| {
+                    let base = tok
+                        .rsplit(['/', '\\'])
+                        .next()
+                        .unwrap_or(tok)
+                        .to_ascii_lowercase();
+                    script_verify_tokens.iter().any(|k| base.contains(k))
+                });
+        if explicit_runner || is_verify_script {
+            return Some(cleaned.to_string());
+        }
+    }
+    None
+}
+
 fn is_verify_command(cmd: &str) -> bool {
-    let c = cmd.to_ascii_lowercase();
-    [
-        "build",
-        "test",
-        "check",
-        "lint",
-        "tsc",
-        "vitest",
-        "jest",
-        "pytest",
-        "cargo",
-        "dotnet",
-        "visual-check",
-        "guardrails",
-        "verify",
-    ]
-    .iter()
-    .any(|k| c.contains(k))
+    extract_verify_subcommand(cmd).is_some()
 }
 
 fn extract_shell_command_from_input(input: &serde_json::Value) -> Option<String> {
@@ -298,6 +434,21 @@ fn friendly_check_label(cmd: &str) -> String {
     }
     if lower.contains("test") {
         return "Unit Tests".into();
+    }
+    for tok in cmd.split(|c: char| c.is_whitespace() || c == '"' || c == '\'') {
+        let t = tok.trim();
+        let tl = t.to_ascii_lowercase();
+        if tl.ends_with(".mjs")
+            || tl.ends_with(".js")
+            || tl.ends_with(".ts")
+            || tl.ends_with(".py")
+            || tl.ends_with(".ps1")
+        {
+            let base = t.rsplit(['/', '\\']).next().unwrap_or(t);
+            if !base.is_empty() {
+                return base.to_string();
+            }
+        }
     }
     truncate_chars(cmd, 36)
 }
@@ -667,13 +818,68 @@ fn parse_git_numstat(numstat: &str) -> Vec<ChangedFileStat> {
     stats
 }
 
+fn unwrap_json_content_str(s: &str) -> String {
+    let trimmed = s.trim();
+    if trimmed.starts_with('{') {
+        if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(trimmed) {
+            if let Some(inner) = parsed.get("content").and_then(|v| v.as_str()) {
+                return inner.trim().to_string();
+            }
+        }
+    }
+    trimmed.to_string()
+}
+
+fn extract_output_excerpt_from_payload(payload: &serde_json::Value) -> String {
+    if let Some(out) = payload.get("output") {
+        if let Some(s) = out.as_str() {
+            return truncate_utf8_bytes(&unwrap_json_content_str(s), 800);
+        }
+        if let Some(inner) = out.get("content").and_then(|v| v.as_str()) {
+            return truncate_utf8_bytes(&unwrap_json_content_str(inner), 800);
+        }
+    }
+    if let Some(s) = payload.get("content").and_then(|v| v.as_str()) {
+        return truncate_utf8_bytes(&unwrap_json_content_str(s), 800);
+    }
+    if let Some(arr) = payload.get("content").and_then(|v| v.as_array()) {
+        let joined: Vec<&str> = arr
+            .iter()
+            .filter_map(|item| item.get("text").and_then(|v| v.as_str()))
+            .collect();
+        if !joined.is_empty() {
+            return truncate_utf8_bytes(joined.join("\n").trim(), 800);
+        }
+    }
+    String::new()
+}
+
 fn extract_verification_rows_from_report(text: &str) -> Vec<VerificationRow> {
     let mut rows = Vec::new();
+    let mut seen_cmds: HashSet<String> = HashSet::new();
     let lines: Vec<&str> = text.lines().collect();
     let mut i = 0;
+    let mut in_verify_section = false;
     while i < lines.len() {
         let trimmed = lines[i].trim();
         let lower = trimmed.to_ascii_lowercase();
+        let plain_trimmed = trimmed.replace("**", "").trim().to_string();
+        let plain_lower = plain_trimmed.to_ascii_lowercase();
+
+        if trimmed.starts_with('#')
+            || (plain_trimmed.ends_with(':') || plain_trimmed.ends_with('：'))
+                && plain_trimmed.chars().count() <= 32
+                && !trimmed.starts_with('-')
+                && !trimmed.starts_with('*')
+        {
+            in_verify_section = plain_lower.contains("验证")
+                || plain_lower.contains("verification")
+                || plain_lower.contains("proof")
+                || plain_lower.contains("tested");
+        } else if trimmed.starts_with("```") {
+            in_verify_section = false;
+        }
+
         let is_cmd_head = (trimmed.starts_with("**`") || trimmed.starts_with('`'))
             && is_verify_command(trimmed)
             && (lower.contains("exit 0") || lower.contains("exit 1") || lower.contains("pass") || lower.contains("fail"));
@@ -707,13 +913,87 @@ fn extract_verification_rows_from_report(text: &str) -> Vec<VerificationRow> {
             } else {
                 "failed".into()
             };
-            rows.push(VerificationRow {
-                label: friendly_check_label(&cmd),
-                command: cmd,
-                passed,
-                summary,
-                output_excerpt: truncate_utf8_bytes(&excerpt, 1_600),
-            });
+            if seen_cmds.insert(cmd.to_ascii_lowercase()) {
+                rows.push(VerificationRow {
+                    label: friendly_check_label(&cmd),
+                    command: cmd,
+                    passed,
+                    summary,
+                    output_excerpt: truncate_utf8_bytes(&excerpt, 1_600),
+                });
+            }
+            i += 1;
+            continue;
+        }
+
+        if let Some(bullet_raw) = trimmed
+            .strip_prefix("- ")
+            .or_else(|| trimmed.strip_prefix("* "))
+            .or_else(|| trimmed.strip_prefix("• "))
+        {
+            let plain_bullet = strip_markdown_decor(bullet_raw);
+            let bl = plain_bullet.to_ascii_lowercase();
+            let is_unchecked = bl.starts_with("未验证")
+                || bl.starts_with("not checked")
+                || bl.starts_with("unproven")
+                || bl.starts_with("unchecked");
+            if !is_unchecked {
+                let backtick_cmd = bullet_raw
+                    .split('`')
+                    .nth(1)
+                    .map(str::trim)
+                    .filter(|c| !c.is_empty() && is_verify_command(c));
+                let has_pass_word = bl.contains("通过")
+                    || bl.contains("pass")
+                    || bl.contains("passed")
+                    || bl.contains("exit 0")
+                    || bl.contains("green")
+                    || bl.contains(" ok");
+                let has_fail_word = bl.contains("失败")
+                    || bl.contains("failed")
+                    || bl.contains("exit 1");
+
+                if (backtick_cmd.is_some() && (has_pass_word || has_fail_word))
+                    || (in_verify_section && (has_pass_word || has_fail_word))
+                {
+                    let passed = !has_fail_word;
+                    let (label, command, summary) = if let Some(cmd) = backtick_cmd {
+                        let remainder = bullet_raw
+                            .split_once(&format!("`{cmd}`"))
+                            .map(|(_, after)| {
+                                after
+                                    .trim()
+                                    .trim_start_matches([':', '：', '-', '—'])
+                                    .trim()
+                            })
+                            .unwrap_or(plain_bullet.as_str());
+                        (
+                            friendly_check_label(cmd),
+                            cmd.to_string(),
+                            truncate_chars(if remainder.is_empty() { if passed { "passed" } else { "failed" } } else { remainder }, 100),
+                        )
+                    } else {
+                        let (lbl, rest) = plain_bullet
+                            .split_once('：')
+                            .or_else(|| plain_bullet.split_once(": "))
+                            .unwrap_or((plain_bullet.as_str(), ""));
+                        (
+                            truncate_chars(lbl.trim(), 36),
+                            truncate_chars(lbl.trim(), 80),
+                            truncate_chars(if rest.trim().is_empty() { if passed { "passed" } else { "failed" } } else { rest.trim() }, 100),
+                        )
+                    };
+                    if seen_cmds.insert(command.to_ascii_lowercase()) {
+                        rows.push(VerificationRow {
+                            label,
+                            command,
+                            passed,
+                            summary,
+                            output_excerpt: String::new(),
+                        });
+                    }
+                }
+            }
         }
         i += 1;
     }
@@ -1101,6 +1381,8 @@ pub fn synthesize_card_from_run(
     let mut checks_ms: i64 = 0;
     let mut wait_started: Option<i64> = None;
     let mut pending_check_start: Option<i64> = None;
+    let mut pending_verify_by_call: std::collections::HashMap<String, (usize, i64)> =
+        std::collections::HashMap::new();
 
     let flush_seg = |seg: &mut String, out: &mut Vec<String>, seen: &mut HashSet<String>| {
         let cleaned = strip_xml_blocks(seg);
@@ -1192,39 +1474,75 @@ pub fn synthesize_card_from_run(
                             });
                         }
 
-                        if is_execute_tool(name, kind) && status.eq_ignore_ascii_case("running") {
+                        let call_id = ev
+                            .payload
+                            .get("call_id")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("");
+                        let status_lower = status.to_ascii_lowercase();
+                        let is_start = matches!(
+                            status_lower.as_str(),
+                            "pending" | "running" | "in_progress"
+                        );
+                        if is_execute_tool(name, kind) && is_start {
                             let cmd = ev
                                 .payload
                                 .get("input")
                                 .and_then(extract_shell_command_from_input)
                                 .unwrap_or_else(|| name.to_string());
-                            if is_verify_command(&cmd) {
+                            if let Some(norm_cmd) = extract_verify_subcommand(&cmd) {
                                 pending_check_start = Some(ev.created_at);
-                                let key = cmd.to_ascii_lowercase();
-                                if seen_verify_cmds.insert(key) {
+                                let key = norm_cmd.to_ascii_lowercase();
+                                let row_idx = if let Some(idx) = observed_verify_rows
+                                    .iter()
+                                    .position(|r| r.command.eq_ignore_ascii_case(&norm_cmd))
+                                {
+                                    idx
+                                } else {
+                                    seen_verify_cmds.insert(key);
                                     observed_verify_rows.push(VerificationRow {
-                                        label: friendly_check_label(&cmd),
-                                        command: truncate_chars(&cmd, 120),
+                                        label: friendly_check_label(&norm_cmd),
+                                        command: truncate_chars(&norm_cmd, 120),
                                         passed: true,
                                         summary: "ran".into(),
                                         output_excerpt: String::new(),
                                     });
+                                    observed_verify_rows.len() - 1
+                                };
+                                if !call_id.is_empty() {
+                                    pending_verify_by_call
+                                        .insert(call_id.to_string(), (row_idx, ev.created_at));
                                 }
                             }
-                        } else if status.eq_ignore_ascii_case("completed") {
-                            if let Some(cs) = pending_check_start.take() {
+                        } else if matches!(status_lower.as_str(), "completed" | "failed" | "error") {
+                            let mut passed = status_lower == "completed";
+                            if !call_id.is_empty() {
+                                if let Some((row_idx, start_ms)) =
+                                    pending_verify_by_call.remove(call_id)
+                                {
+                                    checks_ms += (ev.created_at - start_ms).max(0);
+                                    pending_check_start = None;
+                                    let excerpt = extract_output_excerpt_from_payload(&ev.payload);
+                                    if passed && excerpt.contains("[FAIL]") && !excerpt.contains("[PASS]") {
+                                        passed = false;
+                                    }
+                                    if let Some(row) = observed_verify_rows.get_mut(row_idx) {
+                                        row.passed = passed;
+                                        row.summary = if passed { "passed".into() } else { "failed".into() };
+                                        if !excerpt.is_empty() {
+                                            row.output_excerpt = excerpt;
+                                        }
+                                    }
+                                }
+                            } else if let Some(cs) = pending_check_start.take() {
                                 checks_ms += (ev.created_at - cs).max(0);
                             }
-                        } else if status.eq_ignore_ascii_case("failed")
-                            || status.eq_ignore_ascii_case("error")
-                        {
-                            if let Some(cs) = pending_check_start.take() {
-                                checks_ms += (ev.created_at - cs).max(0);
+                            if !passed {
+                                comp.push(RawToolEvent::CommandFailure {
+                                    command: name.to_string(),
+                                    error_summary: status.to_string(),
+                                });
                             }
-                            comp.push(RawToolEvent::CommandFailure {
-                                command: name.to_string(),
-                                error_summary: status.to_string(),
-                            });
                         }
                     }
                     _ => {}
@@ -1269,16 +1587,22 @@ pub fn synthesize_card_from_run(
 
     // Merge verification rows parsed from fenced command output with observed journal commands.
     let mut verification_rows = extract_verification_rows_from_report(&final_report_raw);
-    let report_cmds: HashSet<String> = verification_rows
-        .iter()
-        .map(|r| r.command.to_ascii_lowercase())
-        .collect();
     for obs in observed_verify_rows {
         let lower = obs.command.to_ascii_lowercase();
-        if !report_cmds
-            .iter()
-            .any(|rc| rc.contains(&lower) || lower.contains(rc))
-        {
+        let matched = verification_rows.iter_mut().find(|r| {
+            let rc = r.command.to_ascii_lowercase();
+            rc.contains(&lower)
+                || lower.contains(&rc)
+                || r.label.eq_ignore_ascii_case(&obs.label)
+        });
+        if let Some(row) = matched {
+            if row.output_excerpt.is_empty() && !obs.output_excerpt.is_empty() {
+                row.output_excerpt = obs.output_excerpt;
+            }
+            if row.command == row.label && !obs.command.is_empty() {
+                row.command = obs.command;
+            }
+        } else {
             verification_rows.push(obs);
         }
     }
@@ -1569,5 +1893,94 @@ mod tests {
         let (_why, _chg, _proof, _unp, _sil, obs) = extract_labeled_fields(report);
         assert_eq!(obs.len(), 1, "overlapping cleanup obligations must collapse to 1: {obs:?}");
         assert!(!obs[0].starts_with("末将不敢擅专"), "should keep cleaner line: {:?}", obs[0]);
+    }
+
+    #[test]
+    fn tracks_copilot_acp_pending_to_completed_verify_calls_by_call_id() {
+        let events = vec![
+            ev(1, "acp.event", json!({"type": "tool_update", "call_id": "c1", "name": "edit_file", "kind": "edit", "status": "completed"}), 1_000),
+            ev(2, "acp.event", json!({"type": "tool_update", "call_id": "c2", "name": "powershell", "kind": "execute", "status": "pending", "input": {"command": "npm --prefix desktop run build"}}), 2_000),
+            ev(3, "acp.event", json!({"type": "tool_update", "call_id": "c2", "name": "", "kind": null, "status": "completed", "output": "built in 6.4s"}), 9_000),
+            ev(4, "acp.event", json!({"type": "text_delta", "text": "Updated attachments.\n- Added paste & drop support"}), 10_000),
+        ];
+        let dir = tempfile::tempdir().unwrap();
+        let card = synthesize_card_from_run(
+            "Fix paste",
+            &events,
+            dir.path(),
+            "direct",
+            "MiniMax M4",
+            "DeepSeek",
+            &empty_matzinger(),
+            None,
+            None,
+        );
+        assert_eq!(card.verification_rows.len(), 1);
+        assert!(card.verification_rows[0].passed);
+        assert_eq!(card.verification_rows[0].summary, "passed");
+        assert!(card.verification_rows[0].output_excerpt.contains("built in 6.4s"));
+        assert_eq!(card.time_breakdown.checks_sec, 7);
+        let ev_risk = card.risk_profile.iter().find(|r| r.id == "evidence").unwrap();
+        assert_eq!(ev_risk.rating, "medium");
+        assert!(ev_risk.reason.contains("1 check(s) passed"), "unexpected reason: {}", ev_risk.reason);
+    }
+
+    #[test]
+    fn extracts_bullet_verification_rows_and_skips_unchecked() {
+        let report = r#"
+修复内容：
+- 新增 desktop/src/utils/attachments.ts：统一附件读取
+验证：
+- `npm --prefix desktop run build`（tsc + vite）通过。
+- `node scripts/visual-check.mjs`：CSS token 0 违规，13/13 场景 PASS。
+- 无头 Chromium 功能验证 5/5 通过：Ask Helm 粘贴截图、拖放文件。
+- 未验证：真实 Electron 下图片送达 daemon 的端到端。
+"#;
+        let rows = extract_verification_rows_from_report(report);
+        assert_eq!(rows.len(), 3, "expected 3 passing verify rows, got {rows:?}");
+        assert!(rows.iter().all(|r| r.passed));
+        assert!(rows[0].command.contains("npm --prefix desktop run build"));
+        assert!(rows[1].command.contains("visual-check.mjs"));
+        assert!(rows[2].label.contains("Chromium"));
+    }
+
+    #[test]
+    fn ignores_powershell_probe_commands_and_extracts_nested_acp_output() {
+        let events = vec![
+            ev(1, "acp.event", json!({"type": "tool_update", "call_id": "p1", "name": "powershell", "kind": "execute", "status": "pending", "input": {"command": "Test-Path desktop\\node_modules; Get-Content scripts\\visual-check.mjs -TotalCount 60"}}), 1_000),
+            ev(2, "acp.event", json!({"type": "tool_update", "call_id": "p1", "status": "completed", "output": {"content": "False"}}), 2_000),
+            ev(3, "acp.event", json!({"type": "tool_update", "call_id": "p2", "name": "powershell", "kind": "execute", "status": "pending", "input": {"command": "Remove-Item 'C:\\tmp\\attach-check.mjs' -Force; git commit -q -m 'fix'"}}), 2_500),
+            ev(4, "acp.event", json!({"type": "tool_update", "call_id": "p2", "status": "completed", "output": {"content": "ok"}}), 3_000),
+            ev(5, "acp.event", json!({"type": "tool_update", "call_id": "b1", "name": "powershell", "kind": "execute", "status": "pending", "input": {"command": "cd 'D:\\wt'; npm --prefix desktop run build 2>&1 | Select-Object -Last 40"}}), 4_000),
+            ev(6, "acp.event", json!({"type": "tool_update", "call_id": "b1", "status": "completed", "output": {"content": "built in 6.4s"}}), 10_000),
+            ev(7, "acp.event", json!({"type": "tool_update", "call_id": "v1", "name": "powershell", "kind": "execute", "status": "pending", "input": {"command": "cd 'D:\\wt'; node scripts/visual-check.mjs 2>&1 | Select-Object -Last 60"}}), 11_000),
+            ev(8, "acp.event", json!({"type": "tool_update", "call_id": "v1", "status": "completed", "output": "{\"content\":\"13/13 PASS\"}"}), 16_000),
+            ev(9, "acp.event", json!({"type": "tool_update", "call_id": "a1", "name": "powershell", "kind": "execute", "status": "pending", "input": {"command": "node \"C:\\Users\\demo\\attach-check.mjs\" \"D:\\wt\" 2>&1 | Select-Object -Last 30"}}), 17_000),
+            ev(10, "acp.event", json!({"type": "tool_update", "call_id": "a1", "status": "completed", "output": {"content": "[FAIL] Ask Helm: input not found"}}), 20_000),
+            ev(11, "acp.event", json!({"type": "tool_update", "call_id": "a2", "name": "powershell", "kind": "execute", "status": "pending", "input": {"command": "node \"C:\\Users\\demo\\attach-check.mjs\" \"D:\\wt\" 2>&1 | Select-Object -Last 8"}}), 21_000),
+            ev(12, "acp.event", json!({"type": "tool_update", "call_id": "a2", "status": "completed", "output": {"content": "[PASS] Ask Helm: Ctrl+V screenshot attaches"}}), 26_000),
+            ev(13, "acp.event", json!({"type": "text_delta", "text": "验证：\n- `npm --prefix desktop run build`（tsc + vite）通过。\n- `node scripts/visual-check.mjs`：13/13 场景 PASS。"}), 27_000),
+        ];
+        let dir = tempfile::tempdir().unwrap();
+        let card = synthesize_card_from_run(
+            "Fix paste",
+            &events,
+            dir.path(),
+            "direct",
+            "MiniMax M4",
+            "DeepSeek",
+            &empty_matzinger(),
+            None,
+            None,
+        );
+        assert_eq!(card.verification_rows.len(), 3, "got {:?}", card.verification_rows);
+        assert_eq!(card.verification_rows[0].label, "Frontend Build");
+        assert!(card.verification_rows[0].output_excerpt.contains("built in 6.4s"));
+        assert_eq!(card.verification_rows[1].label, "Visual & Token Audit");
+        assert!(card.verification_rows[1].output_excerpt.contains("13/13 PASS"));
+        assert_eq!(card.verification_rows[2].label, "attach-check.mjs");
+        assert!(card.verification_rows[2].passed);
+        assert!(card.verification_rows[2].output_excerpt.contains("[PASS]"));
+        assert_eq!(card.time_breakdown.checks_sec, 19);
     }
 }

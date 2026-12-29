@@ -10,7 +10,23 @@ import { FlowCardRenderer } from './FlowCardRenderer'
 type QueueFilter = 'needs_you' | 'put_aside' | 'all' | 'done'
 
 function toFlowCard(rec: V2CardRecord): FlowCard {
-  if (rec.flow_card) return rec.flow_card
+  if (rec.flow_card) {
+    // Backfill rich context fields onto cards saved before Phase 6 hydration upgrades.
+    const h = rec.flow_card.hydrated
+    return {
+      ...rec.flow_card,
+      hydrated: {
+        ...h,
+        whatChanged: h.whatChanged ?? (rec.story?.what_changed?.length ? rec.story.what_changed : undefined),
+        visualProof:
+          h.visualProof ??
+          (rec.visual_proof?.length
+            ? rec.visual_proof.map((v) => ({ label: v.label, relPath: v.rel_path }))
+            : undefined),
+        diffFull: h.diffFull ?? (rec.diff_preview ? rec.diff_preview : undefined),
+      },
+    }
+  }
   const isDecision = rec.archetype === 'decision'
   const impact = rec.summary.ten_second_box.done || rec.title
   const capsule: FlowCard['capsule'] = isDecision && (rec.choices?.length ?? 0) > 0
@@ -94,6 +110,7 @@ export function FlowDeckWorkspace() {
   const saveCardPins = useV2Store((s) => s.saveCardPins)
   const executeOutboxCard = useV2Store((s) => s.executeOutboxCard)
   const rerunBenchCard = useV2Store((s) => s.rerunBenchCard)
+  const resynthesizeCard = useV2Store((s) => s.resynthesizeCard)
 
   const activeProjectId = useWorkspaceStore((s) => s.activeProjectId)
   const activeProject = useWorkspaceStore((s) => s.projects.find((p) => p.id === activeProjectId) ?? null)
@@ -377,12 +394,24 @@ export function FlowDeckWorkspace() {
               void executeOutboxCard(activeCard.id, cmd, msg, edited)
             }
             onRerunBench={() => void rerunBenchCard(activeCard.id)}
+            onResynthesize={() => void resynthesizeCard(activeCard.id)}
             onReply={(text) => replyToCard(activeCard.id, text)}
             onOpenLiveChat={() => openLiveChatForCard(activeCard.id)}
             onInspectDag={() => setDagDrawerOpen(true)}
             onEscapeHatch={() => setDagDrawerOpen(true)}
             selectedOptionIndex={selectedOptionIndex}
             onSelectOptionIndex={setSelectedOptionIndex}
+            deckCards={filtered.map((c) => ({
+              id: c.id,
+              taskKey: c.taskKey,
+              title: c.title,
+              kind: c.kind,
+            }))}
+            onSelectDeckCard={(id) => {
+              setSelectedId(id)
+              setSelectedOptionIndex(1)
+              setMobilePane('card')
+            }}
           />
         ) : (
           <div className="lg-inset-pane" style={{ padding: 'var(--space-6)', display: 'flex', alignItems: 'center', justifyContent: 'center', color: 'var(--muted-foreground)', fontSize: 'var(--text-sm)' }}>

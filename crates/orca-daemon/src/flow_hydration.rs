@@ -8,8 +8,8 @@ use crate::card_synthesis::SynthesizedCard;
 use orca_protocol::{
     BenchmarkBar, BenchmarkHydration, BenchmarkKpi, BenchmarkReportFile, CodeAnchorSnippet,
     DecisionForkOption, FlowCard, FlowCardHydrated, FlowCardObligation, FlowTelemetry,
-    FlowTouchedFile, OutboxTargetRef, ProofPill, RiskRadar, RiskRadarAxis, VisualReportHydration,
-    VisualViewportResult, WorkerCardCapsule,
+    FlowTouchedFile, FlowVisualProof, OutboxTargetRef, ProofPill, RiskRadar, RiskRadarAxis,
+    VisualReportHydration, VisualViewportResult, WorkerCardCapsule,
 };
 use orca_workspace::fs_ops::{open_contained_file_path, read_contained_file};
 use serde::Deserialize;
@@ -513,17 +513,122 @@ pub fn validate_outbox_payload_guardrails(
     Ok(())
 }
 
-fn build_diff_peek(raw_diff: &str) -> Option<String> {
-    let lines: Vec<&str> = raw_diff
-        .lines()
-        .filter(|l| !l.trim().is_empty())
-        .take(6)
-        .collect();
-    if lines.is_empty() {
-        None
-    } else {
-        Some(lines.join("\n"))
+fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_string();
     }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    s[..end].to_string()
+}
+
+/// Builds a concise, non-duplicate Flow Card subtitle combining model route, diff totals, and duration.
+pub fn format_flow_subtitle(
+    executor: &str,
+    reviewer: &str,
+    stats: &[crate::card_synthesis::ChangedFileStat],
+    total_sec: u64,
+) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    let exec = executor.trim();
+    let rev = reviewer.trim();
+    if !exec.is_empty() && !rev.is_empty() && !exec.eq_ignore_ascii_case(rev) {
+        parts.push(format!("{exec} → {rev}"));
+    } else if !exec.is_empty() {
+        parts.push(exec.to_string());
+    }
+    if !stats.is_empty() {
+        let added: usize = stats.iter().map(|s| s.added).sum();
+        let removed: usize = stats.iter().map(|s| s.removed).sum();
+        parts.push(format!("+{added} −{removed} across {} file(s)", stats.len()));
+    }
+    if total_sec > 0 {
+        let m = total_sec / 60;
+        let s = total_sec % 60;
+        parts.push(if m > 0 { format!("{m}m {s}s") } else { format!("{s}s") });
+    }
+    parts.join(" · ")
+}
+
+fn is_low_signal_diff_path(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    lower.ends_with(".md")
+        || lower.ends_with(".lock")
+        || lower.ends_with("package-lock.json")
+        || lower.ends_with("cargo.lock")
+}
+
+/// Picks the highest-signal code file hunk (preferring non-`.md`/`.lock` files with the most
+/// changed lines) instead of naively showing the first 6 lines of `README.md`.
+fn build_diff_peek(raw_diff: &str) -> Option<String> {
+    if raw_diff.trim().is_empty() {
+        return None;
+    }
+    let sections: Vec<&str> = raw_diff
+        .split("diff --git ")
+        .filter(|s| !s.trim().is_empty())
+        .collect();
+    if sections.is_empty() {
+        let lines: Vec<&str> = raw_diff
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .take(14)
+            .collect();
+        return if lines.is_empty() {
+            None
+        } else {
+            Some(lines.join("\n"))
+        };
+    }
+
+    let mut best: Option<(bool, usize, &str, String)> = None;
+    for sec in sections {
+        let first_line = sec.lines().next().unwrap_or("");
+        let path = first_line
+            .split(" b/")
+            .nth(1)
+            .unwrap_or(first_line)
+            .trim();
+        let is_code = !is_low_signal_diff_path(path);
+        let delta_lines = sec
+            .lines()
+            .filter(|l| {
+                (l.starts_with('+') && !l.starts_with("+++"))
+                    || (l.starts_with('-') && !l.starts_with("---"))
+            })
+            .count();
+        let candidate_key = (is_code, delta_lines);
+        if best
+            .as_ref()
+            .map(|(bc, bd, _, _)| candidate_key > (*bc, *bd))
+            .unwrap_or(true)
+        {
+            best = Some((is_code, delta_lines, path, sec.to_string()));
+        }
+    }
+
+    let (_, _, path, body) = best?;
+    let mut out = vec![format!("--- {path}")];
+    let mut in_hunk = false;
+    for line in body.lines().skip(1) {
+        if line.starts_with("@@") {
+            in_hunk = true;
+            out.push(line.to_string());
+        } else if in_hunk {
+            out.push(line.to_string());
+        }
+        if out.len() >= 15 {
+            break;
+        }
+    }
+    if out.len() == 1 {
+        for line in body.lines().skip(1).take(13) {
+            out.push(line.to_string());
+        }
+    }
+    Some(out.join("\n"))
 }
 
 fn map_risk_radar(synth: &SynthesizedCard) -> RiskRadar {
@@ -546,9 +651,11 @@ fn map_risk_radar(synth: &SynthesizedCard) -> RiskRadar {
             }
         })
         .collect();
-    let level = if total >= 9 {
+    let has_high = axes.iter().any(|a| a.score >= 3);
+    let med_or_higher = axes.iter().filter(|a| a.score >= 2).count();
+    let level = if has_high || med_or_higher >= 3 {
         "high"
-    } else if total >= 4 {
+    } else if med_or_higher > 0 {
         "medium"
     } else {
         "low"
@@ -587,11 +694,31 @@ pub fn build_flow_card_from_synthesis(
         .map(|v| ProofPill {
             label: v.label.clone(),
             status: if v.passed { "passed".into() } else { "failed".into() },
+            command: if v.command.is_empty() {
+                None
+            } else {
+                Some(v.command.clone())
+            },
+            summary: if v.summary.is_empty() {
+                None
+            } else {
+                Some(v.summary.clone())
+            },
             raw_output: if v.output_excerpt.is_empty() {
                 None
             } else {
                 Some(v.output_excerpt.clone())
             },
+        })
+        .collect();
+    let what_changed: Vec<String> = synth.story.what_changed.iter().take(6).cloned().collect();
+    let visual_proof: Vec<FlowVisualProof> = synth
+        .visual_proof
+        .iter()
+        .take(4)
+        .map(|v| FlowVisualProof {
+            label: v.label.clone(),
+            rel_path: v.rel_path.clone(),
         })
         .collect();
     let obligations: Vec<FlowCardObligation> = synth
@@ -613,7 +740,22 @@ pub fn build_flow_card_from_synthesis(
         } else {
             Some(touched_files)
         },
+        what_changed: if what_changed.is_empty() {
+            None
+        } else {
+            Some(what_changed)
+        },
+        visual_proof: if visual_proof.is_empty() {
+            None
+        } else {
+            Some(visual_proof)
+        },
         diff_peek: build_diff_peek(ctx.raw_diff),
+        diff_full: if ctx.raw_diff.trim().is_empty() {
+            None
+        } else {
+            Some(truncate_utf8_bytes(ctx.raw_diff, 24 * 1024))
+        },
         proof_pills: if proof_pills.is_empty() {
             None
         } else {
@@ -1022,5 +1164,86 @@ mod tests {
         assert_eq!(card.priority, "urgent");
         assert!(!card.isolated_worktree);
         assert!(matches!(card.capsule, WorkerCardCapsule::Watchdog { .. }));
+    }
+
+    #[test]
+    fn diff_peek_prefers_code_hunk_over_readme_and_hydrates_rich_merge_fields() {
+        let dir = tempfile::tempdir().unwrap();
+        let diff = "diff --git a/README.md b/README.md\n--- a/README.md\n+++ b/README.md\n@@ -1,2 +1,3 @@\n # App\n+one doc line\ndiff --git a/desktop/src/utils/attachments.ts b/desktop/src/utils/attachments.ts\n--- a/desktop/src/utils/attachments.ts\n+++ b/desktop/src/utils/attachments.ts\n@@ -1,2 +1,5 @@\n export function readFile() {\n+  return base64;\n+  // handle paste\n+  // handle drop\n }\n";
+        let peek = build_diff_peek(diff).unwrap();
+        assert!(peek.starts_with("--- desktop/src/utils/attachments.ts"), "got {peek}");
+        assert!(peek.contains("+  return base64;"));
+
+        let synth = SynthesizedCard {
+            archetype: "merge".into(),
+            story: crate::card_synthesis::CardStory {
+                why: "Added paste & drop".into(),
+                what_changed: vec!["Added attachments.ts helper".into()],
+                not_checked: vec![],
+                obligations: vec![],
+            },
+            risk_profile: vec![],
+            verification_rows: vec![crate::card_synthesis::VerificationRow {
+                command: "npm run build".into(),
+                label: "Frontend Build".into(),
+                passed: true,
+                summary: "built in 5s".into(),
+                output_excerpt: "ok".into(),
+            }],
+            visual_proof: vec![],
+            choices: vec![],
+            changed_file_stats: vec![crate::card_synthesis::ChangedFileStat {
+                path: "desktop/src/utils/attachments.ts".into(),
+                added: 3,
+                removed: 0,
+            }],
+            time_breakdown: crate::card_synthesis::TimeBreakdown {
+                working_sec: 60,
+                checks_sec: 12,
+                waiting_sec: 0,
+                total_sec: 72,
+            },
+            done_line: "Added paste & drop".into(),
+            proof_line: "npm run build".into(),
+            unproven: vec![],
+            silent_decisions: vec![],
+            final_report: "```orca-card\n{\"kind\":\"merge_lite\",\"impact\":\"Paste and drop work\"}\n```".into(),
+            raw_log: String::new(),
+            milestones: vec![],
+        };
+        let sub = format_flow_subtitle("MiniMax M4", "DeepSeek V4.1", &synth.changed_file_stats, 72);
+        assert!(sub.contains("MiniMax M4 → DeepSeek V4.1"));
+        assert!(sub.contains("+3 −0 across 1 file(s)"));
+        assert!(sub.contains("1m 12s"));
+
+        let (card, used_rescue) = build_flow_card_from_synthesis(
+            FlowCardBuildCtx {
+                card_id: "c1".into(),
+                task_key: "ORCA-1".into(),
+                project_id: "p1".into(),
+                project_name: "orca-slim".into(),
+                branch: Some("helm/run-1".into()),
+                isolated_worktree: true,
+                priority: "normal".into(),
+                title: "Paste & drop".into(),
+                subtitle: sub,
+                created_at: 1,
+                session_id: None,
+                worktree_id: None,
+                worktree_root: dir.path(),
+                data_dir: dir.path(),
+                base_sha: None,
+                cli_version: "1.0.129",
+                raw_diff: diff,
+                critic_badge: Some("DeepSeek".into()),
+                raw_log_ref: None,
+            },
+            &synth,
+        );
+        assert!(!used_rescue);
+        assert_eq!(card.hydrated.what_changed.unwrap(), vec!["Added attachments.ts helper"]);
+        assert_eq!(card.hydrated.proof_pills.as_ref().unwrap()[0].command.as_deref(), Some("npm run build"));
+        assert_eq!(card.hydrated.proof_pills.as_ref().unwrap()[0].summary.as_deref(), Some("built in 5s"));
+        assert!(card.hydrated.diff_full.unwrap().contains("attachments.ts"));
     }
 }

@@ -9,6 +9,7 @@ import {
   v2CardsAction,
   v2CardsList,
   v2CardsReply,
+  v2CardsResynthesize,
   v2DashboardGet,
   v2HelmDispatch,
   v2ModelsCatalog,
@@ -217,7 +218,7 @@ const SEED_CARDS: V2CardRecord[] = [
       priority: 'normal',
       status: 'needs_you',
       title: 'Migrate Login.vue to Blazor with SSO parity',
-      subtitle: 'portal-web · helm/run-p1 → main · DeepSeek V4.1 → MiniMax M4',
+      subtitle: 'DeepSeek V4.1 → MiniMax M4 · +142 −38 across 2 file(s) · 55s',
       createdAt: Date.parse('2026-12-27T10:15:00Z'),
       capsule: {
         kind: 'merge_lite',
@@ -236,20 +237,61 @@ const SEED_CARDS: V2CardRecord[] = [
           { path: 'src/pages/Login.razor', added: 118, removed: 30 },
           { path: 'src/services/AuthService.cs', added: 24, removed: 8 },
         ],
-        diffPeek: '+@page "/login"\n+@inject AuthService Auth\n-  <button @click="signIn">Sign in</button>\n+  <button @onclick="SignInAsync">Sign in</button>',
+        whatChanged: [
+          'Converted `src/pages/Login.vue` template and handlers to `Login.razor` with injected `AuthService`',
+          'Preserved legacy `/auth/callback` cookie path in `AuthService.cs` for zero-downtime rolling deploys',
+          'Added redirect URI allowlist validation matching base SSO behavior',
+        ],
+        diffPeek: '--- src/pages/Login.razor\n@@ -1,6 +1,8 @@\n+@page "/login"\n+@inject AuthService Auth\n <div class="login-card">\n-  <button @click="signIn">Sign in</button>\n+  <button @onclick="SignInAsync">Sign in</button>\n </div>',
+        diffFull: [
+          'diff --git a/src/pages/Login.razor b/src/pages/Login.razor',
+          '--- a/src/pages/Login.vue',
+          '+++ b/src/pages/Login.razor',
+          '@@ -1,6 +1,8 @@',
+          '+@page "/login"',
+          '+@inject AuthService Auth',
+          ' <div class="login-card">',
+          '-  <button @click="signIn">Sign in</button>',
+          '+  <button @onclick="SignInAsync">Sign in</button>',
+          ' </div>',
+          'diff --git a/src/services/AuthService.cs b/src/services/AuthService.cs',
+          '--- a/src/services/AuthService.cs',
+          '+++ b/src/services/AuthService.cs',
+          '@@ -40,4 +40,6 @@',
+          ' public async Task SignInAsync(string returnUrl)',
+          ' {',
+          '-    Redirect(returnUrl);',
+          '+    ValidateCallbackPath(returnUrl);',
+          '+    Redirect("/auth/callback?next=" + Uri.EscapeDataString(returnUrl));',
+          ' }',
+        ].join('\n'),
         proofPills: [
-          { label: 'dotnet test 14/14', status: 'passed', rawOutput: 'Passed! Failed: 0, Passed: 14 (1.8s)' },
-          { label: 'fails-on-base red', status: 'passed' },
-          { label: 'critic: HOLDS', status: 'passed' },
-          { label: 'PROD load test', status: 'not_verified' },
+          {
+            label: '.NET Tests 14/14',
+            status: 'passed',
+            command: 'dotnet test --filter LoginTests',
+            summary: '14/14 passed (fails-on-base red confirmed)',
+            rawOutput: 'Passed! - Failed: 0, Passed: 14, Skipped: 0, Total: 14, Duration: 1.8 s',
+          },
+          {
+            label: 'Frontend Build',
+            status: 'passed',
+            command: 'npm --prefix portal-web run build',
+            summary: 'vite build complete (0 errors)',
+            rawOutput: 'built in 4.2s',
+          },
+          { label: 'critic: HOLDS', status: 'passed', summary: 'Cross-family review approved' },
+          { label: 'PROD load test', status: 'not_verified', summary: 'Pending UAT/PROD traffic check' },
         ],
         riskRadar: {
-          level: 'low',
-          score: 28,
+          level: 'medium',
+          score: 8,
           axes: [
-            { axis: 'Blast Radius', score: 25, reason: '2 files in login path' },
-            { axis: 'Auth/Security', score: 55, reason: 'Touches SSO cookie path' },
-            { axis: 'Rollback', score: 15, reason: 'Single git revert' },
+            { axis: 'Blast radius', score: 1, reason: 'Scoped to 2 files in login path.' },
+            { axis: 'Behavior', score: 2, reason: 'Updates login redirect handler.' },
+            { axis: 'Undo', score: 1, reason: 'Cleanly reversible with a single git revert.' },
+            { axis: 'Evidence', score: 1, reason: '2 checks passed with fails-on-base red verified.' },
+            { axis: 'Sensitivity', score: 3, reason: 'Touches auth/login flow and SSO cookies.' },
           ],
         },
         telemetry: { workSec: 32, checksSec: 14, reviewSec: 9, credits: 0.14, criticBadge: 'MiniMax M4: HOLDS' },
@@ -1019,6 +1061,7 @@ interface V2State {
     editedByHuman?: boolean,
   ) => Promise<void>
   rerunBenchCard: (id: string) => Promise<void>
+  resynthesizeCard: (id: string) => Promise<void>
   clearDispatchError: () => void
   performCardAction: (
     id: string,
@@ -1410,6 +1453,16 @@ export const useV2Store = create<V2State>((set, get) => ({
       }
     } catch {
       // ignore gracefully
+    }
+  },
+
+  resynthesizeCard: async (id) => {
+    if (!hasElectronBridge()) return
+    try {
+      await v2CardsResynthesize({ card_id: id })
+      await get().refreshFromDaemon()
+    } catch {
+      // keep existing card state if daemon cannot resynthesize right now
     }
   },
 

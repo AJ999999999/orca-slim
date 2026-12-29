@@ -289,7 +289,18 @@ pub struct ProofPill {
     pub label: String,
     pub status: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub raw_output: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct FlowVisualProof {
+    pub label: String,
+    pub rel_path: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -393,7 +404,13 @@ pub struct FlowCardHydrated {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub touched_files: Option<Vec<FlowTouchedFile>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub what_changed: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub visual_proof: Option<Vec<FlowVisualProof>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub diff_peek: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diff_full: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub code_anchor_snippet: Option<CodeAnchorSnippet>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

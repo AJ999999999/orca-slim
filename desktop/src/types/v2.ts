@@ -415,7 +415,10 @@ export interface FlowCardThreadEntry {
 
 export interface FlowCardHydrated {
   touchedFiles?: Array<{ path: string; added: number; removed: number }>
+  whatChanged?: string[]
+  visualProof?: Array<{ label: string; relPath: string }>
   diffPeek?: string
+  diffFull?: string
   codeAnchorSnippet?: {
     path: string
     startLine: number
@@ -425,6 +428,8 @@ export interface FlowCardHydrated {
   proofPills?: Array<{
     label: string
     status: 'passed' | 'failed' | 'not_verified' | string
+    command?: string
+    summary?: string
     rawOutput?: string
   }>
   riskRadar?: {

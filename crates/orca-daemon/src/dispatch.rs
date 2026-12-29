@@ -3988,9 +3988,12 @@ async fn handle_v2_helm_dispatch_live(
                 isolated_worktree: bg_isolated_worktree,
                 priority: if kripke != "true" { "urgent" } else { "normal" }.into(),
                 title: summary.header.title.clone(),
-                subtitle: bg_task_branch
-                    .clone()
-                    .unwrap_or_else(|| format!("{} > {}", bg_project.name, bg_dispatch_mode)),
+                subtitle: crate::flow_hydration::format_flow_subtitle(
+                    &bg_executor_label,
+                    &bg_reviewer_label,
+                    &synth.changed_file_stats,
+                    synth.time_breakdown.total_sec,
+                ),
                 created_at: Utc::now().timestamp_millis(),
                 session_id: Some(bg_session_id.clone()),
                 worktree_id: Some(bg_worktree.id.clone()),
@@ -4243,7 +4246,12 @@ async fn resynthesize_card_in_place(
                 isolated_worktree: isolated_wt,
                 priority: if kripke != "true" { "urgent" } else { "normal" }.into(),
                 title: summary.header.title.clone(),
-                subtitle: branch.unwrap_or_else(|| mode.to_string()),
+                subtitle: crate::flow_hydration::format_flow_subtitle(
+                    &exec_label,
+                    &rev_label,
+                    &synth.changed_file_stats,
+                    synth.time_breakdown.total_sec,
+                ),
                 created_at: Utc::now().timestamp_millis(),
                 session_id: Some(session_id.clone()),
                 worktree_id: wt_id,

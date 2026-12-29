@@ -1,9 +1,12 @@
-import { useEffect, useState, type MouseEvent } from 'react'
+import { useEffect, useMemo, useRef, useState, type MouseEvent, type ReactNode } from 'react'
 import {
   AlertTriangle,
+  ArrowUpRight,
   Check,
+  ChevronRight,
   Clock,
   GitBranch,
+  Maximize2,
   MessageSquare,
   PanelRightOpen,
   Play,
@@ -15,7 +18,18 @@ import {
   Trash2,
   X,
 } from 'lucide-react'
+import { v2MediaPreview } from '../../rpc'
 import type { FlowCard, PinnedAnnotation } from '../../types/v2'
+import { EdgeTickScrubber, type TickJumpItem } from './EdgeTickScrubber'
+import { FlowDrilldownDrawer, type DrilldownState } from './FlowDrilldownDrawer'
+import { VisualProofLightbox } from './VisualProofLightbox'
+
+interface DeckCardRef {
+  id: string
+  taskKey: string
+  title: string
+  kind: FlowCard['kind']
+}
 
 interface Props {
   card: FlowCard
@@ -28,12 +42,60 @@ interface Props {
   onSavePins: (pins: PinnedAnnotation[]) => void
   onExecuteOutbox: (editedCommand?: string, editedMessageMd?: string, editedByHuman?: boolean) => void
   onRerunBench: () => void
+  onResynthesize?: () => void
   onReply: (text: string) => void
   onOpenLiveChat: () => void
   onInspectDag: () => void
   onEscapeHatch: () => void
   selectedOptionIndex: number
   onSelectOptionIndex: (idx: number) => void
+  deckCards?: DeckCardRef[]
+  onSelectDeckCard?: (id: string) => void
+}
+
+function renderInlineCode(text: string): ReactNode[] {
+  const parts = text.split(/(`[^`]+`)/g)
+  return parts.map((part, i) =>
+    part.startsWith('`') && part.endsWith('`') && part.length > 2 ? (
+      <code key={i} className="fd-inline-code">
+        {part.slice(1, -1)}
+      </code>
+    ) : (
+      <span key={i}>{part}</span>
+    ),
+  )
+}
+
+function parseDiffSections(rawDiff: string, maxLines = 48): Map<string, string> {
+  const map = new Map<string, string>()
+  if (!rawDiff.trim()) return map
+  const chunks = rawDiff.split(/^diff --git /m).filter((c) => c.trim().length > 0)
+  for (const chunk of chunks) {
+    const firstLine = chunk.split(/\r?\n/, 1)[0] ?? ''
+    const path = firstLine.split(' b/')[1]?.trim() || firstLine.trim()
+    if (!path) continue
+    const lines = chunk.split(/\r?\n/)
+    const body = lines.slice(1).filter((l) => !l.startsWith('index ') && !l.startsWith('new file mode '))
+    map.set(path.replace(/\\/g, '/'), body.slice(0, maxLines).join('\n'))
+  }
+  return map
+}
+
+function renderTintedDiff(snippet: string): ReactNode {
+  return snippet.split(/\r?\n/).map((line, i) => {
+    const cls = line.startsWith('@@')
+      ? 'fd-diff-hunk'
+      : line.startsWith('+') && !line.startsWith('+++')
+        ? 'fd-diff-add'
+        : line.startsWith('-') && !line.startsWith('---')
+          ? 'fd-diff-del'
+          : ''
+    return (
+      <div key={i} className={`fd-code-line ${cls}`}>
+        <span>{line || ' '}</span>
+      </div>
+    )
+  })
 }
 
 function formatDuration(sec: number): string {
@@ -63,12 +125,15 @@ export function FlowCardRenderer({
   onSavePins,
   onExecuteOutbox,
   onRerunBench,
+  onResynthesize,
   onReply,
   onOpenLiveChat,
   onInspectDag,
   onEscapeHatch,
   selectedOptionIndex,
   onSelectOptionIndex,
+  deckCards = [],
+  onSelectDeckCard,
 }: Props) {
   const [replyDraft, setReplyDraft] = useState(card.putAside?.draftReply ?? '')
   const [forkCustom, setForkCustom] = useState('')
@@ -82,6 +147,13 @@ export function FlowCardRenderer({
   const [sliderPct, setSliderPct] = useState(50)
   const [activeViewportIdx, setActiveViewportIdx] = useState(0)
   const [pins, setPins] = useState<PinnedAnnotation[]>(card.pinnedAnnotations ?? [])
+  const [selectedDiffFile, setSelectedDiffFile] = useState<string | null>(null)
+  const [visualThumbs, setVisualThumbs] = useState<Record<string, string>>({})
+  const [resynthesizing, setResynthesizing] = useState(false)
+  const [drilldown, setDrilldown] = useState<DrilldownState | null>(null)
+  const [lightboxIdx, setLightboxIdx] = useState<number | null>(null)
+  const [activeSectionId, setActiveSectionId] = useState<string>('impact')
+  const scrollRef = useRef<HTMLDivElement | null>(null)
 
   useEffect(() => {
     setReplyDraft(card.putAside?.draftReply ?? '')
@@ -91,7 +163,64 @@ export function FlowCardRenderer({
     setOutboxEdited(false)
     setActiveViewportIdx(0)
     setPins(card.pinnedAnnotations ?? [])
+    setSelectedDiffFile(null)
+    setVisualThumbs({})
+    setDrilldown(null)
+    setLightboxIdx(null)
+    setActiveSectionId('impact')
+    if (scrollRef.current) scrollRef.current.scrollTop = 0
   }, [card.id])
+
+  useEffect(() => {
+    const scroller = scrollRef.current
+    if (!scroller) return
+    const onScroll = () => {
+      const sections = Array.from(scroller.querySelectorAll<HTMLElement>('[data-section-id]'))
+      if (sections.length === 0) return
+      const scrollerTop = scroller.getBoundingClientRect().top
+      let current = sections[0].dataset.sectionId ?? 'impact'
+      for (const el of sections) {
+        if (el.getBoundingClientRect().top - scrollerTop <= 96) {
+          current = el.dataset.sectionId ?? current
+        }
+      }
+      setActiveSectionId(current)
+    }
+    scroller.addEventListener('scroll', onScroll, { passive: true })
+    return () => scroller.removeEventListener('scroll', onScroll)
+  }, [card.id])
+
+  useEffect(() => {
+    const items = card.hydrated.visualProof ?? []
+    if (items.length === 0) return
+    if (typeof window === 'undefined' || !(window as unknown as { orca?: unknown }).orca) return
+    let active = true
+    for (const item of items) {
+      void v2MediaPreview({
+        project_id: card.projectId,
+        worktree_id: card.worktreeId ?? null,
+        rel_path: item.relPath,
+      })
+        .then((res) => {
+          if (active && res?.data_url) {
+            setVisualThumbs((prev) => ({ ...prev, [item.relPath]: res.data_url }))
+          }
+        })
+        .catch(() => {})
+    }
+    return () => {
+      active = false
+    }
+  }, [card.id, card.projectId, card.worktreeId, card.hydrated.visualProof])
+
+  const diffSections = useMemo(
+    () => parseDiffSections(card.hydrated.diffFull ?? '', 48),
+    [card.hydrated.diffFull],
+  )
+  const diffSectionsFull = useMemo(
+    () => parseDiffSections(card.hydrated.diffFull ?? '', 400),
+    [card.hydrated.diffFull],
+  )
 
   const handleVisualClick = (e: MouseEvent<HTMLDivElement>) => {
     const rect = e.currentTarget.getBoundingClientRect()
@@ -116,96 +245,305 @@ export function FlowCardRenderer({
   const capsule = card.capsule
   const touched = card.hydrated.touchedFiles ?? []
   const proofPills = card.hydrated.proofPills ?? []
+  const visualProofItems = card.hydrated.visualProof ?? []
   const telemetry = card.hydrated.telemetry
+
+  const scrollToSection = (sectionId: string) => {
+    setActiveSectionId(sectionId)
+    const target = scrollRef.current?.querySelector<HTMLElement>(`[data-section-id="${sectionId}"]`)
+    if (target) target.scrollIntoView({ behavior: 'smooth', block: 'start' })
+  }
+
+  const tickItems: TickJumpItem[] = []
+  tickItems.push({
+    id: 'impact',
+    label: capsule.kind === 'merge_lite' ? 'Impact & Changes' : 'Summary',
+    group: 'section',
+    onSelect: () => scrollToSection('impact'),
+  })
+  if (capsule.kind === 'merge_lite' && proofPills.length > 0) {
+    tickItems.push({
+      id: 'proof',
+      label: 'Verification Proof',
+      group: 'section',
+      meta: `${proofPills.length}`,
+      onSelect: () => scrollToSection('proof'),
+    })
+  }
+  if (capsule.kind === 'merge_lite' && visualProofItems.length > 0) {
+    tickItems.push({
+      id: 'visual',
+      label: 'Visual Proof',
+      group: 'section',
+      meta: `${visualProofItems.length}`,
+      onSelect: () => scrollToSection('visual'),
+    })
+  }
+  if (
+    capsule.kind === 'merge_lite' &&
+    (capsule.silent_decision || capsule.unchecked || capsule.after_merge)
+  ) {
+    tickItems.push({
+      id: 'gaps',
+      label: 'Gaps & Next Steps',
+      group: 'section',
+      onSelect: () => scrollToSection('gaps'),
+    })
+  }
+  if (touched.length > 0 || card.hydrated.diffPeek) {
+    tickItems.push({
+      id: 'drawer-diff',
+      label: 'Full Diff Drawer',
+      group: 'section',
+      meta: `${touched.length}`,
+      onSelect: () =>
+        setDrilldown({ tab: 'diff', filePath: selectedDiffFile ?? touched[0]?.path }),
+    })
+  }
+  if (card.hydrated.riskRadar) {
+    tickItems.push({
+      id: 'drawer-risk',
+      label: 'Risk Audit Drawer',
+      group: 'section',
+      meta: `${card.hydrated.riskRadar.score}/${card.hydrated.riskRadar.axes.length * 3}`,
+      onSelect: () => setDrilldown({ tab: 'risk' }),
+    })
+  }
+  if (deckCards.length > 1 && onSelectDeckCard) {
+    for (const dc of deckCards) {
+      tickItems.push({
+        id: `deck-${dc.id}`,
+        label: dc.title,
+        group: 'deck',
+        meta: dc.taskKey,
+        active: dc.id === card.id,
+        onSelect: () => onSelectDeckCard(dc.id),
+      })
+    }
+  }
 
   return (
     <div className="fd-stage-split" data-testid={`flow-card-${card.kind}`}>
-      {/* Primary 62% Decision Stage (matte single-layer inset) */}
-      <article className="fd-primary-pane lg-inset-pane">
-        <div className="fd-card-head">
-          <div className="fd-card-head-row">
-            <div style={{ display: 'flex', alignItems: 'center', gap: 'var(--space-2)', flexWrap: 'wrap' }}>
-              <span className={`fd-kind-pill fd-kind-${card.kind}`}>{KIND_LABELS[card.kind]}</span>
-              <span className="fd-card-subtitle lg-tabular">{card.taskKey}</span>
-              <span className="fd-card-subtitle">{card.projectName}</span>
-              {card.isolatedWorktree && card.branch && (
-                <span className="fd-proof-pill">
-                  <GitBranch size={11} />
-                  <span>{card.branch}</span>
-                </span>
-              )}
-              {!card.isolatedWorktree && capsule.kind !== 'outbox_action' && capsule.kind !== 'watchdog' && (
-                <span className="fd-proof-pill">Folder Workspace</span>
-              )}
-            </div>
-            <button
-              type="button"
-              className="fd-btn-ghost fd-forensic-toggle"
-              onClick={onToggleForensic}
-              aria-label="Toggle forensic rail"
-            >
-              <PanelRightOpen size={13} />
-              <span>Evidence</span>
-            </button>
-          </div>
-          <h1 className="fd-card-title">{card.title}</h1>
-          {card.subtitle && <div className="fd-card-subtitle">{card.subtitle}</div>}
-        </div>
-
-        {/* Status receipt when resolved */}
-        {card.resolution && (
-          <div className="lg-inset-card" style={{ display: 'flex', alignItems: 'center', gap: 'var(--space-2)' }}>
-            <Check size={14} style={{ color: 'var(--lg-accent-emerald)' }} />
-            <span style={{ fontSize: 'var(--text-xs)' }}>
-              {card.resolution.action}
-              {card.resolution.commitSha ? ` · ${card.resolution.commitSha.slice(0, 7)}` : ''}
-              {card.resolution.payloadSha256 ? ` · sha ${card.resolution.payloadSha256.slice(0, 10)}` : ''}
-              {card.resolution.error ? ` · ${card.resolution.error}` : ''}
-            </span>
-          </div>
-        )}
-
-        {/* Glance proof strip */}
-        {proofPills.length > 0 && (
-          <div className="fd-proof-strip">
-            {proofPills.map((p) => (
-              <span key={p.label} className={`fd-proof-pill ${p.status}`}>
-                {p.status === 'passed' ? <Check size={11} /> : <AlertTriangle size={11} />}
-                <span>{p.label}</span>
-              </span>
-            ))}
-          </div>
-        )}
-
-        {/* Polymorphic Template Body */}
-        {capsule.kind === 'merge_lite' && (
-          <>
-            <div className="lg-inset-card">
-              <div className="fd-eyebrow">Impact</div>
-              <div style={{ fontSize: 'var(--text-sm)', marginTop: 'var(--space-1)' }}>{capsule.impact}</div>
-            </div>
-            {capsule.silent_decision && (
-              <div className="lg-inset-card">
-                <div className="fd-eyebrow">Silent Decision</div>
-                <div style={{ fontSize: 'var(--text-xs)', marginTop: 'var(--space-1)' }}>
-                  {capsule.silent_decision}
+      {/* Primary 62% Decision Stage (matte single-layer inset + sticky footer + edge tick rail) */}
+      <div className="fd-primary-wrap">
+        <article className="fd-primary-pane lg-inset-pane">
+          <div className="fd-primary-scroll" ref={scrollRef}>
+            <div className="fd-card-head" data-section-id="impact">
+              <div className="fd-card-head-row">
+                <div style={{ display: 'flex', alignItems: 'center', gap: 'var(--space-2)', flexWrap: 'wrap' }}>
+                  <span className={`fd-kind-pill fd-kind-${card.kind}`}>{KIND_LABELS[card.kind]}</span>
+                  <span className="fd-card-subtitle lg-tabular">{card.taskKey}</span>
+                  <span className="fd-card-subtitle">{card.projectName}</span>
+                  {card.isolatedWorktree && card.branch && (
+                    <span className="fd-proof-pill">
+                      <GitBranch size={11} />
+                      <span>{card.branch}</span>
+                    </span>
+                  )}
+                  {!card.isolatedWorktree && capsule.kind !== 'outbox_action' && capsule.kind !== 'watchdog' && (
+                    <span className="fd-proof-pill">Folder Workspace</span>
+                  )}
+                </div>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 'var(--space-1)' }}>
+                  {onResynthesize && (
+                    <button
+                      type="button"
+                      className="icon-btn"
+                      disabled={resynthesizing}
+                      onClick={() => {
+                        setResynthesizing(true)
+                        onResynthesize()
+                        window.setTimeout(() => setResynthesizing(false), 800)
+                      }}
+                      title="Re-synthesize card from latest journal & diff"
+                      aria-label="Re-synthesize card"
+                    >
+                      <RefreshCw size={13} className={resynthesizing ? 'acp-spin' : undefined} />
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className="fd-btn-ghost fd-forensic-toggle"
+                    onClick={onToggleForensic}
+                    aria-label="Toggle forensic rail"
+                  >
+                    <PanelRightOpen size={13} />
+                    <span>Evidence</span>
+                  </button>
                 </div>
               </div>
-            )}
-            {capsule.unchecked && (
-              <div className="fd-amber-box">
-                <div className="fd-eyebrow">Unchecked Gap</div>
-                <div>{capsule.unchecked}</div>
+              <h1 className="fd-card-title">{card.title}</h1>
+              {card.subtitle && <div className="fd-card-subtitle">{card.subtitle}</div>}
+            </div>
+
+            {/* Status receipt when resolved */}
+            {card.resolution && (
+              <div className="lg-inset-card" style={{ display: 'flex', alignItems: 'center', gap: 'var(--space-2)' }}>
+                <Check size={14} style={{ color: 'var(--lg-accent-emerald)' }} />
+                <span style={{ fontSize: 'var(--text-xs)' }}>
+                  {card.resolution.action}
+                  {card.resolution.commitSha ? ` · ${card.resolution.commitSha.slice(0, 7)}` : ''}
+                  {card.resolution.payloadSha256 ? ` · sha ${card.resolution.payloadSha256.slice(0, 10)}` : ''}
+                  {card.resolution.error ? ` · ${card.resolution.error}` : ''}
+                </span>
               </div>
             )}
-            {capsule.after_merge && (
-              <div className="fd-amber-box">
-                <div className="fd-eyebrow">After Merging, You Need To…</div>
-                <div>{capsule.after_merge}</div>
+
+            {/* Glance Proof Strip — opens Slide-Out Proof Logs Drawer */}
+            {proofPills.length > 0 && (
+              <div className="fd-proof-strip">
+                {proofPills.map((p, idx) => (
+                  <button
+                    key={`${p.label}-${idx}`}
+                    type="button"
+                    className={`fd-proof-pill ${p.status} ${drilldown?.tab === 'proof' && drilldown.proofIndex === idx ? 'active' : ''}`}
+                    style={{ cursor: 'pointer' }}
+                    onClick={() => setDrilldown({ tab: 'proof', proofIndex: idx })}
+                    title={`Inspect ${p.label} logs`}
+                  >
+                    {p.status === 'passed' ? <Check size={11} /> : <AlertTriangle size={11} />}
+                    <span>{p.label}</span>
+                  </button>
+                ))}
               </div>
             )}
-          </>
-        )}
+
+            {/* Polymorphic Template Body */}
+            {capsule.kind === 'merge_lite' && (
+              <>
+                <div className="lg-inset-card" style={{ display: 'flex', flexDirection: 'column', gap: 'var(--space-2)' }}>
+                  <div>
+                    <div className="fd-eyebrow">Impact</div>
+                    <div style={{ fontSize: 'var(--text-sm)', marginTop: 'var(--space-1)', lineHeight: 'var(--leading-normal)' }}>
+                      {renderInlineCode(capsule.impact)}
+                    </div>
+                  </div>
+                  {(card.hydrated.whatChanged?.length ?? 0) > 0 && (
+                    <div style={{ borderTop: 'var(--lg-hairline-width) solid var(--lg-hairline)', paddingTop: 'var(--space-2)' }}>
+                      <div className="fd-eyebrow">What Changed</div>
+                      <ul className="fd-what-changed-list">
+                        {card.hydrated.whatChanged!.map((item, i) => (
+                          <li key={i}>{renderInlineCode(item)}</li>
+                        ))}
+                      </ul>
+                    </div>
+                  )}
+                </div>
+
+                {proofPills.length > 0 && (
+                  <div
+                    className="lg-inset-card"
+                    data-section-id="proof"
+                    style={{ display: 'flex', flexDirection: 'column', gap: 'var(--space-1)' }}
+                  >
+                    <div className="fd-card-head-row">
+                      <span className="fd-eyebrow">Verification Proof ({proofPills.length})</span>
+                      <button
+                        type="button"
+                        className="fd-chip-action"
+                        onClick={() => setDrilldown({ tab: 'proof', proofIndex: 0 })}
+                      >
+                        <span>Inspect Logs</span>
+                        <ArrowUpRight size={11} />
+                      </button>
+                    </div>
+                    {proofPills.map((p, idx) => (
+                      <button
+                        key={`row-${p.label}-${idx}`}
+                        type="button"
+                        className="fd-verify-row"
+                        onClick={() => setDrilldown({ tab: 'proof', proofIndex: idx })}
+                      >
+                        <span className="fd-verify-label-wrap">
+                          <span style={{ color: p.status === 'passed' ? 'var(--status-success)' : p.status === 'failed' ? 'var(--destructive)' : 'var(--lg-accent-amber)' }}>
+                            {p.status === 'passed' ? '✓' : p.status === 'failed' ? '×' : '○'}
+                          </span>
+                          <span className="fd-verify-label">{p.label}</span>
+                        </span>
+                        <span className="fd-verify-summary-wrap">
+                          <span className="fd-card-subtitle truncate">
+                            {p.summary ?? (p.status === 'passed' ? 'passed' : p.status)}
+                          </span>
+                          <ChevronRight size={12} style={{ flexShrink: 0, color: 'var(--muted-foreground)' }} />
+                        </span>
+                      </button>
+                    ))}
+                  </div>
+                )}
+
+                {visualProofItems.length > 0 && (
+                  <div
+                    className="lg-inset-card"
+                    data-section-id="visual"
+                    style={{ display: 'flex', flexDirection: 'column', gap: 'var(--space-1-5)' }}
+                  >
+                    <div className="fd-card-head-row">
+                      <span className="fd-eyebrow">Visual Proof ({visualProofItems.length})</span>
+                      <button
+                        type="button"
+                        className="fd-chip-action"
+                        onClick={() => setLightboxIdx(0)}
+                      >
+                        <span>Open Gallery</span>
+                        <Maximize2 size={10} />
+                      </button>
+                    </div>
+                    <div className="fd-visual-thumb-strip">
+                      {visualProofItems.map((vp, idx) => (
+                        <button
+                          key={vp.relPath}
+                          type="button"
+                          className="fd-visual-thumb-btn"
+                          onClick={() => setLightboxIdx(idx)}
+                          title={`Expand ${vp.label}`}
+                        >
+                          {visualThumbs[vp.relPath] ? (
+                            <img src={visualThumbs[vp.relPath]} alt={vp.label} className="fd-visual-thumb-img" />
+                          ) : (
+                            <div className="fd-visual-thumb-placeholder">
+                              <span className="fd-card-subtitle truncate">{vp.relPath}</span>
+                            </div>
+                          )}
+                          <div className="fd-visual-thumb-caption truncate">{vp.label}</div>
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
+                {(capsule.silent_decision || capsule.unchecked || capsule.after_merge) && (
+                  <div data-section-id="gaps" style={{ display: 'flex', flexDirection: 'column', gap: 'var(--space-2)' }}>
+                    {(capsule.silent_decision || capsule.unchecked) && (
+                      <div className={`fd-callout-grid ${capsule.silent_decision && capsule.unchecked ? 'two-col' : ''}`}>
+                        {capsule.silent_decision && (
+                          <div className="lg-inset-card">
+                            <div className="fd-eyebrow">Silent Decision</div>
+                            <div style={{ fontSize: 'var(--text-xs)', marginTop: 'var(--space-1)', lineHeight: 'var(--leading-normal)' }}>
+                              {renderInlineCode(capsule.silent_decision)}
+                            </div>
+                          </div>
+                        )}
+                        {capsule.unchecked && (
+                          <div className="fd-amber-box">
+                            <div className="fd-eyebrow">Unchecked Gap</div>
+                            <div style={{ lineHeight: 'var(--leading-normal)' }}>
+                              {renderInlineCode(capsule.unchecked)}
+                            </div>
+                          </div>
+                        )}
+                      </div>
+                    )}
+
+                    {capsule.after_merge && (
+                      <div className="fd-amber-box">
+                        <div className="fd-eyebrow">After Merging, You Need To…</div>
+                        <div>{renderInlineCode(capsule.after_merge)}</div>
+                      </div>
+                    )}
+                  </div>
+                )}
+              </>
+            )}
 
         {capsule.kind === 'decision_fork' && (
           <>
@@ -452,122 +790,129 @@ export function FlowCardRenderer({
           </div>
         )}
 
-        {/* Inline Reply Box (hidden on pure Watchdog) */}
-        {capsule.kind !== 'watchdog' && (
-          <div style={{ display: 'flex', gap: 'var(--space-2)', alignItems: 'center' }}>
-            <input
-              type="text"
-              className="fd-ask-input"
-              style={{
-                border: 'var(--lg-hairline-width) solid var(--lg-hairline)',
-                borderRadius: 'var(--radius-sm)',
-                paddingInline: 'var(--space-2-5)',
-                background: 'var(--lg-input-field)',
-                height: 'var(--control-h-md)',
-              }}
-              placeholder="Anything to add? Revise this card in place…"
-              value={replyDraft}
-              onChange={(e) => setReplyDraft(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter' && replyDraft.trim()) {
-                  onReply(replyDraft.trim())
-                  setReplyDraft('')
-                }
-              }}
-            />
-            <button
-              type="button"
-              className="fd-btn-ghost"
-              disabled={!replyDraft.trim()}
-              onClick={() => {
-                onReply(replyDraft.trim())
-                setReplyDraft('')
-              }}
-            >
-              <Send size={13} />
-              <span>Revise</span>
-            </button>
           </div>
-        )}
 
-        {/* Primary Action Bar */}
-        <div className="fd-action-bar">
-          {capsule.kind === 'merge_lite' || capsule.kind === 'visual_ui' ? (
-            <button type="button" className="fd-btn-emerald" onClick={onApproveMerge}>
-              <Check size={14} />
-              <span>{card.isolatedWorktree ? 'Approve & Merge' : 'Mark Done'}</span>
-            </button>
-          ) : capsule.kind === 'decision_fork' ? (
-            <button
-              type="button"
-              className="fd-btn-indigo"
-              onClick={() => onAnswerFork(selectedOptionIndex, forkCustom.trim() || undefined)}
-            >
-              <Play size={13} />
-              <span>Confirm #{selectedOptionIndex} &amp; Resume</span>
-            </button>
-          ) : capsule.kind === 'benchmark_perf' ? (
-            <>
-              <button type="button" className="fd-btn-emerald" onClick={onApproveMerge}>
-                <Check size={14} />
-                <span>Approve &amp; Merge</span>
-              </button>
-              <button type="button" className="fd-btn-ghost" onClick={onRerunBench}>
-                <RefreshCw size={13} />
-                <span>Re-run Bench</span>
-              </button>
-            </>
-          ) : capsule.kind === 'outbox_action' ? (
-            <button
-              type="button"
-              className="fd-btn-emerald"
-              onClick={() =>
-                onExecuteOutbox(
-                  capsule.command !== undefined ? outboxCmd : undefined,
-                  capsule.message_md !== undefined ? outboxMsg : undefined,
-                  outboxEdited,
-                )
-              }
-            >
-              <Check size={14} />
-              <span>Approve &amp; Execute</span>
-            </button>
-          ) : (
-            <>
-              <button type="button" className="fd-btn-indigo" onClick={onEscapeHatch}>
-                <RotateCcw size={13} />
-                <span>Escape Hatch (Ctrl+Shift+E)</span>
-              </button>
-              <button type="button" className="fd-btn-ghost" onClick={onInspectDag}>
-                <Sparkles size={13} />
-                <span>Inspect DAG</span>
-              </button>
-            </>
-          )}
+          {/* Sticky Footer: Revise + Primary Action Bar always 1-click visible */}
+          <div className="fd-sticky-footer">
+            {capsule.kind !== 'watchdog' && (
+              <div style={{ display: 'flex', gap: 'var(--space-2)', alignItems: 'center' }}>
+                <input
+                  type="text"
+                  className="fd-ask-input"
+                  style={{
+                    border: 'var(--lg-hairline-width) solid var(--lg-hairline)',
+                    borderRadius: 'var(--radius-sm)',
+                    paddingInline: 'var(--space-2-5)',
+                    background: 'var(--lg-input-field)',
+                    height: 'var(--control-h-md)',
+                  }}
+                  placeholder="Anything to add? Revise this card in place…"
+                  value={replyDraft}
+                  onChange={(e) => setReplyDraft(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' && replyDraft.trim()) {
+                      onReply(replyDraft.trim())
+                      setReplyDraft('')
+                    }
+                  }}
+                />
+                <button
+                  type="button"
+                  className="fd-btn-ghost"
+                  disabled={!replyDraft.trim()}
+                  onClick={() => {
+                    onReply(replyDraft.trim())
+                    setReplyDraft('')
+                  }}
+                >
+                  <Send size={13} />
+                  <span>Revise</span>
+                </button>
+              </div>
+            )}
 
-          <button
-            type="button"
-            className="fd-btn-ghost"
-            onClick={() => onPutAside(replyDraft || undefined, String(selectedOptionIndex))}
-            title="Put Aside (Ctrl+Shift+M)"
-          >
-            <Clock size={13} />
-            <span>Put Aside</span>
-          </button>
+            <div className="fd-action-bar">
+              {capsule.kind === 'merge_lite' || capsule.kind === 'visual_ui' ? (
+                <button type="button" className="fd-btn-emerald" onClick={onApproveMerge}>
+                  <Check size={14} />
+                  <span>{card.isolatedWorktree ? 'Approve & Merge' : 'Mark Done'}</span>
+                </button>
+              ) : capsule.kind === 'decision_fork' ? (
+                <button
+                  type="button"
+                  className="fd-btn-indigo"
+                  onClick={() => onAnswerFork(selectedOptionIndex, forkCustom.trim() || undefined)}
+                >
+                  <Play size={13} />
+                  <span>Confirm #{selectedOptionIndex} &amp; Resume</span>
+                </button>
+              ) : capsule.kind === 'benchmark_perf' ? (
+                <>
+                  <button type="button" className="fd-btn-emerald" onClick={onApproveMerge}>
+                    <Check size={14} />
+                    <span>Approve &amp; Merge</span>
+                  </button>
+                  <button type="button" className="fd-btn-ghost" onClick={onRerunBench}>
+                    <RefreshCw size={13} />
+                    <span>Re-run Bench</span>
+                  </button>
+                </>
+              ) : capsule.kind === 'outbox_action' ? (
+                <button
+                  type="button"
+                  className="fd-btn-emerald"
+                  onClick={() =>
+                    onExecuteOutbox(
+                      capsule.command !== undefined ? outboxCmd : undefined,
+                      capsule.message_md !== undefined ? outboxMsg : undefined,
+                      outboxEdited,
+                    )
+                  }
+                >
+                  <Check size={14} />
+                  <span>Approve &amp; Execute</span>
+                </button>
+              ) : (
+                <>
+                  <button type="button" className="fd-btn-indigo" onClick={onEscapeHatch}>
+                    <RotateCcw size={13} />
+                    <span>Escape Hatch (Ctrl+Shift+E)</span>
+                  </button>
+                  <button type="button" className="fd-btn-ghost" onClick={onInspectDag}>
+                    <Sparkles size={13} />
+                    <span>Inspect DAG</span>
+                  </button>
+                </>
+              )}
 
-          <button type="button" className="fd-btn-ghost" onClick={onOpenLiveChat} title="Open Focus Workbench (Ctrl+L)">
-            <MessageSquare size={13} />
-            <span>Live Chat</span>
-          </button>
+              <button
+                type="button"
+                className="fd-btn-ghost"
+                onClick={() => onPutAside(replyDraft || undefined, String(selectedOptionIndex))}
+                title="Put Aside (Ctrl+Shift+M)"
+              >
+                <Clock size={13} />
+                <span>Put Aside</span>
+              </button>
 
-          {capsule.kind !== 'watchdog' && (
-            <button type="button" className="fd-btn-danger" onClick={onDiscard}>
-              <Trash2 size={13} />
-              <span>Discard</span>
-            </button>
-          )}
-        </div>
-      </article>
+              <button type="button" className="fd-btn-ghost" onClick={onOpenLiveChat} title="Open Focus Workbench (Ctrl+L)">
+                <MessageSquare size={13} />
+                <span>Live Chat</span>
+              </button>
+
+              {capsule.kind !== 'watchdog' && (
+                <button type="button" className="fd-btn-danger" onClick={onDiscard}>
+                  <Trash2 size={13} />
+                  <span>Discard</span>
+                </button>
+              )}
+            </div>
+          </div>
+        </article>
+
+        {/* Minimalist Edge Tick Rail blooming into a Liquid Glass jump popover */}
+        <EdgeTickScrubber items={tickItems} activeId={activeSectionId} />
+      </div>
 
       {/* Forensic 38% Rail (matte single-layer inset) */}
       <aside className={`fd-forensic-rail lg-inset-pane ${forensicOpen ? 'open-drawer' : ''}`}>
@@ -686,50 +1031,160 @@ export function FlowCardRenderer({
           <div className="lg-inset-card" style={{ display: 'flex', flexDirection: 'column', gap: 'var(--space-1-5)' }}>
             <div className="fd-card-head-row">
               <span className="fd-eyebrow">Risk Radar</span>
-              <span className="fd-proof-pill lg-tabular">
-                {card.hydrated.riskRadar.level.toUpperCase()} · {card.hydrated.riskRadar.score}
-              </span>
+              <div style={{ display: 'inline-flex', alignItems: 'center', gap: 'var(--space-1-5)' }}>
+                <span className="fd-proof-pill lg-tabular">
+                  {card.hydrated.riskRadar.level.toUpperCase()} · {card.hydrated.riskRadar.score}/{card.hydrated.riskRadar.axes.length * 3}
+                </span>
+                <button
+                  type="button"
+                  className="fd-chip-action"
+                  onClick={() => setDrilldown({ tab: 'risk' })}
+                  aria-label="Open Risk Audit drawer"
+                >
+                  <span>Inspect</span>
+                  <ArrowUpRight size={10} />
+                </button>
+              </div>
             </div>
             {card.hydrated.riskRadar.axes.map((ax) => (
-              <div key={ax.axis} style={{ display: 'flex', justifyContent: 'space-between', gap: 'var(--space-2)', fontSize: 'var(--text-2xs)' }}>
-                <span>{ax.axis}</span>
-                <span className="lg-tabular" style={{ color: ax.score >= 2 ? 'var(--lg-accent-amber)' : 'var(--muted-foreground)' }}>
-                  {ax.score}/3
-                </span>
+              <div key={ax.axis} className="fd-risk-row" title={ax.reason}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', gap: 'var(--space-2)', fontSize: 'var(--text-2xs)' }}>
+                  <span>{ax.axis}</span>
+                  <span className="lg-tabular" style={{ color: ax.score >= 2 ? 'var(--lg-accent-amber)' : 'var(--muted-foreground)' }}>
+                    {ax.score}/3
+                  </span>
+                </div>
+                {ax.score >= 2 && ax.reason && (
+                  <div className="fd-risk-reason">{ax.reason}</div>
+                )}
               </div>
             ))}
           </div>
         )}
 
-        {/* Touched Files & Diff Peek */}
+        {/* Clickable Touched Files & Syntax-Tinted Diff Peek */}
         {touched.length > 0 && (
           <div style={{ display: 'flex', flexDirection: 'column', gap: 'var(--space-1)' }}>
-            <div className="fd-eyebrow">Touched Files ({touched.length})</div>
-            {touched.map((f) => (
-              <div key={f.path} className="fd-file-row">
-                <span className="truncate">{f.path}</span>
-                <span className="lg-tabular" style={{ whiteSpace: 'nowrap' }}>
-                  <span style={{ color: 'var(--diff-added)' }}>+{f.added}</span>{' '}
-                  <span style={{ color: 'var(--diff-removed)' }}>−{f.removed}</span>
-                </span>
+            <div className="fd-card-head-row">
+              <span className="fd-eyebrow">Touched Files ({touched.length})</span>
+              <div style={{ display: 'inline-flex', alignItems: 'center', gap: 'var(--space-1)' }}>
+                {selectedDiffFile && (
+                  <button
+                    type="button"
+                    className="fd-filter-chip"
+                    onClick={() => setSelectedDiffFile(null)}
+                  >
+                    Top Diff
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="fd-chip-action"
+                  onClick={() =>
+                    setDrilldown({ tab: 'diff', filePath: selectedDiffFile ?? touched[0]?.path })
+                  }
+                  aria-label="Open Full Diff drawer"
+                >
+                  <span>Full Diff</span>
+                  <ArrowUpRight size={10} />
+                </button>
               </div>
-            ))}
+            </div>
+            {touched.map((f) => {
+              const norm = f.path.replace(/\\/g, '/')
+              const active = selectedDiffFile === norm
+              const canPick = diffSections.has(norm)
+              return (
+                <button
+                  key={f.path}
+                  type="button"
+                  className={`fd-file-row fd-file-btn ${active ? 'active' : ''}`}
+                  style={{ cursor: canPick ? 'pointer' : 'default' }}
+                  onClick={() => canPick && setSelectedDiffFile((cur) => (cur === norm ? null : norm))}
+                  title={canPick ? `Preview diff for ${f.path}` : f.path}
+                >
+                  <span className="truncate">{f.path}</span>
+                  <span className="lg-tabular" style={{ whiteSpace: 'nowrap' }}>
+                    <span style={{ color: 'var(--diff-added)' }}>+{f.added}</span>{' '}
+                    <span style={{ color: 'var(--diff-removed)' }}>−{f.removed}</span>
+                  </span>
+                </button>
+              )
+            })}
           </div>
         )}
 
-        {card.hydrated.diffPeek && (
-          <pre className="fd-code-snippet">{card.hydrated.diffPeek}</pre>
+        {(selectedDiffFile && diffSections.get(selectedDiffFile)
+          ? diffSections.get(selectedDiffFile)
+          : card.hydrated.diffPeek) && (
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 'var(--space-1)' }}>
+            <div className="fd-card-head-row">
+              <span className="fd-eyebrow truncate">
+                Diff Peek · {selectedDiffFile ?? 'primary code change'}
+              </span>
+              <button
+                type="button"
+                className="fd-chip-action"
+                onClick={() =>
+                  setDrilldown({ tab: 'diff', filePath: selectedDiffFile ?? touched[0]?.path })
+                }
+              >
+                <span>Expand</span>
+                <ArrowUpRight size={10} />
+              </button>
+            </div>
+            <pre
+              className="fd-code-snippet fd-diff-peek-clickable"
+              onClick={() =>
+                setDrilldown({ tab: 'diff', filePath: selectedDiffFile ?? touched[0]?.path })
+              }
+              title="Click to open full syntax-tinted diff drawer"
+            >
+              {renderTintedDiff(
+                (selectedDiffFile && diffSections.get(selectedDiffFile)) ||
+                  card.hydrated.diffPeek ||
+                  '',
+              )}
+            </pre>
+          </div>
         )}
 
         {/* Telemetry */}
         {telemetry && (
-          <div className="lg-inset-card" style={{ display: 'flex', justifyContent: 'space-between', fontSize: 'var(--text-2xs)' }}>
-            <span className="lg-tabular">{formatDuration(telemetry.workSec + telemetry.checksSec)}</span>
+          <div className="lg-inset-card" style={{ display: 'flex', justifyContent: 'space-between', flexWrap: 'wrap', gap: 'var(--space-1-5)', fontSize: 'var(--text-2xs)' }}>
+            <span className="lg-tabular">
+              {telemetry.checksSec > 0
+                ? `${formatDuration(telemetry.workSec)} work · ${formatDuration(telemetry.checksSec)} checks`
+                : formatDuration(telemetry.workSec + telemetry.checksSec)}
+            </span>
             <span className="lg-tabular">{telemetry.credits.toFixed(1)} Credits</span>
             {telemetry.criticBadge && <span>{telemetry.criticBadge}</span>}
           </div>
         )}
       </aside>
+
+      {/* Slide-Out Liquid Glass Drill-Down Drawer */}
+      <FlowDrilldownDrawer
+        open={drilldown !== null}
+        state={drilldown ?? { tab: 'proof', proofIndex: 0 }}
+        card={card}
+        diffSectionsFull={diffSectionsFull}
+        onChangeState={(next) => setDrilldown(next)}
+        onClose={() => setDrilldown(null)}
+        onOpenLiveChat={onOpenLiveChat}
+      />
+
+      {/* Full-Resolution Liquid Glass Screenshot Lightbox */}
+      <VisualProofLightbox
+        items={visualProofItems.map((vp) => ({
+          label: vp.label,
+          relPath: vp.relPath,
+          dataUrl: visualThumbs[vp.relPath],
+        }))}
+        activeIndex={lightboxIdx}
+        onSelectIndex={setLightboxIdx}
+        onClose={() => setLightboxIdx(null)}
+      />
     </div>
   )
 }

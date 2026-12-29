@@ -266,6 +266,9 @@
 }
 
 .fd-filter-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
   height: var(--control-h-xs);
   padding-inline: var(--space-2);
   border-radius: var(--radius-pill);
@@ -944,5 +947,821 @@
   .fd-mobile-nav-btn.active {
     background: var(--tab-active);
     color: var(--foreground);
+  }
+  .fd-callout-grid.two-col {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+/* Rich Merge Card & Interactive Forensic Rail (Duoasa token-only) */
+.fd-proof-pill.active {
+  border-color: var(--lg-accent-blue);
+}
+
+.fd-inline-code {
+  font-family: var(--font-mono);
+  font-size: var(--text-2xs);
+  padding-inline: var(--space-1);
+  border-radius: var(--radius-xs);
+  background: var(--lg-segment-track);
+  color: var(--foreground);
+}
+
+.fd-what-changed-list {
+  margin: var(--space-1) var(--space-0) var(--space-0);
+  padding-left: var(--space-4);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  font-size: var(--text-xs);
+  line-height: var(--leading-normal);
+  color: var(--foreground);
+}
+
+.fd-callout-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--space-2);
+}
+
+.fd-callout-grid.two-col {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+
+.fd-verify-row-wrap {
+  display: flex;
+  flex-direction: column;
+}
+
+.fd-verify-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  width: 100%;
+  border: none;
+  border-bottom: var(--lg-hairline-width) solid var(--lg-hairline);
+  background: transparent;
+  color: var(--foreground);
+  font-size: var(--text-xs);
+  padding: var(--space-1-5) var(--space-0);
+  text-align: left;
+  cursor: pointer;
+}
+
+.fd-verify-row:hover {
+  background: var(--pill-hover-bg);
+}
+
+.fd-verify-detail {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  padding: var(--space-2);
+  border-radius: var(--radius-xs);
+  background: var(--lg-input-field);
+  border: var(--lg-hairline-width) solid var(--lg-hairline);
+}
+
+.fd-visual-thumb-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--space-2);
+}
+
+.fd-visual-thumb {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  padding: var(--space-1-5);
+  border-radius: var(--radius-xs);
+  border: var(--lg-hairline-width) solid var(--lg-hairline);
+  background: var(--lg-input-field);
+}
+
+.fd-visual-thumb-img {
+  width: 100%;
+  height: auto;
+  border-radius: var(--radius-xs);
+  display: block;
+}
+
+.fd-file-btn {
+  width: 100%;
+  border: none;
+  border-bottom: var(--lg-hairline-width) solid var(--lg-hairline);
+  background: transparent;
+  color: var(--foreground);
+  text-align: left;
+  padding-inline: var(--space-1);
+  border-radius: var(--radius-none);
+}
+
+.fd-file-btn:hover {
+  background: var(--pill-hover-bg);
+}
+
+.fd-file-btn.active {
+  background: rgba(92, 148, 250, 0.16);
+}
+
+.fd-diff-hunk {
+  color: var(--lg-accent-blue);
+}
+
+.fd-diff-add {
+  background: rgba(76, 219, 144, 0.12);
+  color: var(--status-success);
+}
+
+.fd-diff-del {
+  background: rgba(248, 113, 113, 0.14);
+  color: var(--destructive);
+}
+
+.fd-risk-row {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-0-5);
+}
+
+.fd-risk-reason {
+  font-size: var(--text-3xs);
+  color: var(--muted-foreground);
+  line-height: var(--leading-snug);
+}
+
+/* ==========================================================================
+   Interactive Drill-Down: Sticky Footer, Edge Tick Scrubber,
+   Slide-Out Glass Drawer, & Visual Proof Lightbox (Duoasa token-only)
+   ========================================================================== */
+
+.fd-primary-wrap {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  min-width: 0;
+  height: 100%;
+}
+
+.fd-primary-wrap .fd-primary-pane {
+  flex: 1;
+  height: 100%;
+  padding: var(--space-0);
+  gap: var(--space-0);
+  overflow: hidden;
+}
+
+.fd-primary-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  padding: var(--space-4) var(--space-8) var(--space-4) var(--space-4);
+}
+
+.fd-sticky-footer {
+  flex-shrink: 0;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  padding: var(--space-2-5) var(--space-4);
+  border-top: var(--lg-hairline-width) solid var(--lg-hairline);
+  background: var(--lg-inset-matte);
+}
+
+.fd-sticky-footer .fd-action-bar {
+  margin-top: var(--space-0);
+  padding-top: var(--space-0);
+  border-top: none;
+}
+
+.fd-chip-action {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-0-5);
+  height: var(--control-h-xs);
+  padding-inline: var(--space-1-5);
+  border-radius: var(--radius-pill);
+  border: var(--lg-hairline-width) solid var(--lg-hairline);
+  background: transparent;
+  color: var(--muted-foreground);
+  font-size: var(--text-3xs);
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+  flex-shrink: 0;
+  transition: color var(--motion-hover), border-color var(--motion-hover), background var(--motion-hover);
+}
+
+.fd-chip-action:hover {
+  color: var(--foreground);
+  border-color: var(--lg-hairline-strong);
+  background: var(--pill-hover-bg);
+}
+
+.fd-verify-label-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1-5);
+  flex-shrink: 0;
+  min-width: 0;
+}
+
+.fd-verify-label {
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.fd-verify-summary-wrap {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: var(--space-1-5);
+  min-width: 0;
+  flex: 1;
+}
+
+.fd-diff-peek-clickable {
+  cursor: pointer;
+  transition: border-color var(--motion-hover);
+}
+
+.fd-diff-peek-clickable:hover {
+  border-color: var(--lg-accent-blue);
+}
+
+/* Compact 4-Column Clamped Visual Proof Filmstrip */
+.fd-visual-thumb-strip {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: var(--space-2);
+}
+
+.fd-visual-thumb-btn {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  padding: var(--space-1);
+  border-radius: var(--radius-xs);
+  border: var(--lg-hairline-width) solid var(--lg-hairline);
+  background: var(--lg-input-field);
+  color: var(--foreground);
+  cursor: pointer;
+  text-align: left;
+  transition: border-color var(--motion-hover), transform var(--motion-hover);
+}
+
+.fd-visual-thumb-btn:hover {
+  border-color: var(--lg-accent-blue);
+}
+
+.fd-visual-thumb-img {
+  width: 100%;
+  height: 104px;
+  object-fit: cover;
+  object-position: top;
+  border-radius: var(--radius-xs);
+  display: block;
+}
+
+.fd-visual-thumb-placeholder {
+  width: 100%;
+  height: 104px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: var(--space-2);
+  border-radius: var(--radius-xs);
+  background: var(--lg-segment-track);
+}
+
+.fd-visual-thumb-caption {
+  font-size: var(--text-3xs);
+  font-family: var(--font-mono);
+  color: var(--muted-foreground);
+}
+
+/* Minimalist Edge Tick Scrubber & Blooming Liquid Glass Jump Popover */
+.fd-tick-rail-anchor {
+  position: absolute;
+  top: 50%;
+  right: var(--space-1-5);
+  transform: translateY(-50%);
+  z-index: var(--z-panel);
+  display: flex;
+  align-items: center;
+  padding-left: var(--space-2);
+}
+
+.fd-tick-rail {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: var(--space-1);
+  padding-block: var(--space-2);
+  padding-inline: var(--space-1);
+}
+
+.fd-tick-bar-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  width: 24px;
+  height: 12px;
+  padding: var(--space-0);
+  border: none;
+  background: transparent;
+  cursor: pointer;
+}
+
+.fd-tick-line {
+  display: block;
+  width: 10px;
+  height: 2px;
+  border-radius: var(--radius-pill);
+  background: var(--lg-hairline-strong);
+  flex-shrink: 0;
+  transition: width var(--motion-hover), background var(--motion-hover);
+}
+
+.fd-tick-bar-btn:hover .fd-tick-line,
+.fd-tick-bar-btn.active .fd-tick-line {
+  width: 18px;
+  background: var(--foreground);
+}
+
+.fd-tick-rail-gap {
+  height: var(--space-2);
+}
+
+.fd-tick-popover {
+  position: absolute;
+  right: calc(100% + var(--space-1));
+  top: 50%;
+  transform: translateY(-50%);
+  width: min(320px, 68vw);
+  max-height: 70vh;
+  overflow-y: auto;
+  padding: var(--space-2);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1-5);
+  z-index: var(--z-popover);
+  animation: fd-popover-in var(--motion-disclosure);
+}
+
+.fd-tick-group {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-0-5);
+}
+
+.fd-tick-group-label {
+  font-size: var(--text-3xs);
+  font-weight: 700;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  color: var(--muted-foreground);
+  text-align: right;
+  padding: var(--space-0-5) var(--space-2);
+}
+
+.fd-tick-popover-row {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: var(--space-2);
+  width: 100%;
+  padding: var(--space-1) var(--space-2);
+  border: none;
+  border-radius: var(--radius-xs);
+  background: transparent;
+  color: var(--muted-foreground);
+  font-size: var(--text-xs);
+  text-align: right;
+  cursor: pointer;
+  transition: background var(--motion-hover), color var(--motion-hover);
+}
+
+.fd-tick-popover-row:hover,
+.fd-tick-popover-row.active {
+  color: var(--foreground);
+  font-weight: 600;
+  background: var(--pill-hover-bg);
+}
+
+.fd-tick-popover-row:hover .fd-tick-line,
+.fd-tick-popover-row.active .fd-tick-line {
+  width: 20px;
+  background: var(--foreground);
+}
+
+.fd-tick-popover-label {
+  min-width: 0;
+  flex: 1;
+}
+
+.fd-tick-popover-meta {
+  font-size: var(--text-3xs);
+  font-family: var(--font-mono);
+  color: var(--muted-foreground);
+  flex-shrink: 0;
+}
+
+.fd-tick-divider {
+  height: var(--lg-hairline-width);
+  background: var(--lg-hairline);
+  margin-block: var(--space-0-5);
+}
+
+@keyframes fd-popover-in {
+  from {
+    opacity: 0;
+    transform: translate(6px, -50%) scale(0.97);
+  }
+  to {
+    opacity: 1;
+    transform: translate(0, -50%) scale(1);
+  }
+}
+
+/* Slide-Out Liquid Glass Forensic Drill-Down Drawer */
+.fd-drilldown-drawer {
+  width: min(840px, 94vw);
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  padding: var(--space-4);
+  gap: var(--space-3);
+  overflow: hidden;
+  border-radius: var(--radius-xl) var(--radius-none) var(--radius-none) var(--radius-xl);
+  border-left: var(--lg-hairline-width) solid var(--lg-hairline-strong);
+  animation: fd-drawer-in var(--motion-disclosure);
+}
+
+@keyframes fd-drawer-in {
+  from {
+    opacity: 0.5;
+    transform: translateX(28px);
+  }
+  to {
+    opacity: 1;
+    transform: translateX(0);
+  }
+}
+
+.fd-drawer-header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: var(--space-3);
+  flex-shrink: 0;
+}
+
+.fd-drawer-title {
+  margin: var(--space-0);
+  font-size: var(--text-md);
+  font-weight: 600;
+  color: var(--foreground);
+  line-height: var(--leading-tight);
+}
+
+.fd-drawer-tabs {
+  display: flex;
+  align-items: center;
+  gap: var(--space-1);
+  padding: var(--space-1);
+  border-radius: var(--radius-pill);
+  background: var(--lg-segment-track);
+  border: var(--lg-hairline-width) solid var(--lg-hairline);
+  flex-shrink: 0;
+  overflow-x: auto;
+}
+
+.fd-drawer-tab {
+  height: var(--control-h-sm);
+  padding-inline: var(--space-3);
+  border-radius: var(--radius-pill);
+  border: none;
+  background: transparent;
+  color: var(--muted-foreground);
+  font-size: var(--text-xs);
+  font-weight: 600;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background var(--motion-hover), color var(--motion-hover);
+}
+
+.fd-drawer-tab.active {
+  background: var(--card);
+  color: var(--foreground);
+}
+
+.fd-drawer-body {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  overflow-y: auto;
+}
+
+.fd-drawer-proof-card {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+
+.fd-drawer-section-title {
+  font-size: var(--text-sm);
+  font-weight: 600;
+  color: var(--foreground);
+}
+
+.fd-drawer-cmd {
+  display: block;
+  padding: var(--space-1-5) var(--space-2);
+  word-break: break-all;
+}
+
+.fd-drawer-summary {
+  font-size: var(--text-xs);
+  color: var(--foreground);
+  line-height: var(--leading-normal);
+}
+
+.fd-drawer-pre {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+}
+
+.fd-drawer-empty-log {
+  padding: var(--space-4);
+  border-radius: var(--radius-xs);
+  border: var(--lg-hairline-width) solid var(--lg-hairline);
+  background: var(--lg-input-field);
+  font-size: var(--text-xs);
+  color: var(--muted-foreground);
+}
+
+.fd-drawer-diff-split {
+  display: grid;
+  grid-template-columns: 230px minmax(0, 1fr);
+  gap: var(--space-2-5);
+  flex: 1;
+  min-height: 0;
+}
+
+.fd-drawer-file-list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  overflow-y: auto;
+  min-height: 0;
+}
+
+.fd-drawer-diff-viewer {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  min-height: 0;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.fd-drawer-risk-stack {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+}
+
+.fd-drawer-risk-row {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  padding-bottom: var(--space-2);
+  border-bottom: var(--lg-hairline-width) solid var(--lg-hairline);
+}
+
+.fd-risk-meter-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.fd-risk-meter {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+}
+
+.fd-risk-seg {
+  width: 14px;
+  height: 5px;
+  border-radius: var(--radius-pill);
+  background: var(--lg-segment-track);
+}
+
+.fd-risk-seg.low {
+  background: var(--lg-accent-emerald);
+}
+
+.fd-risk-seg.med {
+  background: var(--lg-accent-amber);
+}
+
+.fd-risk-seg.high {
+  background: var(--lg-accent-coral);
+}
+
+.fd-telemetry-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: var(--space-2);
+}
+
+.fd-drawer-meta-row {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+/* Visual Proof Full-Resolution Liquid Glass Lightbox */
+.fd-lightbox-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: var(--z-modal);
+  background: rgba(0, 0, 0, 0.62);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: var(--space-4);
+}
+
+.fd-lightbox-dialog {
+  width: min(1080px, 94vw);
+  max-height: 92vh;
+  display: flex;
+  flex-direction: column;
+  padding: var(--space-4);
+  gap: var(--space-3);
+  overflow: hidden;
+  animation: fd-modal-in var(--motion-disclosure);
+}
+
+@keyframes fd-modal-in {
+  from {
+    opacity: 0;
+    transform: scale(0.96);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+.fd-lightbox-stage {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+  padding: var(--space-2);
+}
+
+.fd-lightbox-img-wrap {
+  width: 100%;
+  height: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: auto;
+}
+
+.fd-lightbox-img-wrap.zoomed {
+  align-items: flex-start;
+  justify-content: flex-start;
+}
+
+.fd-lightbox-img {
+  max-width: 100%;
+  max-height: 68vh;
+  object-fit: contain;
+  border-radius: var(--radius-xs);
+  display: block;
+}
+
+.fd-lightbox-img.zoomed {
+  max-width: none;
+  max-height: none;
+}
+
+.fd-lightbox-nav {
+  position: absolute;
+  top: 50%;
+  transform: translateY(-50%);
+  width: var(--control-h-md);
+  height: var(--control-h-md);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: var(--radius-pill);
+  border: var(--lg-hairline-width) solid var(--lg-hairline-strong);
+  background: var(--lg-inset-matte);
+  color: var(--foreground);
+  cursor: pointer;
+  z-index: var(--z-panel);
+}
+
+.fd-lightbox-nav.prev {
+  left: var(--space-3);
+}
+
+.fd-lightbox-nav.next {
+  right: var(--space-3);
+}
+
+.fd-lightbox-filmstrip {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--space-2);
+  overflow-x: auto;
+  flex-shrink: 0;
+  padding-top: var(--space-1);
+}
+
+.fd-lightbox-thumb {
+  width: 72px;
+  height: 52px;
+  padding: var(--space-0-5);
+  border-radius: var(--radius-xs);
+  border: var(--lg-hairline-width) solid var(--lg-hairline);
+  background: var(--lg-input-field);
+  cursor: pointer;
+  flex-shrink: 0;
+  overflow: hidden;
+  opacity: 0.65;
+  transition: opacity var(--motion-hover), border-color var(--motion-hover);
+}
+
+.fd-lightbox-thumb:hover,
+.fd-lightbox-thumb.active {
+  opacity: 1;
+  border-color: var(--lg-accent-blue);
+}
+
+.fd-lightbox-thumb-img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  object-position: top;
+  border-radius: var(--radius-xs);
+  display: block;
+}
+
+@media (max-width: 900px) {
+  .fd-drawer-diff-split {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .fd-telemetry-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 639px) {
+  .fd-tick-rail-anchor {
+    display: none;
+  }
+  .fd-primary-scroll {
+    padding: var(--space-3);
+  }
+  .fd-sticky-footer {
+    padding: var(--space-2) var(--space-3);
+  }
+  .fd-visual-thumb-strip {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .fd-tick-popover,
+  .fd-drilldown-drawer,
+  .fd-lightbox-dialog,
+  .fd-tick-line,
+  .fd-chip-action,
+  .fd-visual-thumb-btn {
+    animation: none;
+    transition: none;
   }
 }
