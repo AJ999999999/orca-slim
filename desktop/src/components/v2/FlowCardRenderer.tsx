@@ -243,6 +243,8 @@ export function FlowCardRenderer({
     card.hydrated.benchmark?.bars.reduce((m, b) => Math.max(m, b.beforeMs, b.afterMs), 1) ?? 1
 
   const capsule = card.capsule
+  const isRevising = card.status === 'revising'
+  const latestHumanNote = [...card.thread].reverse().find((t) => t.role === 'human')?.text
   const touched = card.hydrated.touchedFiles ?? []
   const proofPills = card.hydrated.proofPills ?? []
   const visualProofItems = card.hydrated.visualProof ?? []
@@ -376,10 +378,37 @@ export function FlowCardRenderer({
               {card.subtitle && <div className="fd-card-subtitle">{card.subtitle}</div>}
             </div>
 
+            {/* Live status banner when Helm is actively resuming or revising */}
+            {isRevising && (
+              <div className="fd-revising-banner" data-testid="flow-card-revising-banner">
+                <div style={{ display: 'flex', alignItems: 'flex-start', gap: 'var(--space-2)', minWidth: 0 }}>
+                  <RefreshCw size={14} className="acp-spin" style={{ color: 'var(--lg-accent-blue)', flexShrink: 0, marginTop: 'var(--space-0-5)' }} />
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 'var(--space-0-5)', minWidth: 0 }}>
+                    <strong style={{ fontSize: 'var(--text-xs)' }}>
+                      {capsule.kind === 'decision_fork'
+                        ? 'Helm is resuming with your choice…'
+                        : 'Helm is revising this card…'}
+                    </strong>
+                    {latestHumanNote && (
+                      <span className="fd-card-subtitle truncate">{latestHumanNote}</span>
+                    )}
+                  </div>
+                </div>
+                <button type="button" className="fd-btn-ghost" onClick={onOpenLiveChat}>
+                  <MessageSquare size={12} />
+                  <span>Watch Live Chat</span>
+                </button>
+              </div>
+            )}
+
             {/* Status receipt when resolved */}
-            {card.resolution && (
+            {!isRevising && card.resolution && (
               <div className="lg-inset-card" style={{ display: 'flex', alignItems: 'center', gap: 'var(--space-2)' }}>
-                <Check size={14} style={{ color: 'var(--lg-accent-emerald)' }} />
+                {card.resolution.error ? (
+                  <AlertTriangle size={14} style={{ color: 'var(--lg-accent-amber)' }} />
+                ) : (
+                  <Check size={14} style={{ color: 'var(--lg-accent-emerald)' }} />
+                )}
                 <span style={{ fontSize: 'var(--text-xs)' }}>
                   {card.resolution.action}
                   {card.resolution.commitSha ? ` · ${card.resolution.commitSha.slice(0, 7)}` : ''}
@@ -563,6 +592,7 @@ export function FlowCardRenderer({
                   <button
                     key={opt.title}
                     type="button"
+                    disabled={isRevising}
                     className={`fd-fork-option ${selected ? 'selected' : ''}`}
                     onClick={() => onSelectOptionIndex(n)}
                   >
@@ -593,7 +623,15 @@ export function FlowCardRenderer({
               }}
               placeholder="Something else? Type a custom instruction to resume…"
               value={forkCustom}
+              disabled={isRevising}
               onChange={(e) => setForkCustom(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' && !isRevising) {
+                  e.preventDefault()
+                  onAnswerFork(selectedOptionIndex, forkCustom.trim() || undefined)
+                  setForkCustom('')
+                }
+              }}
             />
           </>
         )}
@@ -808,9 +846,10 @@ export function FlowCardRenderer({
                   }}
                   placeholder="Anything to add? Revise this card in place…"
                   value={replyDraft}
+                  disabled={isRevising}
                   onChange={(e) => setReplyDraft(e.target.value)}
                   onKeyDown={(e) => {
-                    if (e.key === 'Enter' && replyDraft.trim()) {
+                    if (e.key === 'Enter' && replyDraft.trim() && !isRevising) {
                       onReply(replyDraft.trim())
                       setReplyDraft('')
                     }
@@ -819,7 +858,7 @@ export function FlowCardRenderer({
                 <button
                   type="button"
                   className="fd-btn-ghost"
-                  disabled={!replyDraft.trim()}
+                  disabled={isRevising || !replyDraft.trim()}
                   onClick={() => {
                     onReply(replyDraft.trim())
                     setReplyDraft('')
@@ -833,7 +872,7 @@ export function FlowCardRenderer({
 
             <div className="fd-action-bar">
               {capsule.kind === 'merge_lite' || capsule.kind === 'visual_ui' ? (
-                <button type="button" className="fd-btn-emerald" onClick={onApproveMerge}>
+                <button type="button" className="fd-btn-emerald" disabled={isRevising} onClick={onApproveMerge}>
                   <Check size={14} />
                   <span>{card.isolatedWorktree ? 'Approve & Merge' : 'Mark Done'}</span>
                 </button>
@@ -841,18 +880,35 @@ export function FlowCardRenderer({
                 <button
                   type="button"
                   className="fd-btn-indigo"
-                  onClick={() => onAnswerFork(selectedOptionIndex, forkCustom.trim() || undefined)}
+                  disabled={isRevising}
+                  onClick={() => {
+                    onAnswerFork(selectedOptionIndex, forkCustom.trim() || undefined)
+                    setForkCustom('')
+                  }}
                 >
-                  <Play size={13} />
-                  <span>Confirm #{selectedOptionIndex} &amp; Resume</span>
+                  {isRevising ? (
+                    <>
+                      <RefreshCw size={13} className="acp-spin" />
+                      <span>Resuming…</span>
+                    </>
+                  ) : (
+                    <>
+                      <Play size={13} />
+                      <span>
+                        {forkCustom.trim()
+                          ? 'Confirm Custom & Resume'
+                          : `Confirm #${selectedOptionIndex} & Resume`}
+                      </span>
+                    </>
+                  )}
                 </button>
               ) : capsule.kind === 'benchmark_perf' ? (
                 <>
-                  <button type="button" className="fd-btn-emerald" onClick={onApproveMerge}>
+                  <button type="button" className="fd-btn-emerald" disabled={isRevising} onClick={onApproveMerge}>
                     <Check size={14} />
                     <span>Approve &amp; Merge</span>
                   </button>
-                  <button type="button" className="fd-btn-ghost" onClick={onRerunBench}>
+                  <button type="button" className="fd-btn-ghost" disabled={isRevising} onClick={onRerunBench}>
                     <RefreshCw size={13} />
                     <span>Re-run Bench</span>
                   </button>
@@ -861,6 +917,7 @@ export function FlowCardRenderer({
                 <button
                   type="button"
                   className="fd-btn-emerald"
+                  disabled={isRevising}
                   onClick={() =>
                     onExecuteOutbox(
                       capsule.command !== undefined ? outboxCmd : undefined,

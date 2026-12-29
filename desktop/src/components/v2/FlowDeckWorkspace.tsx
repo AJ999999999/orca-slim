@@ -15,6 +15,7 @@ function deriveFlowCardStatus(rec: V2CardRecord): FlowCard['status'] {
   if (rec.status === 'rejected' || rec.status === 'archived' || rec.mailbox_folder === 'archive') {
     return 'discarded'
   }
+  if (rec.resolution?.status === 'revising') return 'revising'
   return rec.flow_card?.status ?? 'needs_you'
 }
 
@@ -22,9 +23,26 @@ function toFlowCard(rec: V2CardRecord): FlowCard {
   if (rec.flow_card) {
     // Backfill rich context fields onto cards saved before Phase 6 hydration upgrades.
     const h = rec.flow_card.hydrated
+    const mappedResolution: FlowCard['resolution'] =
+      rec.flow_card.resolution ??
+      (rec.resolution
+        ? {
+            action: rec.resolution.action,
+            commitSha: rec.resolution.commit_sha ?? undefined,
+            revertSha: rec.resolution.revert_sha ?? undefined,
+            error: rec.resolution.error ?? undefined,
+            resolvedAt: rec.resolution.at,
+          }
+        : undefined)
+    const thread =
+      rec.flow_card.thread && rec.flow_card.thread.length > 0
+        ? rec.flow_card.thread
+        : rec.replies.map((r) => ({ role: r.from, text: r.text, createdAt: r.at }))
     return {
       ...rec.flow_card,
       status: deriveFlowCardStatus(rec),
+      resolution: mappedResolution,
+      thread,
       hydrated: {
         ...h,
         whatChanged: h.whatChanged ?? (rec.story?.what_changed?.length ? rec.story.what_changed : undefined),
@@ -173,6 +191,8 @@ export function FlowDeckWorkspace() {
   const activeCard = filtered.find((c) => c.id === selectedId) ?? filtered[0] ?? null
 
   const runningRuns = runs.filter((r) => r.lifecycle === 'staged')
+  const revisingCards = allFlowCards.filter((c) => c.status === 'revising')
+  const bgActiveCount = runningRuns.length + revisingCards.length
 
   // Global keyboard-first shortcuts (Flow Deck)
   useEffect(() => {
@@ -197,6 +217,7 @@ export function FlowDeckWorkspace() {
       }
       if ((e.ctrlKey || e.metaKey) && e.key === 'Enter' && activeCard && !typing) {
         e.preventDefault()
+        if (activeCard.status === 'revising') return
         if (activeCard.capsule.kind === 'decision_fork') {
           void answerForkCard(activeCard.id, selectedOptionIndex)
         } else if (activeCard.capsule.kind === 'outbox_action') {
@@ -448,8 +469,15 @@ export function FlowDeckWorkspace() {
                   <div className="fd-queue-title">{c.title}</div>
                   <div className="fd-queue-meta">
                     <span className="truncate">{c.projectName}</span>
-                    {c.priority === 'urgent' && (
-                      <span style={{ color: 'var(--lg-accent-amber)' }}>URGENT</span>
+                    {c.status === 'revising' ? (
+                      <span style={{ display: 'inline-flex', alignItems: 'center', gap: 'var(--space-1)', color: 'var(--lg-accent-blue)' }}>
+                        <span className="fd-pulse-dot" />
+                        <span>{c.kind === 'decision_fork' ? 'Resuming…' : 'Revising…'}</span>
+                      </span>
+                    ) : (
+                      c.priority === 'urgent' && (
+                        <span style={{ color: 'var(--lg-accent-amber)' }}>URGENT</span>
+                      )
                     )}
                   </div>
                 </button>
@@ -459,22 +487,35 @@ export function FlowDeckWorkspace() {
 
           <div className="fd-bg-workers">
             <div className="fd-eyebrow lg-tabular">
-              Running in Background ({runningRuns.length})
+              Running in Background ({bgActiveCount})
             </div>
-            {runningRuns.length === 0 ? (
+            {bgActiveCount === 0 ? (
               <div style={{ fontSize: 'var(--text-3xs)', color: 'var(--muted-foreground)' }}>
                 No active background worktrees.
               </div>
             ) : (
-              runningRuns.slice(0, 4).map((r) => (
-                <div key={r.id} className="fd-bg-worker-row">
-                  <span style={{ display: 'inline-flex', alignItems: 'center', gap: 'var(--space-1)', minWidth: 0 }}>
-                    <span className="fd-pulse-dot" />
-                    <span className="truncate">{r.goal}</span>
-                  </span>
-                  <span className="lg-tabular">live</span>
-                </div>
-              ))
+              <>
+                {revisingCards.slice(0, 4).map((c) => (
+                  <div key={`rev-${c.id}`} className="fd-bg-worker-row">
+                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: 'var(--space-1)', minWidth: 0 }}>
+                      <span className="fd-pulse-dot" />
+                      <span className="truncate">{c.title}</span>
+                    </span>
+                    <span className="lg-tabular">
+                      {c.kind === 'decision_fork' ? 'resuming' : 'revising'}
+                    </span>
+                  </div>
+                ))}
+                {runningRuns.slice(0, Math.max(0, 4 - revisingCards.length)).map((r) => (
+                  <div key={r.id} className="fd-bg-worker-row">
+                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: 'var(--space-1)', minWidth: 0 }}>
+                      <span className="fd-pulse-dot" />
+                      <span className="truncate">{r.goal}</span>
+                    </span>
+                    <span className="lg-tabular">live</span>
+                  </div>
+                ))}
+              </>
             )}
           </div>
         </aside>

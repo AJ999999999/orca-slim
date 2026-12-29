@@ -43,7 +43,9 @@ function ensureDaemonPolling(getState: () => V2State): void {
       const s = getState()
       const stillActive =
         s.runs.some((r) => r.lifecycle === 'staged') ||
-        s.cards.some((c) => c.resolution?.status === 'revising')
+        s.cards.some(
+          (c) => c.resolution?.status === 'revising' || c.flow_card?.status === 'revising',
+        )
       if (!stillActive && runPollTimer !== null) {
         window.clearInterval(runPollTimer)
         runPollTimer = null

@@ -611,6 +611,18 @@
   color: var(--foreground);
 }
 
+.fd-revising-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2-5);
+  padding: var(--space-2-5) var(--space-3);
+  border-radius: var(--radius-sm);
+  background: var(--lg-inset-card);
+  border: var(--lg-hairline-width) solid var(--lg-accent-blue);
+  color: var(--foreground);
+}
+
 /* Decision Fork 2x2 Grid */
 .fd-fork-grid {
   display: grid;
@@ -630,6 +642,11 @@
   color: var(--foreground);
   cursor: pointer;
   transition: border-color var(--motion-hover), background var(--motion-hover);
+}
+
+.fd-fork-option:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
 }
 
 .fd-fork-option:hover {
@@ -818,6 +835,13 @@
   font-weight: 500;
   white-space: nowrap;
   cursor: pointer;
+}
+
+.fd-btn-emerald:disabled,
+.fd-btn-indigo:disabled,
+.fd-btn-ghost:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
 }
 
 .fd-btn-ghost:hover {

@@ -6096,6 +6096,17 @@ async fn handle_v2_cards_action_live(
             Ok(json!({ "ok": true, "card": updated }))
         }
         "answer_fork" => {
+            if payload.pointer("/resolution/status").and_then(Value::as_str) == Some("revising")
+                && payload.pointer("/resolution/action").and_then(Value::as_str)
+                    == Some("answer_fork")
+            {
+                return Ok(json!({
+                    "ok": true,
+                    "resuming": true,
+                    "already_resuming": true,
+                    "card": card,
+                }));
+            }
             let option_index = params
                 .get("option_index")
                 .and_then(Value::as_u64)
