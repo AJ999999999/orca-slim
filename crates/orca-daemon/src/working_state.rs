@@ -258,6 +258,9 @@ pub fn build_compaction_preserve_instructions(
         let mut seen_paths = std::collections::HashSet::new();
 
         for ev in &events {
+            if ev.channel == orca_protocol::OrcaChannel::Analysis {
+                continue;
+            }
             if ev.event_type == "user.prompt" {
                 if let Some(txt) = ev.payload.get("text").and_then(|v| v.as_str()) {
                     let clean = one_line(txt, 220);

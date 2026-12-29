@@ -66,6 +66,9 @@ CREATE TABLE IF NOT EXISTS journal_events (
   epoch INTEGER NOT NULL,
   turn_id TEXT,
   event_type TEXT NOT NULL,
+  channel TEXT NOT NULL DEFAULT 'final',
+  recipient TEXT NOT NULL DEFAULT 'human',
+  droppable_after_final INTEGER NOT NULL DEFAULT 0,
   payload_json TEXT NOT NULL,
   output_blob BLOB,
   created_at INTEGER NOT NULL
@@ -213,6 +216,36 @@ impl CoreDb {
         crate::work_items::migrate_bot_ids_to_3_roles(&conn)?;
         crate::scheduler::migrate_scheduler_schema(conn)?;
         Self::migrate_session_dual_mode_columns(conn)?;
+        Self::migrate_journal_channel_columns(conn)?;
+        Ok(())
+    }
+
+    fn migrate_journal_channel_columns(conn: &Connection) -> StorageResult<()> {
+        let has_col = |col: &str| -> StorageResult<bool> {
+            let mut stmt = conn.prepare("PRAGMA table_info(journal_events)")?;
+            let names: Vec<String> = stmt
+                .query_map([], |r| r.get::<_, String>(1))?
+                .collect::<Result<_, _>>()?;
+            Ok(names.iter().any(|n| n == col))
+        };
+        if !has_col("channel")? {
+            conn.execute(
+                "ALTER TABLE journal_events ADD COLUMN channel TEXT NOT NULL DEFAULT 'final'",
+                [],
+            )?;
+        }
+        if !has_col("recipient")? {
+            conn.execute(
+                "ALTER TABLE journal_events ADD COLUMN recipient TEXT NOT NULL DEFAULT 'human'",
+                [],
+            )?;
+        }
+        if !has_col("droppable_after_final")? {
+            conn.execute(
+                "ALTER TABLE journal_events ADD COLUMN droppable_after_final INTEGER NOT NULL DEFAULT 0",
+                [],
+            )?;
+        }
         Ok(())
     }
 
@@ -823,10 +856,23 @@ impl CoreDb {
         let mut conn = self.conn.lock().expect("core db lock poisoned");
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let payload_json = serde_json::to_string(payload)?;
+        let (channel, recipient, droppable) =
+            orca_protocol::classify_journal_event(event_type, payload);
         tx.execute(
-            "INSERT INTO journal_events (session_id, epoch, turn_id, event_type, payload_json, output_blob, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-            params![session_id, epoch, turn_id, event_type, payload_json, output_blob, created_at],
+            "INSERT INTO journal_events (session_id, epoch, turn_id, event_type, channel, recipient, droppable_after_final, payload_json, output_blob, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            params![
+                session_id,
+                epoch,
+                turn_id,
+                event_type,
+                channel.as_str(),
+                recipient.as_str(),
+                if droppable { 1i64 } else { 0i64 },
+                payload_json,
+                output_blob,
+                created_at
+            ],
         )?;
         let seq = tx.last_insert_rowid();
         tx.commit()?;
@@ -876,16 +922,21 @@ impl CoreDb {
         let mut seqs = Vec::with_capacity(events.len());
         if !events.is_empty() {
             let mut stmt = tx.prepare_cached(
-                "INSERT INTO journal_events (session_id, epoch, turn_id, event_type, payload_json, output_blob, created_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, NULL, ?6)",
+                "INSERT INTO journal_events (session_id, epoch, turn_id, event_type, channel, recipient, droppable_after_final, payload_json, output_blob, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, NULL, ?9)",
             )?;
             for ev in events {
                 let payload_json = serde_json::to_string(&ev.payload)?;
+                let (channel, recipient, droppable) =
+                    orca_protocol::classify_journal_event(ev.event_type.as_str(), &ev.payload);
                 stmt.execute(params![
                     session_id,
                     ev.epoch,
                     ev.turn_id.as_deref(),
                     ev.event_type.as_str(),
+                    channel.as_str(),
+                    recipient.as_str(),
+                    if droppable { 1i64 } else { 0i64 },
                     payload_json,
                     ev.created_at
                 ])?;
@@ -1286,13 +1337,43 @@ impl CoreDb {
         Ok(removed)
     }
 
+    /// Harmony `auto_drop_analysis`: once a `final` ACP output lands for `session_id`,
+    /// drops prior `analysis` rows marked `droppable_after_final = 1` while preserving
+    /// `commentary` (for `trajectory_harvester`), `final` rows, and any in-flight `analysis`
+    /// arriving after the latest `final`.
+    pub fn drop_analysis_before_final(&self, session_id: &str) -> StorageResult<usize> {
+        self.assert_active()?;
+        let mut conn = self.conn.lock().expect("core db lock poisoned");
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let max_final_seq: Option<i64> = tx.query_row(
+            "SELECT MAX(seq) FROM journal_events
+             WHERE session_id = ?1 AND event_type = 'acp.event' AND channel = 'final'",
+            params![session_id],
+            |r| r.get(0),
+        )?;
+        let Some(cutoff) = max_final_seq else {
+            tx.commit()?;
+            return Ok(0);
+        };
+        let removed = tx.execute(
+            "DELETE FROM journal_events
+             WHERE session_id = ?1
+               AND channel = 'analysis'
+               AND droppable_after_final = 1
+               AND seq < ?2",
+            params![session_id, cutoff],
+        )?;
+        tx.commit()?;
+        Ok(removed)
+    }
+
     pub fn list_journal_events(&self, session_id: &str, since_seq: i64) -> StorageResult<Vec<JournalEventRecord>> {
         let conn = self.conn.lock().expect("core db lock poisoned");
         let sql = if since_seq <= 0 {
-            "SELECT seq, session_id, epoch, turn_id, event_type, payload_json, created_at
+            "SELECT seq, session_id, epoch, turn_id, event_type, channel, recipient, droppable_after_final, payload_json, created_at
              FROM journal_events WHERE session_id = ?1 AND seq > ?2 ORDER BY created_at ASC, seq ASC"
         } else {
-            "SELECT seq, session_id, epoch, turn_id, event_type, payload_json, created_at
+            "SELECT seq, session_id, epoch, turn_id, event_type, channel, recipient, droppable_after_final, payload_json, created_at
              FROM journal_events WHERE session_id = ?1 AND seq > ?2 ORDER BY seq ASC"
         };
         let mut stmt = conn.prepare(sql)?;
@@ -1304,18 +1385,35 @@ impl CoreDb {
                 r.get::<_, Option<String>>(3)?,
                 r.get::<_, String>(4)?,
                 r.get::<_, String>(5)?,
-                r.get::<_, i64>(6)?,
+                r.get::<_, String>(6)?,
+                r.get::<_, i64>(7)?,
+                r.get::<_, String>(8)?,
+                r.get::<_, i64>(9)?,
             ))
         })?;
         let mut out = Vec::new();
         for row in rows {
-            let (seq, session_id, epoch, turn_id, event_type, payload_json, created_at) = row?;
+            let (
+                seq,
+                session_id,
+                epoch,
+                turn_id,
+                event_type,
+                channel,
+                recipient,
+                droppable,
+                payload_json,
+                created_at,
+            ) = row?;
             out.push(JournalEventRecord {
                 seq,
                 session_id,
                 epoch,
                 turn_id,
                 event_type,
+                channel: orca_protocol::OrcaChannel::from_str_lossy(&channel),
+                recipient: orca_protocol::OrcaRecipient::from_str_lossy(&recipient),
+                droppable_after_final: droppable != 0,
                 payload: serde_json::from_str(&payload_json)?,
                 created_at,
             });
@@ -1521,5 +1619,98 @@ mod tests {
 
         // Idempotent second run removes 0 rows
         assert_eq!(db.compact_session_deltas("s1").unwrap(), 0);
+    }
+
+    #[test]
+    fn journal_channel_migration_and_auto_drop_analysis() {
+        // (a) Verify migration upgrades a legacy journal_events table missing channel columns.
+        let legacy = Connection::open_in_memory().unwrap();
+        legacy
+            .execute_batch(
+                "CREATE TABLE journal_events (
+                   seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                   session_id TEXT NOT NULL,
+                   epoch INTEGER NOT NULL,
+                   turn_id TEXT,
+                   event_type TEXT NOT NULL,
+                   payload_json TEXT NOT NULL,
+                   output_blob BLOB,
+                   created_at INTEGER NOT NULL
+                 );
+                 INSERT INTO journal_events (session_id, epoch, event_type, payload_json, created_at)
+                 VALUES ('s1', 1, 'user.prompt', '{\"text\":\"old\"}', 1);",
+            )
+            .unwrap();
+        CoreDb::migrate_journal_channel_columns(&legacy).unwrap();
+        let (ch, rec, drop_flag): (String, String, i64) = legacy
+            .query_row(
+                "SELECT channel, recipient, droppable_after_final FROM journal_events WHERE seq = 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(ch, "final");
+        assert_eq!(rec, "human");
+        assert_eq!(drop_flag, 0);
+
+        // (b) Verify append classification & auto_drop_analysis boundaries.
+        let db = CoreDb::open_in_memory().unwrap();
+        db.upsert_project(&ProjectRecord {
+            id: "p1".into(),
+            name: "demo".into(),
+            root_path: "/tmp/demo".into(),
+            config: ProjectConfig::default(),
+            updated_at: 1,
+        })
+        .unwrap();
+        db.upsert_worktree(&WorktreeRecord {
+            id: "wt1".into(),
+            project_id: "p1".into(),
+            kind: WorktreeKind::Folder,
+            path: "/tmp/demo".into(),
+            branch: None,
+            members: vec![],
+            archived_at: None,
+            created_at: 1,
+        })
+        .unwrap();
+        db.upsert_agent_session(&AgentSessionRecord {
+            id: "s1".into(),
+            project_id: "p1".into(),
+            worktree_id: "wt1".into(),
+            agent_kind: AgentKind::Copilot,
+            native_session_id: None,
+            model: None,
+            permission_mode: PermissionMode::Auto,
+            context_epoch: 1,
+            compaction_deadline_at: None,
+            last_usage: None,
+            status: "live".into(),
+            created_at: 1,
+            updated_at: 1,
+        })
+        .unwrap();
+
+        db.append_journal_event_at("s1", 1, None, "acp.event", &serde_json::json!({"type": "thinking_delta", "text": "pre"}), None, 10).unwrap();
+        db.append_journal_event_at("s1", 1, None, "acp.event", &serde_json::json!({"type": "tool_update", "name": "cargo"}), None, 11).unwrap();
+        db.append_journal_event_at("s1", 1, None, "acp.event", &serde_json::json!({"type": "text_delta", "text": "final answer"}), None, 12).unwrap();
+        db.append_journal_event_at("s1", 1, None, "acp.event", &serde_json::json!({"type": "thinking_delta", "text": "active next turn"}), None, 13).unwrap();
+
+        let all = db.list_journal_events("s1", 0).unwrap();
+        assert_eq!(all[0].channel, orca_protocol::OrcaChannel::Analysis);
+        assert!(all[0].droppable_after_final);
+        assert_eq!(all[1].channel, orca_protocol::OrcaChannel::Commentary);
+        assert_eq!(all[1].recipient, orca_protocol::OrcaRecipient::Memory);
+        assert!(!all[1].droppable_after_final);
+        assert_eq!(all[2].channel, orca_protocol::OrcaChannel::Final);
+
+        let dropped = db.drop_analysis_before_final("s1").unwrap();
+        assert_eq!(dropped, 1);
+
+        let remaining = db.list_journal_events("s1", 0).unwrap();
+        assert_eq!(remaining.len(), 3);
+        assert_eq!(remaining[0].payload["type"], "tool_update");
+        assert_eq!(remaining[1].payload["text"], "final answer");
+        assert_eq!(remaining[2].payload["text"], "active next turn");
     }
 }

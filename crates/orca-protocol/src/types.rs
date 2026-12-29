@@ -126,6 +126,14 @@ pub struct AgentSessionRecord {
     pub updated_at: i64,
 }
 
+fn default_journal_channel() -> crate::OrcaChannel {
+    crate::OrcaChannel::Final
+}
+
+fn default_journal_recipient() -> crate::OrcaRecipient {
+    crate::OrcaRecipient::Human
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct JournalEventRecord {
     pub seq: i64,
@@ -133,6 +141,12 @@ pub struct JournalEventRecord {
     pub epoch: i64,
     pub turn_id: Option<String>,
     pub event_type: String,
+    #[serde(default = "default_journal_channel")]
+    pub channel: crate::OrcaChannel,
+    #[serde(default = "default_journal_recipient")]
+    pub recipient: crate::OrcaRecipient,
+    #[serde(default)]
+    pub droppable_after_final: bool,
     pub payload: serde_json::Value,
     pub created_at: i64,
 }

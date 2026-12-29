@@ -448,6 +448,215 @@ pub struct FlowCard {
     pub hydrated: FlowCardHydrated,
 }
 
+// ============================================================================
+// Harmony-Inspired Single Rust Codec (Compact TS Contract + StreamableCardParser)
+// ============================================================================
+
+/// Renders `WorkerCardCapsule` as a compact Harmony-style TypeScript `namespace`
+/// (~140 tokens vs. verbose JSON Schema) for injection into `SessionStable` PromptIR.
+pub fn render_capsule_ts_contract() -> String {
+    r#"namespace orca_card {
+  // Append one fenced ```orca-card JSON object matching WorkerCardCapsule (omit watchdog; host-only).
+  type Risk = "low" | "med" | "high";
+  type Rev = "yes" | "partial" | "no";
+  type OutboxTarget = { type: "deploy_promote" | "jira_reply" | "gitlab_mr"; ref: string };
+  type ForkOption = {
+    title: string; // <=7w
+    recommended?: boolean;
+    gets: string; // <=8w
+    trade_off: string; // <=8w
+    risk: Risk;
+    scope: string;
+    reversible: Rev;
+  };
+  type WorkerCardCapsule =
+    | { kind: "merge_lite"; impact: string /* <=15w */; silent_decision?: string /* <=15w */; unchecked?: string /* <=15w */; after_merge?: string /* <=12w */ }
+    | { kind: "decision_fork"; anchor: string; discovery: string /* <=18w */; options: ForkOption[] /* <=4 */ }
+    | { kind: "benchmark_perf"; baseline_path: string; candidate_path: string; change_chips: string[] /* <=3, <=4w */; unchecked?: string /* <=15w */ }
+    | { kind: "visual_ui"; report_path: string; unchecked?: string /* <=12w */ }
+    | { kind: "outbox_action"; targets: OutboxTarget[]; command?: string; message_md?: string; likely_failure_point: string; rollback_cmd: string };
+}"#
+        .to_string()
+}
+
+/// Renders compact Harmony-style TypeScript tool declarations inside `namespace <name>`.
+/// Each entry in `decls` is `(fn_name, params_ts, doc_comment)`.
+pub fn render_tool_ts_namespace(namespace_name: &str, decls: &[(&str, &str, &str)]) -> String {
+    let mut lines = Vec::with_capacity(decls.len() + 2);
+    lines.push(format!("namespace {namespace_name} {{"));
+    for (name, params_ts, doc) in decls {
+        if !doc.trim().is_empty() {
+            lines.push(format!("  // {}", doc.trim()));
+        }
+        lines.push(format!("  type {name} = (_: {params_ts}) => any;"));
+    }
+    lines.push("}".to_string());
+    lines.join("\n")
+}
+
+/// Result produced by `StreamableCardParser::finish`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedCardStream {
+    pub envelopes: Vec<crate::OrcaEnvelope>,
+    pub final_text: String,
+    pub capsule: Option<WorkerCardCapsule>,
+    pub used_lenient_fallback: bool,
+}
+
+/// Stateful, lenient streaming parser for worker outputs (`orca-card` / `json` capsules
+/// + `<final_answer>` XML stripping into `OrcaChannel::Analysis`).
+///
+/// Avoids the strict-PEG trap (e.g. llama.cpp #25321): if a worker omits capsule markup
+/// or leaves a fence unclosed, trailing text cleanly falls back to `Final` prose with
+/// `used_lenient_fallback: true` rather than returning an error.
+#[derive(Debug, Clone, Default)]
+pub struct StreamableCardParser {
+    raw: String,
+}
+
+impl StreamableCardParser {
+    pub fn new() -> Self {
+        Self { raw: String::new() }
+    }
+
+    pub fn push_delta(&mut self, delta: &str) {
+        self.raw.push_str(delta);
+    }
+
+    pub fn finish(self) -> ParsedCardStream {
+        use crate::{OrcaChannel, OrcaEnvelope, OrcaRecipient, OrcaRole};
+
+        let normalized = self.raw.replace("\r\n", "\n");
+        let mut envelopes: Vec<OrcaEnvelope> = Vec::new();
+        let mut without_xml = String::with_capacity(normalized.len());
+
+        // 1. Strip `<final_answer>...</final_answer>` blocks into Analysis (auto-droppable).
+        let mut rest = normalized.as_str();
+        while let Some(start) = rest.find("<final_answer>") {
+            without_xml.push_str(&rest[..start]);
+            let after_open = &rest[start + "<final_answer>".len()..];
+            if let Some(end) = after_open.find("</final_answer>") {
+                let inner = after_open[..end].trim();
+                if !inner.is_empty() {
+                    envelopes.push(OrcaEnvelope {
+                        role: OrcaRole::Assistant,
+                        channel: OrcaChannel::Analysis,
+                        recipient: OrcaRecipient::Helm,
+                        content_type: Some("xml/final_answer".into()),
+                        droppable_after_final: true,
+                        payload: inner.to_string(),
+                    });
+                }
+                rest = &after_open[end + "</final_answer>".len()..];
+            } else {
+                let inner = after_open.trim();
+                if !inner.is_empty() {
+                    envelopes.push(OrcaEnvelope {
+                        role: OrcaRole::Assistant,
+                        channel: OrcaChannel::Analysis,
+                        recipient: OrcaRecipient::Helm,
+                        content_type: Some("xml/final_answer".into()),
+                        droppable_after_final: true,
+                        payload: inner.to_string(),
+                    });
+                }
+                rest = "";
+                break;
+            }
+        }
+        without_xml.push_str(rest);
+        let without_xml = without_xml.replace("</final_answer>", "");
+
+        // 2. Extract fenced `orca-card` / `json` capsules; keep clean non-capsule prose.
+        let mut final_buf = String::with_capacity(without_xml.len());
+        let mut capsule: Option<WorkerCardCapsule> = None;
+        let mut cursor = without_xml.as_str();
+
+        while let Some(open_idx) = cursor.find("```") {
+            let before = &cursor[..open_idx];
+            final_buf.push_str(before);
+            let after_open = &cursor[open_idx + 3..];
+            let Some(nl_idx) = after_open.find('\n') else {
+                // Unclosed fence header — stop gracefully (lenient fallback).
+                break;
+            };
+            let lang = after_open[..nl_idx].trim();
+            let body_start = &after_open[nl_idx + 1..];
+            let Some(close_idx) = body_start.find("```") else {
+                // Unclosed fence body — drop truncated fence payload without erroring.
+                cursor = "";
+                break;
+            };
+            let body = body_start[..close_idx].trim();
+            let is_card_lang =
+                lang.eq_ignore_ascii_case("orca-card") || lang.eq_ignore_ascii_case("json");
+            let mut consumed_capsule = false;
+            if is_card_lang {
+                if let Ok(parsed) = serde_json::from_str::<WorkerCardCapsule>(body) {
+                    if !matches!(parsed, WorkerCardCapsule::Watchdog { .. }) {
+                        let capped = parsed.sanitize_word_caps();
+                        let recipient = if matches!(capped, WorkerCardCapsule::OutboxAction { .. })
+                        {
+                            OrcaRecipient::Outbox
+                        } else {
+                            OrcaRecipient::Human
+                        };
+                        if let Ok(json_str) = serde_json::to_string(&capped) {
+                            envelopes.push(OrcaEnvelope {
+                                role: OrcaRole::Assistant,
+                                channel: OrcaChannel::Final,
+                                recipient,
+                                content_type: Some("orca-card+json".into()),
+                                droppable_after_final: false,
+                                payload: json_str,
+                            });
+                        }
+                        capsule = Some(capped);
+                        consumed_capsule = true;
+                    } else {
+                        // Host-only watchdog emitted by a worker is rejected cleanly.
+                        consumed_capsule = true;
+                    }
+                }
+            }
+            if !consumed_capsule {
+                final_buf.push_str(&cursor[open_idx..open_idx + 3 + nl_idx + 1 + close_idx + 3]);
+            }
+            cursor = &body_start[close_idx + 3..];
+        }
+        final_buf.push_str(cursor);
+
+        let final_text = final_buf.trim().to_string();
+        let used_lenient_fallback = capsule.is_none();
+
+        if used_lenient_fallback && !final_text.is_empty() {
+            envelopes.push(OrcaEnvelope {
+                role: OrcaRole::Assistant,
+                channel: OrcaChannel::Final,
+                recipient: OrcaRecipient::Human,
+                content_type: None,
+                droppable_after_final: false,
+                payload: final_text.clone(),
+            });
+        }
+
+        ParsedCardStream {
+            envelopes,
+            final_text,
+            capsule,
+            used_lenient_fallback,
+        }
+    }
+}
+
+/// Convenience helper extracting the last valid worker `WorkerCardCapsule` via
+/// the canonical `StreamableCardParser`.
+pub fn extract_worker_capsule(raw_text: &str) -> Option<WorkerCardCapsule> {
+    let mut parser = StreamableCardParser::new();
+    parser.push_delta(raw_text);
+    parser.finish().capsule
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -548,5 +757,128 @@ mod tests {
             pin.format_for_revision(),
             "[Pin @ desktop (42%, 18%): \"Badge overlaps 'title'\"]"
         );
+    }
+
+    #[test]
+    fn renders_compact_ts_capsule_and_tool_namespaces() {
+        let ts = render_capsule_ts_contract();
+        assert!(ts.contains("namespace orca_card"));
+        assert!(ts.contains("\"merge_lite\""));
+        assert!(ts.contains("\"decision_fork\""));
+        assert!(ts.contains("\"benchmark_perf\""));
+        assert!(ts.contains("\"visual_ui\""));
+        assert!(ts.contains("\"outbox_action\""));
+        assert!(ts.contains("risk: Risk"));
+        assert!(ts.len() < 1200, "TS contract should stay compact, got {} bytes", ts.len());
+
+        let tools = render_tool_ts_namespace(
+            "orca_work",
+            &[(
+                "dispatch",
+                "{ goal: string; mode?: \"direct\" | \"campaign_pilot\" }",
+                "Dispatch isolated worktree task",
+            )],
+        );
+        assert!(tools.contains("namespace orca_work"));
+        assert!(tools.contains("// Dispatch isolated worktree task"));
+        assert!(tools.contains("type dispatch = (_:"));
+    }
+
+    #[test]
+    fn streamable_card_parser_matches_shared_golden_fixtures() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../fixtures/harmony_codec_golden.jsonl");
+        let raw = std::fs::read_to_string(&path).expect("golden fixture must exist");
+        let mut count = 0usize;
+
+        for line in raw.lines().map(str::trim).filter(|l| !l.is_empty()) {
+            let fx: serde_json::Value = serde_json::from_str(line).unwrap();
+            let id = fx["id"].as_str().unwrap();
+            let mut parser = StreamableCardParser::new();
+            for chunk in fx["chunks"].as_array().unwrap() {
+                parser.push_delta(chunk.as_str().unwrap());
+            }
+            let parsed = parser.finish();
+
+            let expected_kind = fx["expected_kind"].as_str();
+            assert_eq!(
+                parsed.capsule.as_ref().map(|c| c.kind_str()),
+                expected_kind,
+                "fixture {id}: kind mismatch"
+            );
+            assert_eq!(
+                parsed.used_lenient_fallback,
+                fx["expected_lenient_fallback"].as_bool().unwrap(),
+                "fixture {id}: lenient fallback mismatch"
+            );
+
+            let analysis_count = parsed
+                .envelopes
+                .iter()
+                .filter(|e| e.channel == crate::OrcaChannel::Analysis)
+                .count();
+            assert_eq!(
+                analysis_count,
+                fx["expected_analysis_count"].as_u64().unwrap() as usize,
+                "fixture {id}: analysis count mismatch"
+            );
+
+            let final_env = parsed
+                .envelopes
+                .iter()
+                .rev()
+                .find(|e| e.channel == crate::OrcaChannel::Final)
+                .expect("every fixture should emit a Final envelope");
+            assert_eq!(
+                final_env.recipient.as_str(),
+                fx["expected_recipient"].as_str().unwrap(),
+                "fixture {id}: recipient mismatch"
+            );
+            assert_eq!(
+                final_env.content_type.as_deref(),
+                fx["expected_content_type"].as_str(),
+                "fixture {id}: content_type mismatch"
+            );
+
+            if let Some(needle) = fx.get("expected_final_contains").and_then(|v| v.as_str()) {
+                assert!(
+                    parsed.final_text.contains(needle),
+                    "fixture {id}: expected final_text to contain {needle:?}, got {:?}",
+                    parsed.final_text
+                );
+            }
+            if let Some(exp_words) = fx.get("expected_impact_words").and_then(|v| v.as_u64()) {
+                match &parsed.capsule {
+                    Some(WorkerCardCapsule::MergeLite { impact, .. }) => {
+                        assert_eq!(impact.split_whitespace().count(), exp_words as usize);
+                    }
+                    other => panic!("fixture {id}: expected MergeLite, got {other:?}"),
+                }
+            }
+            if let Some(exp_words) = fx.get("expected_after_merge_words").and_then(|v| v.as_u64()) {
+                match &parsed.capsule {
+                    Some(WorkerCardCapsule::MergeLite { after_merge, .. }) => {
+                        assert_eq!(
+                            after_merge.as_deref().unwrap().split_whitespace().count(),
+                            exp_words as usize
+                        );
+                    }
+                    other => panic!("fixture {id}: expected MergeLite, got {other:?}"),
+                }
+            }
+            if let Some(exp_opts) = fx.get("expected_options_count").and_then(|v| v.as_u64()) {
+                match &parsed.capsule {
+                    Some(WorkerCardCapsule::DecisionFork { options, .. }) => {
+                        assert_eq!(options.len(), exp_opts as usize);
+                        if let Some(risk) = fx.get("expected_first_risk").and_then(|v| v.as_str()) {
+                            assert_eq!(options[0].risk, risk);
+                        }
+                    }
+                    other => panic!("fixture {id}: expected DecisionFork, got {other:?}"),
+                }
+            }
+            count += 1;
+        }
+        assert_eq!(count, 6, "expected 6 shared golden fixtures");
     }
 }

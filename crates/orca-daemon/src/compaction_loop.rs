@@ -63,6 +63,7 @@ pub async fn run_compaction_tick(state: &Arc<DaemonState>, now_ms: i64) {
 
         emit_compaction_state(state, &session_id, rec.context_epoch, "running", None);
 
+        let _ = state.core_db.drop_analysis_before_final(&session_id);
         let maybe_acp = state.active_sessions.lock().await.get(&session_id).cloned();
         let preserve_instr =
             crate::working_state::build_compaction_preserve_instructions(state, &session_id);

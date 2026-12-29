@@ -3830,9 +3830,9 @@ async fn handle_v2_helm_dispatch_live(
                 &bg_prompt,
                 now,
             ) {
-                format!("{bg_prompt}{suffix}{}", crate::card_synthesis::SUMMARY_CONTRACT_FOOTER)
+                format!("{bg_prompt}{suffix}{}", crate::card_synthesis::summary_contract_footer())
             } else {
-                format!("{bg_prompt}{}", crate::card_synthesis::SUMMARY_CONTRACT_FOOTER)
+                format!("{bg_prompt}{}", crate::card_synthesis::summary_contract_footer())
             }
         };
         let prompt_res = acp.prompt_with_images(&wire_prompt, &images).await;
@@ -3843,6 +3843,7 @@ async fn handle_v2_helm_dispatch_live(
         }
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
         let _ = bg_state.core_db.compact_session_deltas(&bg_session_id);
+        let _ = bg_state.core_db.drop_analysis_before_final(&bg_session_id);
 
         let events = bg_state
             .core_db
@@ -4554,7 +4555,7 @@ fn spawn_card_followup_turn(
             None,
         );
         let guard = crate::native_sync::begin_acp_turn(&session_id, native_id_opt);
-        let wire = format!("{prompt_body}{}", crate::card_synthesis::SUMMARY_CONTRACT_FOOTER);
+        let wire = format!("{prompt_body}{}", crate::card_synthesis::summary_contract_footer());
         let prompt_res = acp.prompt_with_images(&wire, &[]).await;
         drop(guard);
 
@@ -4565,6 +4566,7 @@ fn spawn_card_followup_turn(
 
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
         let _ = state.core_db.compact_session_deltas(&session_id);
+        let _ = state.core_db.drop_analysis_before_final(&session_id);
 
         if !mark_obligations_done.is_empty() {
             if let Ok(Some(card)) = state.v2.store.get_card(&card_id) {

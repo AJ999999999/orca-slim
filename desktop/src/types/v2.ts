@@ -498,3 +498,28 @@ export interface FlowCard {
   thread: FlowCardThreadEntry[]
   hydrated: FlowCardHydrated
 }
+
+// ============================================================================
+// Phase 5 Harmony-Inspired Protocol Envelopes (mirrors orca-protocol/envelope.rs)
+// ============================================================================
+
+export type OrcaRole =
+  | 'system'
+  | 'developer'
+  | 'user'
+  | 'assistant'
+  | 'tool'
+  | 'untrusted_external'
+
+export type OrcaChannel = 'analysis' | 'commentary' | 'final'
+
+export type OrcaRecipient = 'human' | 'helm' | 'critic' | 'outbox' | 'memory'
+
+export interface OrcaEnvelope {
+  role: OrcaRole
+  channel: OrcaChannel
+  recipient: OrcaRecipient
+  content_type?: string
+  droppable_after_final: boolean
+  payload: string
+}

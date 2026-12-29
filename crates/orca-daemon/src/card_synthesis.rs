@@ -91,6 +91,15 @@ pub struct SynthesizedCard {
 
 pub const SUMMARY_CONTRACT_FOOTER: &str = "\n\n---\nWhen finished, end your final response concisely with:\n- Why: <one sentence rationale>\n- Changed: <comma-separated file paths, or 'none'>\n- Proof: <exact verification command(s) + result>\n- Unproven: <gaps not checked, or 'none'>\n- Silent decisions: <assumptions made, or 'none'>\n- Needs you: <manual steps or numbered decision options with (default), or 'none'>\nOptionally append a compact ```orca-card JSON micro-capsule matching merge_lite | decision_fork | benchmark_perf | visual_ui | outbox_action.";
 
+/// Harmony-style canonical footer embedding the compact TypeScript `namespace orca_card` contract
+/// from `orca-protocol` (~140 tokens vs. verbose JSON Schema).
+pub fn summary_contract_footer() -> String {
+    format!(
+        "\n\n---\nWhen finished, end with a concise summary and one fenced ```orca-card JSON capsule matching:\n```ts\n{}\n```",
+        orca_protocol::render_capsule_ts_contract()
+    )
+}
+
 const MAX_RAW_LOG_BYTES: usize = 24_576;
 const MAX_FINAL_REPORT_BYTES: usize = 8_192;
 
@@ -1106,6 +1115,10 @@ pub fn synthesize_card_from_run(
     };
 
     for ev in events {
+        // Harmony 3-channel guard: internal reasoning never enters synthesized Flow Cards.
+        if ev.channel == orca_protocol::OrcaChannel::Analysis {
+            continue;
+        }
         match ev.event_type.as_str() {
             "user.prompt" => {
                 flush_seg(&mut current_seg, &mut segments, &mut seen_seg_keys);
@@ -1440,12 +1453,17 @@ mod tests {
     use serde_json::json;
 
     fn ev(seq: i64, et: &str, payload: serde_json::Value, ts: i64) -> JournalEventRecord {
+        let (channel, recipient, droppable_after_final) =
+            orca_protocol::classify_journal_event(et, &payload);
         JournalEventRecord {
             seq,
             session_id: "s1".into(),
             epoch: 1,
             turn_id: None,
             event_type: et.into(),
+            channel,
+            recipient,
+            droppable_after_final,
             payload,
             created_at: ts,
         }

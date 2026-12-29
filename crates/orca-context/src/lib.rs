@@ -27,9 +27,10 @@ pub use distiller::{distill_episode, DistilledInsight};
 pub use env_sealer::{build_sealed_child_env, seal_shared_tool_env, ChildEnvRole, SealedEnvRequest};
 pub use handoff::{clean_terminal_transcript, StructuredHandoffPacket};
 pub use prompt_ir::{
-    add_trusted_kernel_block, build_immutable_kernel, compile_prompt_ir, fence_quoted_text,
-    is_quota_error, next_fallback_model, sanitize_inline_untrusted, CacheTier, PromptBlock,
-    TrustLevel, MAX_TRUSTED_KERNEL_BLOCK_BYTES,
+    add_trusted_kernel_block, build_capsule_contract_block, build_immutable_kernel,
+    compile_envelope_to_block, compile_prompt_ir, fence_quoted_text, is_quota_error,
+    next_fallback_model, sanitize_inline_untrusted, CacheTier, PromptBlock, TrustLevel,
+    MAX_TRUSTED_KERNEL_BLOCK_BYTES,
 };
 pub use skills::{
     discover_skills, discover_skills_with_personal, load_skill_index, parse_skill_frontmatter,

@@ -1077,6 +1077,10 @@ fn harvest_orca_only_sessions(
             if ev.seq > max_seq {
                 max_seq = ev.seq;
             }
+            // Harmony auto_drop_analysis: keep Analysis out of AI Vault FTS5 indexing.
+            if ev.channel == orca_protocol::OrcaChannel::Analysis {
+                continue;
+            }
             if ev.event_type == "user.prompt" {
                 flush_assistant(&mut assistant_buf, assistant_ts, &mut messages);
                 if let Some(txt) = ev.payload.get("text").and_then(Value::as_str) {

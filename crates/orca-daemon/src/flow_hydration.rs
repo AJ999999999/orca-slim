@@ -71,45 +71,9 @@ fn truncate_words(s: &str, max_words: usize) -> String {
     }
 }
 
-fn extract_fenced_blocks(text: &str) -> Vec<(&str, &str)> {
-    let mut blocks = Vec::new();
-    let mut rest = text;
-    while let Some(open_idx) = rest.find("```") {
-        let after_open = &rest[open_idx + 3..];
-        let Some(nl_idx) = after_open.find('\n') else {
-            break;
-        };
-        let lang = after_open[..nl_idx].trim();
-        let body_start = &after_open[nl_idx + 1..];
-        let Some(close_idx) = body_start.find("```") else {
-            break;
-        };
-        let body = body_start[..close_idx].trim();
-        blocks.push((lang, body));
-        rest = &body_start[close_idx + 3..];
-    }
-    blocks
-}
-
-/// Extracts the last valid structured `WorkerCardCapsule` from a fenced ` ```orca-card ` or
-/// ` ```json ` block. Host-only `watchdog` capsules emitted by workers are rejected.
-pub fn extract_worker_capsule(raw_text: &str) -> Option<WorkerCardCapsule> {
-    let blocks = extract_fenced_blocks(raw_text);
-    let mut best: Option<WorkerCardCapsule> = None;
-    for (lang, body) in blocks {
-        if !lang.eq_ignore_ascii_case("orca-card") && !lang.eq_ignore_ascii_case("json") {
-            continue;
-        }
-        let Ok(parsed) = serde_json::from_str::<WorkerCardCapsule>(body) else {
-            continue;
-        };
-        if matches!(parsed, WorkerCardCapsule::Watchdog { .. }) {
-            continue;
-        }
-        best = Some(parsed.sanitize_word_caps());
-    }
-    best
-}
+/// Canonical capsule extraction delegated to `orca_protocol::StreamableCardParser`
+/// (single Rust codec; rejects host-only `watchdog` capsules emitted by workers).
+pub use orca_protocol::extract_worker_capsule;
 
 /// Deterministic fallback converting `SynthesizedCard` into a strict word-capped capsule
 /// within `PROSE_RESCUE_MAX_TOKENS` (~180 words) when a worker omitted a JSON capsule.
