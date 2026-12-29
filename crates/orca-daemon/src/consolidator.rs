@@ -161,6 +161,30 @@ pub fn consolidate_all_signals(
     )
 }
 
+fn looks_repo_confined(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    const PATH_MARKERS: &[&str] = &[
+        "src/",
+        "crates/",
+        "desktop/",
+        "bots/",
+        "skills/",
+        "./",
+        "\\",
+        ".cs",
+        ".razor",
+        ".vue",
+        ".tsx",
+        ".ts",
+        ".rs",
+        ".py",
+        ".toml",
+        ".yaml",
+        ".json",
+    ];
+    PATH_MARKERS.iter().any(|m| lower.contains(m))
+}
+
 pub fn consolidate_harvested_signals(
     core_db: &CoreDb,
     index_db: &IndexDb,
@@ -197,6 +221,11 @@ pub fn consolidate_harvested_signals(
         let distinct_sessions: HashSet<&str> = items
             .iter()
             .map(|s| s.source_session_id.as_str())
+            .collect();
+        let distinct_projects: HashSet<&str> = items
+            .iter()
+            .map(|s| s.project_id.trim())
+            .filter(|p| !p.is_empty())
             .collect();
         let seen_sessions = distinct_sessions.len();
         let latest_ts = items.iter().map(|s| s.created_at).max().unwrap_or(now_ms);
@@ -344,8 +373,14 @@ failure_boundary: Verify every artifact path on disk before claiming completion;
             continue;
         }
 
-        // Determine scope, kind, authority, and initial status
-        let is_soul_candidate = first.kind == "correction" && seen_sessions >= 2;
+        // 3-Question Layer Placement Gate: only multi-repo, non-path-confined corrections
+        // qualify for the 12-rule global `<!-- orca-soul -->` block.
+        let has_multi_project = distinct_projects.len() >= 2;
+        let confined_to_repo_path = items.iter().all(|s| looks_repo_confined(&s.quote));
+        let is_soul_candidate = first.kind == "correction"
+            && seen_sessions >= 2
+            && has_multi_project
+            && !confined_to_repo_path;
         let (scope, scope_id, kind, authority_level, default_status, expires_at) =
             match first.kind.as_str() {
                 "fail_fix" => {
@@ -729,5 +764,112 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(skill.status, "candidate");
+    }
+
+    #[test]
+    fn single_repo_or_path_confined_correction_never_promotes_to_global_soul() {
+        let dir = tempdir().unwrap();
+        let core_db = CoreDb::open_in_memory().unwrap();
+        let index_db = IndexDb::open_in_memory().unwrap();
+        let self_writes = SelfWriteRegistry::new();
+        crate::ledger::ensure_ledger_bootstrapped(dir.path()).unwrap();
+
+        let signals = vec![
+            // Same project across 2 sessions -> stays app-scoped
+            HarvestedSignalRecord {
+                id: "p1".into(),
+                source_session_id: "sess-a".into(),
+                project_id: "orca-slim".into(),
+                kind: "correction".into(),
+                summary: "User steering".into(),
+                quote: "always keep responses short and crisp".into(),
+                evidence_ref: "ev:1".into(),
+                metadata_json: "{}".into(),
+                consolidated_at: None,
+                created_at: 10,
+            },
+            HarvestedSignalRecord {
+                id: "p2".into(),
+                source_session_id: "sess-b".into(),
+                project_id: "orca-slim".into(),
+                kind: "correction".into(),
+                summary: "User steering".into(),
+                quote: "always keep responses short and crisp".into(),
+                evidence_ref: "ev:2".into(),
+                metadata_json: "{}".into(),
+                consolidated_at: None,
+                created_at: 11,
+            },
+            // Multi-project but path-confined -> stays app-scoped
+            HarvestedSignalRecord {
+                id: "p3".into(),
+                source_session_id: "sess-c".into(),
+                project_id: "orca-slim".into(),
+                kind: "correction".into(),
+                summary: "User steering".into(),
+                quote: "check crates/orca-daemon/src/foo.rs before editing".into(),
+                evidence_ref: "ev:3".into(),
+                metadata_json: "{}".into(),
+                consolidated_at: None,
+                created_at: 12,
+            },
+            HarvestedSignalRecord {
+                id: "p4".into(),
+                source_session_id: "sess-d".into(),
+                project_id: "portal-web".into(),
+                kind: "correction".into(),
+                summary: "User steering".into(),
+                quote: "check crates/orca-daemon/src/foo.rs before editing".into(),
+                evidence_ref: "ev:4".into(),
+                metadata_json: "{}".into(),
+                consolidated_at: None,
+                created_at: 13,
+            },
+            // Multi-project general steering phrase -> qualifies for global Soul
+            HarvestedSignalRecord {
+                id: "p5".into(),
+                source_session_id: "sess-e".into(),
+                project_id: "orca-slim".into(),
+                kind: "correction".into(),
+                summary: "User steering".into(),
+                quote: "never summarize diffs without naming unproven gaps".into(),
+                evidence_ref: "ev:5".into(),
+                metadata_json: "{}".into(),
+                consolidated_at: None,
+                created_at: 14,
+            },
+            HarvestedSignalRecord {
+                id: "p6".into(),
+                source_session_id: "sess-f".into(),
+                project_id: "portal-web".into(),
+                kind: "correction".into(),
+                summary: "User steering".into(),
+                quote: "never summarize diffs without naming unproven gaps".into(),
+                evidence_ref: "ev:6".into(),
+                metadata_json: "{}".into(),
+                consolidated_at: None,
+                created_at: 15,
+            },
+        ];
+        index_db.insert_harvested_signals_batch(&signals).unwrap();
+
+        let rep = consolidate_harvested_signals(
+            &core_db,
+            &index_db,
+            dir.path(),
+            &self_writes,
+            None,
+            2_000,
+        );
+        assert_eq!(rep.soul_candidates_staged, 1);
+
+        let all = core_db.list_knowledge_entries(None, None, None, 20).unwrap();
+        let global_entries: Vec<_> = all.iter().filter(|e| e.scope == "global").collect();
+        assert_eq!(global_entries.len(), 1);
+        assert!(global_entries[0].title.contains("unproven gaps"));
+        assert!(all
+            .iter()
+            .filter(|e| e.title.contains("responses short") || e.title.contains("foo.rs"))
+            .all(|e| e.scope == "app"));
     }
 }
