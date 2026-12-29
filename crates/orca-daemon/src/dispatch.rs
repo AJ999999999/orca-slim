@@ -2535,7 +2535,13 @@ async fn dispatch_inner(
             }
             let config = state.v2.routing.lock().await.clone();
             let catalog = state.v2.live_catalog.lock().await.clone();
-            let config_path = state.v2.config_root.join("orca-daemon.toml");
+            let data_cfg_path = state.v2.store.data_dir().join("orca-daemon.toml");
+            let repo_cfg_path = state.v2.config_root.join("orca-daemon.toml");
+            let config_path = if data_cfg_path.is_file() || !repo_cfg_path.is_file() {
+                data_cfg_path
+            } else {
+                repo_cfg_path
+            };
             Ok(json!({
                 "config": config,
                 "catalog": catalog,
@@ -2580,8 +2586,15 @@ async fn dispatch_inner(
                     }
                 }
             }
-            let config_path = state.v2.config_root.join("orca-daemon.toml");
+            let config_path = state.v2.store.data_dir().join("orca-daemon.toml");
+            if let Some(parent) = config_path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
             next_cfg.save_to_path(&config_path).map_err(internal)?;
+            let repo_cfg_path = state.v2.config_root.join("orca-daemon.toml");
+            if repo_cfg_path != config_path && repo_cfg_path.is_file() {
+                let _ = next_cfg.save_to_path(&repo_cfg_path);
+            }
             *state.v2.routing.lock().await = next_cfg.clone();
 
             // Immediately recompute live catalog from cached/live models so Ask Helm updates at once.

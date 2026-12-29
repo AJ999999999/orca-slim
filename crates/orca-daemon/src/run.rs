@@ -36,9 +36,12 @@ impl Difficulty {
 #[serde(rename_all = "snake_case")]
 pub enum ModelFamily {
     Anthropic,
+    #[serde(rename = "openai")]
     OpenAi,
     Google,
+    #[serde(rename = "deepseek")]
     DeepSeek,
+    #[serde(rename = "minimax")]
     MiniMax,
     Kimi,
     Hunyuan,
@@ -62,10 +65,10 @@ impl ModelFamily {
     pub fn from_str_lossy(s: &str) -> Self {
         match s.trim().to_ascii_lowercase().as_str() {
             "anthropic" | "claude" => Self::Anthropic,
-            "openai" | "gpt" | "codex" => Self::OpenAi,
+            "openai" | "open_ai" | "gpt" | "codex" => Self::OpenAi,
             "google" | "gemini" => Self::Google,
-            "deepseek" => Self::DeepSeek,
-            "minimax" => Self::MiniMax,
+            "deepseek" | "deep_seek" => Self::DeepSeek,
+            "minimax" | "mini_max" => Self::MiniMax,
             "kimi" => Self::Kimi,
             "hunyuan" | "hy" => Self::Hunyuan,
             _ => Self::Local,
@@ -1776,5 +1779,30 @@ mod tests {
         assert_eq!(reloaded.medium_model, "deepseek:latest");
         assert_eq!(reloaded.medium_reviewer, "minimax:latest");
         assert_eq!(reloaded.max_concurrent_worktrees, 6);
+    }
+
+    #[test]
+    fn model_family_serde_matches_as_str_and_accepts_legacy_underscores() {
+        assert_eq!(serde_json::to_string(&ModelFamily::DeepSeek).unwrap(), "\"deepseek\"");
+        assert_eq!(serde_json::to_string(&ModelFamily::MiniMax).unwrap(), "\"minimax\"");
+        assert_eq!(serde_json::to_string(&ModelFamily::OpenAi).unwrap(), "\"openai\"");
+
+        assert_eq!(ModelFamily::from_str_lossy("deepseek"), ModelFamily::DeepSeek);
+        assert_eq!(ModelFamily::from_str_lossy("deep_seek"), ModelFamily::DeepSeek);
+        assert_eq!(ModelFamily::from_str_lossy("minimax"), ModelFamily::MiniMax);
+        assert_eq!(ModelFamily::from_str_lossy("mini_max"), ModelFamily::MiniMax);
+        assert_eq!(ModelFamily::from_str_lossy("openai"), ModelFamily::OpenAi);
+        assert_eq!(ModelFamily::from_str_lossy("open_ai"), ModelFamily::OpenAi);
+
+        let models = vec![
+            ("magpie/workbuddy-ai/minimax-m4".to_string(), "MiniMax M4".to_string()),
+            ("magpie/workbuddy-ai/deepseek-v4.1-flash".to_string(), "DeepSeek V4.1 Flash".to_string()),
+        ];
+        let mut cfg = RoutingConfig::default();
+        cfg.medium_model = "deepseek:latest".into();
+        cfg.medium_reviewer = "minimax:latest".into();
+        let cat = resolve_live_catalog(&cfg, &models, "copilot");
+        assert_eq!(cat.routes["medium"].executor_family, ModelFamily::DeepSeek);
+        assert_eq!(cat.routes["medium"].reviewer_family, ModelFamily::MiniMax);
     }
 }

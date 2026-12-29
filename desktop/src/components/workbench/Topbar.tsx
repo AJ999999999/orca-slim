@@ -42,8 +42,6 @@ export function Topbar() {
   const toggleBuildInspector = useLayoutStore((s) => s.toggleBuildInspector)
   const toggleTerminalDock = useLayoutStore((s) => s.toggleTerminalDock)
   const toggleDagDrawer = useLayoutStore((s) => s.toggleDagDrawer)
-  const stageRibbonOpen = useLayoutStore((s) => s.stageRibbonOpen)
-  const toggleStageRibbon = useLayoutStore((s) => s.toggleStageRibbon)
   const openSettings = useLayoutStore((s) => s.openSettings)
 
   const cards = useV2Store((s) => s.cards)
@@ -147,15 +145,6 @@ export function Topbar() {
         </div>
 
         <div className="lg-glass-capsule">
-          <button
-            type="button"
-            className={`lg-switch-btn ${stageRibbonOpen ? 'active' : ''}`}
-            onClick={toggleStageRibbon}
-            title={`Switch Stage Ribbon (${modKey}Tab)`}
-            data-testid="topbar-stage-ribbon-btn"
-          >
-            <span className="topbar-status-label">Stages</span>
-          </button>
           <button
             type="button"
             className={`lg-switch-btn ${dagDrawerOpen ? 'active' : ''}`}

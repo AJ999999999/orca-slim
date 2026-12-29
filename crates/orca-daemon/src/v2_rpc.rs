@@ -31,7 +31,13 @@ pub struct V2Runtime {
 impl V2Runtime {
     pub fn init(data_dir: &Path, config_root: &Path, ledger_dir: &Path) -> Result<Self> {
         let store = V2Store::open(data_dir)?;
-        let routing = RoutingConfig::load_from_path(&config_root.join("orca-daemon.toml"));
+        let data_cfg_path = data_dir.join("orca-daemon.toml");
+        let cfg_path = if data_cfg_path.is_file() {
+            data_cfg_path
+        } else {
+            config_root.join("orca-daemon.toml")
+        };
+        let routing = RoutingConfig::load_from_path(&cfg_path);
         let bots = BotRegistry::load_from_dir(&config_root.join("bots"));
         let dag = DagScheduler::new(routing.max_concurrent_worktrees, vec![])?;
         let clerk = ClerkQueue::new(

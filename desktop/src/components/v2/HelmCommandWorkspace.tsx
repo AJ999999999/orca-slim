@@ -72,6 +72,7 @@ export function HelmCommandWorkspace() {
   const openSessionInLiveChat = useV2Store((s) => s.openSessionInLiveChat)
   const modelCatalog = useV2Store((s) => s.modelCatalog)
   const dispatchDifficulty = useV2Store((s) => s.dispatchDifficulty)
+  const setDispatchDifficulty = useV2Store((s) => s.setDispatchDifficulty)
 
   const projects = useWorkspaceStore((s) => s.projects)
   const activeProjectId = useWorkspaceStore((s) => s.activeProjectId)
@@ -653,6 +654,32 @@ export function HelmCommandWorkspace() {
                     >
                       Campaign
                     </button>
+                  </div>
+                  <div
+                    className="fd-mode-group"
+                    role="tablist"
+                    aria-label="Difficulty tier"
+                    data-testid="helm-difficulty-switch"
+                  >
+                    {(
+                      [
+                        ['easy', 'Easy', 'Easy tier — fast model & low reasoning effort'],
+                        ['medium', 'Med', 'Medium tier — balanced model & medium effort'],
+                        ['difficult', 'Hard', 'Difficult tier — flagship model & high reasoning effort'],
+                      ] as const
+                    ).map(([tier, label, title]) => (
+                      <button
+                        key={tier}
+                        type="button"
+                        role="tab"
+                        aria-selected={dispatchDifficulty === tier}
+                        className={`fd-mode-btn ${dispatchDifficulty === tier ? 'active' : ''}`}
+                        title={title}
+                        onClick={() => setDispatchDifficulty(tier)}
+                      >
+                        {label}
+                      </button>
+                    ))}
                   </div>
                   <button
                     type="button"

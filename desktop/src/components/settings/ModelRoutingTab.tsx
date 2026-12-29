@@ -69,9 +69,23 @@ export function ModelRoutingTab() {
     tier: V2Difficulty,
   ) => {
     if (!config) return
+    const normFam = (f: string) => f.trim().toLowerCase().replace(/_/g, '')
     const live = catalog?.routes?.[tier]
-    const curExec = config[execKey].startsWith('auto') && live ? `${live.executor_family}:latest` : config[execKey]
-    const curRev = config[revKey].startsWith('auto') && live ? `${live.reviewer_family}:latest` : config[revKey]
+    const liveExecFam = live ? normFam(live.executor_family) : ''
+    const liveRevFam = live ? normFam(live.reviewer_family) : ''
+    const sameFam = Boolean(live && liveExecFam && liveExecFam === liveRevFam)
+    const curExec =
+      config[execKey].startsWith('auto') && live
+        ? sameFam
+          ? live.executor_id
+          : `${liveExecFam}:latest`
+        : config[execKey]
+    const curRev =
+      config[revKey].startsWith('auto') && live
+        ? sameFam
+          ? live.reviewer_id
+          : `${liveRevFam}:latest`
+        : config[revKey]
     setConfig({
       ...config,
       [execKey]: curRev,
@@ -99,6 +113,9 @@ export function ModelRoutingTab() {
       setConfig(res.config)
       setCatalog(res.catalog)
       setConfigPath(res.config_path)
+      if (res.catalog) {
+        useV2Store.setState({ modelCatalog: res.catalog })
+      }
       await refreshModelCatalog(false)
       setNotice('Saved to orca-daemon.toml and applied live to Ask Helm.')
     } catch (err) {
@@ -134,6 +151,14 @@ export function ModelRoutingTab() {
       <div className="dc-routing-list">
         {TIER_META.map(({ tier, label, execKey, revKey, autoExec }) => {
           const live = catalog?.routes?.[tier]
+          const hasExecOpt =
+            config[execKey] === autoExec ||
+            FAMILY_OPTIONS.some((o) => o.value === config[execKey]) ||
+            concreteModels.some((m) => m.id === config[execKey])
+          const hasRevOpt =
+            config[revKey] === 'auto' ||
+            FAMILY_OPTIONS.some((o) => o.value === config[revKey]) ||
+            concreteModels.some((m) => m.id === config[revKey])
           return (
             <div key={tier} className="dc-routing-card">
               <div className="dc-routing-head">
@@ -163,6 +188,7 @@ export function ModelRoutingTab() {
                     onChange={(e) => updateField(execKey, e.target.value)}
                   >
                     <option value={autoExec}>Auto (tier default)</option>
+                    {!hasExecOpt && <option value={config[execKey]}>{config[execKey]}</option>}
                     {FAMILY_OPTIONS.map((opt) => (
                       <option key={opt.value} value={opt.value}>
                         {opt.label}
@@ -184,6 +210,7 @@ export function ModelRoutingTab() {
                     onChange={(e) => updateField(revKey, e.target.value)}
                   >
                     <option value="auto">Auto (orthogonal family)</option>
+                    {!hasRevOpt && <option value={config[revKey]}>{config[revKey]}</option>}
                     {FAMILY_OPTIONS.map((opt) => (
                       <option key={opt.value} value={opt.value}>
                         {opt.label}
