@@ -53,6 +53,14 @@ export function Topbar() {
 
   const cards = useV2Store((s) => s.cards)
   const needsYouCount = cards.filter((c) => {
+    if (
+      c.status === 'approved' ||
+      c.status === 'rejected' ||
+      c.status === 'archived' ||
+      c.mailbox_folder === 'archive'
+    ) {
+      return false
+    }
     const fcStatus = c.flow_card?.status
     if (fcStatus) return fcStatus === 'needs_you' || fcStatus === 'revising'
     return c.status === 'inbox'

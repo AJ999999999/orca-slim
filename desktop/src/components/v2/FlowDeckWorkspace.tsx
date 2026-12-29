@@ -10,12 +10,21 @@ import { FlowCardRenderer } from './FlowCardRenderer'
 
 type QueueFilter = 'needs_you' | 'put_aside' | 'all' | 'done'
 
+function deriveFlowCardStatus(rec: V2CardRecord): FlowCard['status'] {
+  if (rec.status === 'approved') return 'merged'
+  if (rec.status === 'rejected' || rec.status === 'archived' || rec.mailbox_folder === 'archive') {
+    return 'discarded'
+  }
+  return rec.flow_card?.status ?? 'needs_you'
+}
+
 function toFlowCard(rec: V2CardRecord): FlowCard {
   if (rec.flow_card) {
     // Backfill rich context fields onto cards saved before Phase 6 hydration upgrades.
     const h = rec.flow_card.hydrated
     return {
       ...rec.flow_card,
+      status: deriveFlowCardStatus(rec),
       hydrated: {
         ...h,
         whatChanged: h.whatChanged ?? (rec.story?.what_changed?.length ? rec.story.what_changed : undefined),
@@ -64,7 +73,7 @@ function toFlowCard(rec: V2CardRecord): FlowCard {
     isolatedWorktree: Boolean(rec.isolated_worktree),
     kind: capsule.kind,
     priority: rec.severity === 'red' || rec.severity === 'yellow' ? 'urgent' : 'normal',
-    status: rec.status === 'approved' ? 'merged' : rec.status === 'archived' ? 'discarded' : 'needs_you',
+    status: deriveFlowCardStatus(rec),
     title: rec.title,
     subtitle: rec.summary.header.breadcrumb,
     createdAt: Date.parse(rec.created_at) || Date.now(),
@@ -161,12 +170,7 @@ export function FlowDeckWorkspace() {
     }
   }, [allFlowCards.length])
 
-  const activeCard =
-    filtered.find((c) => c.id === selectedId) ??
-    allFlowCards.find((c) => c.id === selectedId) ??
-    filtered[0] ??
-    allFlowCards[0] ??
-    null
+  const activeCard = filtered.find((c) => c.id === selectedId) ?? filtered[0] ?? null
 
   const runningRuns = runs.filter((r) => r.lifecycle === 'staged')
 

@@ -4744,6 +4744,12 @@ fn execute_isolated_merge_or_conflict(
     Ok((target_branch, commit_sha, files_merged))
 }
 
+fn sync_flow_card_status(payload: &mut Value, status: &str) {
+    if let Some(fc) = payload.get_mut("flow_card").and_then(Value::as_object_mut) {
+        fc.insert("status".into(), json!(status));
+    }
+}
+
 async fn handle_v2_cards_action_live(
     state: &Arc<DaemonState>,
     params: &Value,
@@ -5059,6 +5065,7 @@ async fn handle_v2_cards_action_live(
             if let Some(obj) = payload.as_object_mut() {
                 obj.insert("resolution".into(), resolution.clone());
             }
+            sync_flow_card_status(&mut payload, "merged");
             state
                 .v2
                 .store
@@ -5119,6 +5126,7 @@ async fn handle_v2_cards_action_live(
             if let Some(obj) = payload.as_object_mut() {
                 obj.insert("resolution".into(), resolution.clone());
             }
+            sync_flow_card_status(&mut payload, "discarded");
             state
                 .v2
                 .store
@@ -5231,6 +5239,7 @@ async fn handle_v2_cards_action_live(
             if let Some(obj) = payload.as_object_mut() {
                 obj.insert("resolution".into(), res_obj.clone());
             }
+            sync_flow_card_status(&mut payload, "reverted");
             state
                 .v2
                 .store
@@ -5255,6 +5264,7 @@ async fn handle_v2_cards_action_live(
                     res_obj.insert("reopened_at".into(), json!(now_rfc));
                 }
             }
+            sync_flow_card_status(&mut payload, "needs_you");
             state
                 .v2
                 .store
@@ -5833,6 +5843,7 @@ async fn handle_v2_cards_action_live(
                     );
                 }
             }
+            sync_flow_card_status(&mut payload, "discarded");
             state
                 .v2
                 .store
