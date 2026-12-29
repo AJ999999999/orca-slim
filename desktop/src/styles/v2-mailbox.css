@@ -2046,17 +2046,10 @@
   font-size: var(--text-xs);
 }
 
-.topbar-add-project-btn {
-  flex-shrink: 0;
-}
-
 /* ---------------------------------------------------------------------------
    Responsive Adaptation (Fluent 2 Tablet < 1024px & Compact < 640px)
    --------------------------------------------------------------------------- */
 @media (max-width: 1023px) {
-  .topbar-add-project-label {
-    display: none;
-  }
   .v2-shell-with-sidebar {
     grid-template-columns: 204px minmax(0, 1fr);
   }

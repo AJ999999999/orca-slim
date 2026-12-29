@@ -38,7 +38,7 @@ Layer 1 · Window Shell Base (dark/light frosted backing + top-lit perimeter str
 
 ## 2. Shell & Layout Architecture (v2.2 4-Screen Model)
 
-- **Top Chrome (`38px`):** Orca icon, **Project Switcher pill** (`+ Add Project` inside popover), centered floating glass switcher (`Flow Deck` | `Focus Workbench`), quiet `Copilot 1.0.129` status pill, and Settings icon.
+- **Top Chrome (`38px`):** Orca icon, centered floating glass switcher (`Flow Deck` | `Focus Workbench`), quiet `Copilot 1.0.129` status pill, and Settings icon. **No project switcher or Add Project in the top chrome** — project change and adding a new project live only in the Helm Command composer (target-project chip + `Add Project Folder…`).
 - **No `44px` Left Activity Rail:** Reclaims horizontal width on desktop; replaced on mobile (`<= 639px`) by a safe-area bottom segmented nav (`Flow | Focus | Sessions`).
 - **Flow Deck (Default):** `260px` Priority Queue Rail | `62%` Primary Decision Stage | `38%` Forensic Rail (`gap: 10px`).
 - **Focus Workbench:** `42%` Agent Chat | `58%` Changed Files + Unified Diff Inspector above a docked `30%` Dual-Mode Terminal.

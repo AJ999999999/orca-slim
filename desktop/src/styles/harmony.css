@@ -276,39 +276,6 @@
   background: var(--pill-hover-bg);
 }
 
-.topbar-switcher-wrap {
-  position: relative;
-  display: inline-flex;
-  align-items: center;
-  gap: var(--space-1-5);
-  min-width: 0;
-}
-
-.topbar-context-pill {
-  height: 24px;
-  display: inline-flex;
-  align-items: center;
-  gap: var(--space-1-5);
-  padding: 0 var(--space-2);
-  border-radius: var(--radius-md);
-  border: 1px solid transparent;
-  background: transparent;
-  color: var(--foreground);
-  font-size: var(--text-xs);
-  cursor: pointer;
-  min-width: 0;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  transition: background 100ms ease, border-color 100ms ease;
-}
-
-.topbar-context-pill:hover,
-.topbar-context-pill.active {
-  background: var(--pill-hover-bg);
-  border-color: var(--border);
-}
-
 .topbar-dirty-btn {
   border: none;
   cursor: pointer;
@@ -1063,10 +1030,6 @@
     gap: var(--space-2);
   }
 
-  .topbar-context-pill {
-    max-width: 240px;
-  }
-
   .skeleton-cards {
     grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
   }
@@ -1092,13 +1055,6 @@
   .brand-mark-btn {
     white-space: nowrap;
     flex-shrink: 0;
-  }
-
-  .topbar-context-pill {
-    max-width: 118px;
-    padding-inline: var(--space-1-5);
-    white-space: nowrap;
-    overflow: hidden;
   }
 
   .topbar-right {
