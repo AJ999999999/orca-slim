@@ -90,6 +90,8 @@ export function DiffPanel({ worktreeId }: Props) {
     () => worktrees.find((w) => w.id === worktreeId) ?? null,
     [worktrees, worktreeId],
   )
+  // Folder / task-folder worktrees are plain directories: git RPCs against them always fail.
+  const isNonGitWorktree = activeWorktree != null && activeWorktree.kind !== 'git_worktree'
   const detectedBranchBot: BotId = useMemo(() => {
     const branch = activeWorktree?.branch
     if (branch && branch.startsWith('bot/')) {
@@ -109,10 +111,10 @@ export function DiffPanel({ worktreeId }: Props) {
 
   useEffect(() => {
     setWorktreeId(worktreeId)
-    if (!worktreeId) return
+    if (!worktreeId || isNonGitWorktree) return
     void loadAll(worktreeId)
     return subscribeWorktree(worktreeId)
-  }, [worktreeId, setWorktreeId, loadAll, subscribeWorktree])
+  }, [worktreeId, isNonGitWorktree, setWorktreeId, loadAll, subscribeWorktree])
 
   const parsedFiles = useMemo(() => {
     return parseUnifiedDiff(diff?.raw_unified ?? '')
@@ -172,6 +174,17 @@ export function DiffPanel({ worktreeId }: Props) {
       <div className="diff-panel empty-center">
         <GitCompare size={20} className="muted-icon" />
         <span className="muted-text">Select a worktree to inspect git status and diffs.</span>
+      </div>
+    )
+  }
+
+  if (isNonGitWorktree) {
+    return (
+      <div className="diff-panel empty-center" data-testid="diff-panel-non-git">
+        <GitCompare size={20} className="muted-icon" />
+        <span className="muted-text">
+          This project is a plain folder, not a git repository. There is no status or diff to inspect.
+        </span>
       </div>
     )
   }
