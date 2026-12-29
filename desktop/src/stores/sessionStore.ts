@@ -11,6 +11,9 @@ import {
   type JournalEventRecord,
   type PermissionMode,
   type RewindCheckpointRecord,
+  sessionDelete,
+  sessionGetOrStartProjectMain,
+  sessionSetHidden,
 } from '../rpc'
 import type {
   ChatTurnItem,
@@ -719,6 +722,8 @@ export interface CopilotSessionCatalogItem {
   title: string | null
   auto_name: string | null
   labels: string[]
+  hidden?: boolean
+  is_project_main?: boolean
   project_id: string | null
   project_name: string | null
   worktree_id: string | null
@@ -799,6 +804,17 @@ interface SessionState {
     title?: string | null
     labels?: string[]
   }) => Promise<boolean>
+  setSessionHidden: (params: {
+    sessionId?: string | null
+    nativeSessionId?: string | null
+    hidden: boolean
+  }) => Promise<boolean>
+  deleteSession: (params: {
+    sessionId?: string | null
+    nativeSessionId?: string | null
+    deleteNativeFolder?: boolean
+  }) => Promise<boolean>
+  openProjectMainSession: (projectId: string) => Promise<string | null>
   attachNativeCliSession: (
     projectId: string,
     worktreeId: string,
@@ -914,9 +930,10 @@ export const useSessionStore = create<SessionState>((set, get) => ({
       const sessions = await daemonRpc<AgentSessionRecord[]>('session.list', {
         worktree_id: worktreeId,
       })
+      const visible = sessions.filter((s) => !s.hidden)
       const activeSessionId = sessions.some((s) => s.id === get().activeSessionId)
         ? get().activeSessionId
-        : (sessions[0]?.id ?? null)
+        : (visible.find((s) => s.is_project_main)?.id ?? visible[0]?.id ?? null)
       set({ worktreeId, sessions, activeSessionId, error: null })
       if (activeSessionId) {
         await get().selectSession(activeSessionId)
@@ -1200,6 +1217,150 @@ export const useSessionStore = create<SessionState>((set, get) => ({
     }
   },
 
+  setSessionHidden: async ({ sessionId, nativeSessionId, hidden }) => {
+    try {
+      await sessionSetHidden({
+        session_id: sessionId,
+        native_session_id: nativeSessionId,
+        hidden,
+      })
+      const prevActive = get().activeSessionId
+      let nextActive = prevActive
+      set((s) => {
+        const nextSessions = s.sessions.map((rec) => {
+          const match =
+            (sessionId && rec.id === sessionId) ||
+            (nativeSessionId && rec.native_session_id === nativeSessionId)
+          return match ? { ...rec, hidden } : rec
+        })
+        const nextCatalog = s.allCopilotSessions.map((item) => {
+          const match =
+            (sessionId && item.session_id === sessionId) ||
+            (nativeSessionId && item.native_session_id === nativeSessionId)
+          return match ? { ...item, hidden } : item
+        })
+        if (
+          hidden &&
+          prevActive &&
+          ((sessionId && prevActive === sessionId) ||
+            nextSessions.find((r) => r.id === prevActive)?.hidden)
+        ) {
+          const fallback = nextSessions.find((r) => !r.hidden && r.id !== prevActive)
+          nextActive = fallback?.id ?? null
+        }
+        return {
+          sessions: nextSessions,
+          allCopilotSessions: nextCatalog,
+          activeSessionId: nextActive,
+        }
+      })
+      if (hidden && prevActive && nextActive !== prevActive) {
+        if (nextActive) {
+          await get().selectSession(nextActive)
+        } else {
+          get().detachSubscription()
+          set({
+            turns: [],
+            plan: [],
+            checkpoints: [],
+            usage: null,
+            compaction: DEFAULT_COMPACTION,
+            lastSeq: 0,
+            promptInFlight: false,
+          })
+        }
+      }
+      return true
+    } catch (err) {
+      set({ error: err instanceof Error ? err.message : String(err) })
+      return false
+    }
+  },
+
+  deleteSession: async ({ sessionId, nativeSessionId, deleteNativeFolder = true }) => {
+    set({ error: null })
+    try {
+      if (sessionId && get().activeSessionId === sessionId) {
+        get().detachSubscription()
+      }
+      await sessionDelete({
+        session_id: sessionId,
+        native_session_id: nativeSessionId,
+        delete_native_folder: deleteNativeFolder,
+      })
+      const prevActive = get().activeSessionId
+      const matchesRecord = (rec: AgentSessionRecord) =>
+        Boolean(
+          (sessionId && rec.id === sessionId) ||
+            (nativeSessionId && rec.native_session_id === nativeSessionId),
+        )
+      const matchesCatalog = (item: CopilotSessionCatalogItem) =>
+        Boolean(
+          (sessionId && item.session_id === sessionId) ||
+            (nativeSessionId && item.native_session_id === nativeSessionId),
+        )
+      const removedIds = new Set(get().sessions.filter(matchesRecord).map((r) => r.id))
+      const remaining = get().sessions.filter((r) => !matchesRecord(r))
+      const nextActive =
+        prevActive && (prevActive === sessionId || removedIds.has(prevActive))
+          ? (remaining.find((r) => !r.hidden)?.id ?? remaining[0]?.id ?? null)
+          : prevActive
+      set((s) => {
+        const nextCaps = { ...s.capabilitiesBySession }
+        const nextEffort = { ...s.effortBySession }
+        for (const id of removedIds) {
+          delete nextCaps[id]
+          delete nextEffort[id]
+        }
+        return {
+          sessions: remaining,
+          allCopilotSessions: s.allCopilotSessions.filter((item) => !matchesCatalog(item)),
+          activeSessionId: nextActive,
+          capabilitiesBySession: nextCaps,
+          effortBySession: nextEffort,
+          promptInFlight:
+            prevActive && (prevActive === sessionId || removedIds.has(prevActive))
+              ? false
+              : s.promptInFlight,
+        }
+      })
+      if (nextActive && nextActive !== prevActive) {
+        await get().selectSession(nextActive)
+      } else if (!nextActive) {
+        set({
+          turns: [],
+          plan: [],
+          checkpoints: [],
+          usage: null,
+          compaction: DEFAULT_COMPACTION,
+          lastSeq: 0,
+        })
+      }
+      return true
+    } catch (err) {
+      set({ error: err instanceof Error ? err.message : String(err) })
+      return false
+    }
+  },
+
+  openProjectMainSession: async (projectId) => {
+    set({ busy: true, error: null })
+    try {
+      const res = await sessionGetOrStartProjectMain({ project_id: projectId })
+      const sessions = await daemonRpc<AgentSessionRecord[]>('session.list', {
+        worktree_id: res.worktree_id,
+      })
+      set({ worktreeId: res.worktree_id, sessions })
+      await get().selectSession(res.session_id)
+      return res.session_id
+    } catch (err) {
+      set({ error: err instanceof Error ? err.message : String(err) })
+      return null
+    } finally {
+      set({ busy: false })
+    }
+  },
+
   attachNativeCliSession: async (projectId, worktreeId, nativeSessionId) => {
     set({ busy: true, error: null })
     try {
@@ -1380,9 +1541,19 @@ export const useSessionStore = create<SessionState>((set, get) => ({
         session_id: sessionId,
         delete: deleteRecord,
       })
+      if (!deleteRecord) {
+        await sessionSetHidden({ session_id: sessionId, hidden: true }).catch(() => null)
+      }
       const prevActive = get().activeSessionId
-      const remaining = get().sessions.filter((s) => s.id !== sessionId)
-      const nextActive = prevActive === sessionId ? (remaining[0]?.id ?? null) : prevActive
+      const remaining = deleteRecord
+        ? get().sessions.filter((s) => s.id !== sessionId)
+        : get().sessions.map((s) =>
+            s.id === sessionId ? { ...s, status: 'closed', hidden: true } : s,
+          )
+      const nextActive =
+        prevActive === sessionId
+          ? (remaining.find((s) => !s.hidden)?.id ?? null)
+          : prevActive
       set((s) => {
         const nextCaps = { ...s.capabilitiesBySession }
         const nextEffort = { ...s.effortBySession }

@@ -232,12 +232,16 @@ pub fn copilot_events_file_size(native_session_id: &str) -> Option<u64> {
 /// on `~/.copilot/session-state/.session-operation-locks/<native_session_id>.lock`.
 /// Returns `false` for stale 0-byte leftover lockfiles left behind by exited sessions.
 pub fn is_copilot_cli_session_locked(native_session_id: &str) -> bool {
-    if !is_safe_native_id(native_session_id) {
-        return false;
-    }
     let Some(root) = resolve_copilot_session_state_root() else {
         return false;
     };
+    is_copilot_cli_session_locked_in_root(&root, native_session_id)
+}
+
+fn is_copilot_cli_session_locked_in_root(root: &Path, native_session_id: &str) -> bool {
+    if !is_safe_native_id(native_session_id) {
+        return false;
+    }
     let lock_path = root
         .join(".session-operation-locks")
         .join(format!("{native_session_id}.lock"));
@@ -265,6 +269,88 @@ pub fn is_copilot_cli_session_locked(native_session_id: &str) -> bool {
         let _ = lock_path;
         false
     }
+}
+
+/// Safely deletes `~/.copilot/session-state/<native_session_id>/` from disk.
+/// Refuses unsafe IDs, active CLI locks, symlinks, non-directories, and any path escaping `root`.
+pub fn delete_copilot_session_folder(native_session_id: &str) -> Result<Option<PathBuf>, String> {
+    if !is_safe_native_id(native_session_id) {
+        return Err(format!("Refusing unsafe native_session_id: {native_session_id}"));
+    }
+    let Some(root) = resolve_copilot_session_state_root() else {
+        return Ok(None);
+    };
+    delete_copilot_session_folder_under(&root, native_session_id)
+}
+
+fn delete_copilot_session_folder_under(
+    root: &Path,
+    native_session_id: &str,
+) -> Result<Option<PathBuf>, String> {
+    if !is_safe_native_id(native_session_id) {
+        return Err(format!("Refusing unsafe native_session_id: {native_session_id}"));
+    }
+    if is_copilot_cli_session_locked_in_root(root, native_session_id) {
+        return Err(format!(
+            "Session {native_session_id} is currently locked by an active Copilot CLI process"
+        ));
+    }
+    if !root.exists() {
+        return Ok(None);
+    }
+    let target = root.join(native_session_id);
+    let lock_path = root
+        .join(".session-operation-locks")
+        .join(format!("{native_session_id}.lock"));
+    let evict_cache = || {
+        if let Ok(mut cache) = ws_cache().lock() {
+            cache.retain(|path, entry| {
+                entry.3.native_session_id != native_session_id
+                    && !path.starts_with(&target)
+            });
+        }
+    };
+    let meta = match std::fs::symlink_metadata(&target) {
+        Ok(m) => m,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            let _ = std::fs::remove_file(&lock_path);
+            evict_cache();
+            return Ok(None);
+        }
+        Err(err) => {
+            return Err(format!(
+                "Failed to inspect session folder {}: {err}",
+                target.display()
+            ));
+        }
+    };
+    if meta.file_type().is_symlink() {
+        return Err(format!(
+            "Refusing to delete symlinked session folder: {}",
+            target.display()
+        ));
+    }
+    if !meta.is_dir() {
+        return Err(format!(
+            "Refusing to delete non-directory session path: {}",
+            target.display()
+        ));
+    }
+    let canon_root = std::fs::canonicalize(root)
+        .map_err(|err| format!("Failed to canonicalize session-state root: {err}"))?;
+    let canon_target = std::fs::canonicalize(&target)
+        .map_err(|err| format!("Failed to canonicalize session folder: {err}"))?;
+    if !canon_target.starts_with(&canon_root) || canon_target == canon_root {
+        return Err(format!(
+            "Refusing to delete path outside session-state root: {}",
+            canon_target.display()
+        ));
+    }
+    std::fs::remove_dir_all(&canon_target)
+        .map_err(|err| format!("Failed to delete session folder {}: {err}", canon_target.display()))?;
+    let _ = std::fs::remove_file(&lock_path);
+    evict_cache();
+    Ok(Some(canon_target))
 }
 
 #[derive(Debug, Default)]
@@ -1939,5 +2025,52 @@ name: >-
         assert!(events
             .iter()
             .any(|e| e.payload.get("text").and_then(Value::as_str) == Some("Healed response from Copilot disk log!")));
+    }
+
+    #[test]
+    fn delete_copilot_session_folder_enforces_safety_and_removes_dir() {
+        let dir = tempdir().unwrap();
+        let root = dir.path().join("session-state");
+        std::fs::create_dir_all(&root).unwrap();
+        let locks = root.join(".session-operation-locks");
+        std::fs::create_dir_all(&locks).unwrap();
+
+        let nid = "aaaa1111-bbbb-2222-cccc-333333333333";
+        let sess_dir = root.join(nid);
+        std::fs::create_dir_all(sess_dir.join("files")).unwrap();
+        std::fs::write(sess_dir.join("events.jsonl"), "{}\n").unwrap();
+        let lock_file = locks.join(format!("{nid}.lock"));
+        std::fs::write(&lock_file, "").unwrap();
+
+        // Reject traversal & dotfiles
+        assert!(delete_copilot_session_folder_under(&root, "../escape").is_err());
+        assert!(delete_copilot_session_folder_under(&root, ".session-operation-locks").is_err());
+        assert!(delete_copilot_session_folder_under(&root, "a/b").is_err());
+        assert!(delete_copilot_session_folder_under(&root, "").is_err());
+
+        // Reject non-directory file
+        let file_id = "not-a-dir-id";
+        std::fs::write(root.join(file_id), "x").unwrap();
+        assert!(delete_copilot_session_folder_under(&root, file_id).is_err());
+
+        // Reject symlink when OS allows creating one in tests
+        #[cfg(unix)]
+        {
+            let outside = dir.path().join("outside-target");
+            std::fs::create_dir_all(&outside).unwrap();
+            let link_path = root.join("symlink-id");
+            std::os::unix::fs::symlink(&outside, &link_path).unwrap();
+            assert!(delete_copilot_session_folder_under(&root, "symlink-id").is_err());
+            assert!(outside.exists());
+        }
+
+        // Delete real session folder and stale lockfile
+        let deleted = delete_copilot_session_folder_under(&root, nid).unwrap();
+        assert!(deleted.is_some());
+        assert!(!sess_dir.exists());
+        assert!(!lock_file.exists());
+
+        // Missing folder is idempotent Ok(None)
+        assert_eq!(delete_copilot_session_folder_under(&root, nid).unwrap(), None);
     }
 }

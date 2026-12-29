@@ -2,6 +2,8 @@ import { useEffect, useMemo, useState } from 'react'
 import {
   Check,
   Copy,
+  Eye,
+  EyeOff,
   FolderOpen,
   Loader2,
   MessagesSquare,
@@ -10,6 +12,7 @@ import {
   Search,
   Tag,
   TerminalSquare,
+  Trash2,
   X,
 } from 'lucide-react'
 import { copyToClipboard, daemonRpc, pathBasename, type ProjectRecord } from '../../rpc'
@@ -65,6 +68,7 @@ export function CopilotSessionsCatalog({
 }) {
   const setActiveWorkspace = useLayoutStore((s) => s.setActiveWorkspace)
   const setTerminalDockOpen = useLayoutStore((s) => s.setTerminalDockOpen)
+  const requestConfirm = useLayoutStore((s) => s.requestConfirm)
 
   const activeProjectId = useWorkspaceStore((s) => s.activeProjectId)
   const activeWorktreeId = useWorkspaceStore((s) => s.activeWorktreeId)
@@ -80,10 +84,13 @@ export function CopilotSessionsCatalog({
   const attachNativeCliSession = useSessionStore((s) => s.attachNativeCliSession)
   const openInCli = useSessionStore((s) => s.openInCli)
   const updateSessionMeta = useSessionStore((s) => s.updateSessionMeta)
+  const setSessionHidden = useSessionStore((s) => s.setSessionHidden)
+  const deleteSession = useSessionStore((s) => s.deleteSession)
 
   const [query, setQuery] = useState('')
   const [scope, setScope] = useState<ScopeFilter>('all')
   const [showNoise, setShowNoise] = useState(false)
+  const [showHidden, setShowHidden] = useState(false)
   const [selectedLabel, setSelectedLabel] = useState<string | null>(null)
   const [editingKey, setEditingKey] = useState<string | null>(null)
   const [titleDraft, setTitleDraft] = useState('')
@@ -105,10 +112,12 @@ export function CopilotSessionsCatalog({
     return Array.from(counts.entries()).sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
   }, [allCopilotSessions])
 
-  const { filtered, hiddenNoiseCount } = useMemo(() => {
+  const { filtered, hiddenNoiseCount, hiddenUserCount } = useMemo(() => {
     const q = query.trim().toLowerCase()
     const includeNoise = showNoise || q.length > 0
+    const includeHidden = showHidden || q.length > 0
     let hiddenNoise = 0
+    let hiddenUser = 0
     const kept: CopilotSessionCatalogItem[] = []
     for (const item of allCopilotSessions) {
       if (scope === 'workspace' && activeWorktreeId && item.worktree_id !== activeWorktreeId) {
@@ -121,6 +130,10 @@ export function CopilotSessionsCatalog({
         continue
       }
       if (selectedLabel && !(item.labels ?? []).some((l) => l.toLowerCase() === selectedLabel.toLowerCase())) {
+        continue
+      }
+      if (!includeHidden && item.hidden) {
+        hiddenUser += 1
         continue
       }
       if (!includeNoise && isNoiseCopilotSession(item)) {
@@ -145,8 +158,8 @@ export function CopilotSessionsCatalog({
       }
       kept.push(item)
     }
-    return { filtered: kept, hiddenNoiseCount: hiddenNoise }
-  }, [allCopilotSessions, scope, activeWorktreeId, selectedLabel, query, showNoise])
+    return { filtered: kept, hiddenNoiseCount: hiddenNoise, hiddenUserCount: hiddenUser }
+  }, [allCopilotSessions, scope, activeWorktreeId, selectedLabel, query, showNoise, showHidden])
 
   const startEdit = (item: CopilotSessionCatalogItem) => {
     setEditingKey(item.key)
@@ -309,6 +322,18 @@ export function CopilotSessionsCatalog({
                 {label}
               </button>
             ))}
+            {(hiddenUserCount > 0 || showHidden) && (
+              <button
+                type="button"
+                className={`acp-tab acp-sessions-noise-toggle ${showHidden ? 'active' : ''}`}
+                aria-pressed={showHidden}
+                onClick={() => setShowHidden((v) => !v)}
+                title="Toggle user-hidden sessions"
+                data-testid="catalog-hidden-toggle"
+              >
+                {showHidden ? 'Hide hidden' : `Hidden (${hiddenUserCount})`}
+              </button>
+            )}
             {(hiddenNoiseCount > 0 || showNoise) && (
               <button
                 type="button"
@@ -449,6 +474,8 @@ export function CopilotSessionsCatalog({
                           <span className="acp-session-catalog-title truncate" title={displayTitle}>
                             {displayTitle}
                           </span>
+                          {item.is_project_main && <span className="acp-pill cyan mono">MAIN</span>}
+                          {item.hidden && <span className="acp-pill">Hidden</span>}
                           {isCurrent && <span className="acp-pill green">Open</span>}
                           {item.source === 'cli' && <span className="acp-pill purple">CLI Only</span>}
                           {item.source === 'orca' && item.last_client_name === 'github/cli' && (
@@ -488,6 +515,46 @@ export function CopilotSessionsCatalog({
                         >
                           <Pencil size={11} />
                           <span>Label</span>
+                        </button>
+                        <button
+                          type="button"
+                          className="acp-btn acp-btn-ghost acp-btn-xs"
+                          onClick={() =>
+                            void setSessionHidden({
+                              sessionId: item.session_id,
+                              nativeSessionId: item.native_session_id,
+                              hidden: !item.hidden,
+                            })
+                          }
+                          title={item.hidden ? 'Unhide session' : 'Hide session from default lists'}
+                        >
+                          {item.hidden ? <Eye size={11} /> : <EyeOff size={11} />}
+                          <span>{item.hidden ? 'Unhide' : 'Hide'}</span>
+                        </button>
+                        <button
+                          type="button"
+                          className="acp-btn acp-btn-ghost acp-btn-xs"
+                          onClick={() => {
+                            const diskNote = item.native_session_id
+                              ? ` This also permanently deletes ~/.copilot/session-state/${item.native_session_id} from disk.`
+                              : ''
+                            requestConfirm({
+                              title: `Delete session "${displayTitle}"?`,
+                              description: `Removes this session record from Orca Slim.${diskNote}`,
+                              confirmLabel: 'Delete permanently',
+                              destructive: true,
+                              onConfirm: () =>
+                                void deleteSession({
+                                  sessionId: item.session_id,
+                                  nativeSessionId: item.native_session_id,
+                                  deleteNativeFolder: true,
+                                }),
+                            })
+                          }}
+                          title="Permanently delete session and Copilot folder on disk"
+                        >
+                          <Trash2 size={11} />
+                          <span>Delete</span>
                         </button>
                         {item.native_session_id && (
                           <button

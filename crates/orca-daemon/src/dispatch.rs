@@ -1802,6 +1802,11 @@ async fn dispatch_inner(
                 .list_agent_sessions(worktree_id)
                 .map_err(internal)?;
             let meta_map = state.core_db.list_all_session_meta().unwrap_or_default();
+            let hidden_keys = state
+                .core_db
+                .list_hidden_session_keys()
+                .unwrap_or_default();
+            let main_session_ids = list_all_project_main_session_ids(&state.core_db);
             // Resolve fallback Copilot workspace.yaml names on blocking pool (mtime-cached, never blocks Tokio).
             let native_ids_to_lookup: Vec<String> = sessions
                 .iter()
@@ -1843,9 +1848,14 @@ async fn dispatch_inner(
                         .and_then(|nid| ws_names.get(nid).cloned())
                 });
                 let effort = state.core_db.get_session_effort(&s.id).ok().flatten();
+                let is_hidden =
+                    is_session_hidden(&hidden_keys, &s.id, s.native_session_id.as_deref());
+                let is_project_main = main_session_ids.contains(&s.id);
                 if let Some(obj) = val.as_object_mut() {
                     obj.insert("title".into(), json!(resolved_title));
                     obj.insert("labels".into(), json!(labels));
+                    obj.insert("hidden".into(), json!(is_hidden));
+                    obj.insert("is_project_main".into(), json!(is_project_main));
                     if let Some(eff) = effort {
                         obj.insert("effort".into(), json!(eff));
                     }
@@ -1859,6 +1869,11 @@ async fn dispatch_inner(
             let projects = state.core_db.list_projects().unwrap_or_default();
             let worktrees = state.core_db.list_worktrees(None).unwrap_or_default();
             let meta_map = state.core_db.list_all_session_meta().unwrap_or_default();
+            let hidden_keys = state
+                .core_db
+                .list_hidden_session_keys()
+                .unwrap_or_default();
+            let main_session_ids = list_all_project_main_session_ids(&state.core_db);
 
             let proj_by_id: HashMap<String, ProjectRecord> =
                 projects.into_iter().map(|p| (p.id.clone(), p)).collect();
@@ -1909,6 +1924,9 @@ async fn dispatch_inner(
                     s.updated_at,
                     native_info.map(|n| n.updated_at_ms).unwrap_or(0),
                 );
+                let is_hidden =
+                    is_session_hidden(&hidden_keys, &s.id, s.native_session_id.as_deref());
+                let is_project_main = main_session_ids.contains(&s.id);
                 items.push(json!({
                     "key": format!("orca:{}", s.id),
                     "source": "orca",
@@ -1917,6 +1935,8 @@ async fn dispatch_inner(
                     "title": custom_title.or(auto_name.clone()),
                     "auto_name": auto_name,
                     "labels": labels,
+                    "hidden": is_hidden,
+                    "is_project_main": is_project_main,
                     "project_id": s.project_id,
                     "project_name": proj.map(|p| p.name.clone()),
                     "worktree_id": s.worktree_id,
@@ -1945,6 +1965,8 @@ async fn dispatch_inner(
                     !norm_n.is_empty() && crate::native_sync::normalize_path_key(&w.path) == norm_n
                 });
                 let matched_proj = matched_wt.and_then(|w| proj_by_id.get(&w.project_id));
+                let is_hidden =
+                    is_session_hidden(&hidden_keys, "", Some(n.native_session_id.as_str()));
                 items.push(json!({
                     "key": format!("native:{}", n.native_session_id),
                     "source": "cli",
@@ -1953,6 +1975,8 @@ async fn dispatch_inner(
                     "title": custom_title.or(n.name.clone()),
                     "auto_name": n.name,
                     "labels": labels,
+                    "hidden": is_hidden,
+                    "is_project_main": false,
                     "project_id": matched_wt.map(|w| w.project_id.clone()),
                     "project_name": matched_proj.map(|p| p.name.clone()),
                     "worktree_id": matched_wt.map(|w| w.id.clone()),
@@ -2086,6 +2110,102 @@ async fn dispatch_inner(
                 "title": next_title,
                 "labels": next_labels,
                 "synced_workspace_yaml": synced_workspace_yaml,
+            }))
+        }
+        "session.set_hidden" => {
+            let session_id = params
+                .get("session_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let mut native_session_id = params
+                .get("native_session_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned);
+            let hidden = params
+                .get("hidden")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            if native_session_id.is_none() {
+                if let Some(sid) = session_id {
+                    if let Ok(Some(rec)) = state.core_db.get_agent_session(sid) {
+                        native_session_id = rec.native_session_id;
+                    }
+                }
+            }
+            let meta_key = if let Some(ref nid) = native_session_id {
+                format!("native:{nid}")
+            } else if let Some(sid) = session_id {
+                format!("orca:{sid}")
+            } else {
+                return Err((
+                    -32602,
+                    "session.set_hidden requires session_id or native_session_id".into(),
+                ));
+            };
+            state
+                .core_db
+                .set_session_hidden(&meta_key, hidden)
+                .map_err(internal)?;
+            if let Some(sid) = session_id {
+                let orca_key = format!("orca:{sid}");
+                if orca_key != meta_key {
+                    let _ = state.core_db.set_session_hidden(&orca_key, hidden);
+                }
+            }
+            Ok(json!({
+                "ok": true,
+                "meta_key": meta_key,
+                "session_id": session_id,
+                "native_session_id": native_session_id,
+                "hidden": hidden,
+            }))
+        }
+        "session.get_or_start_project_main" => {
+            let project_id = req_str(&params, "project_id")?;
+            let project = state
+                .core_db
+                .get_project(&project_id)
+                .map_err(internal)?
+                .ok_or_else(|| (-32004, format!("project not found: {project_id}")))?;
+            let requested_model = params
+                .get("model")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned);
+            let requested_effort = params
+                .get("effort")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned);
+            let (session_id, _acp, actual_model, native_id, wt, created) =
+                ensure_project_main_session(
+                    state,
+                    &project,
+                    requested_model.as_deref(),
+                    requested_effort.as_deref(),
+                )
+                .await?;
+            // Un-hide if user explicitly opened the project's Main Loop.
+            let _ = state
+                .core_db
+                .set_session_hidden(&format!("orca:{session_id}"), false);
+            let _ = state
+                .core_db
+                .set_session_hidden(&format!("native:{native_id}"), false);
+            Ok(json!({
+                "session_id": session_id,
+                "native_session_id": native_id,
+                "project_id": project.id,
+                "worktree_id": wt.id,
+                "worktree_path": wt.path,
+                "model": actual_model,
+                "is_project_main": true,
+                "created": created,
             }))
         }
         "session.events" => {
@@ -2662,22 +2782,106 @@ async fn dispatch_inner(
             }
         }
         "session.delete" => {
-            let session_id = req_str(&params, "session_id")?;
-            crate::native_sync::stop_watching_native_session(&session_id);
-            state.brain_observers.lock().await.remove(&session_id);
-            state
-                .pending_prompts
-                .lock()
-                .await
-                .retain(|(sid, _), _| sid != &session_id);
-            if let Some(acp) = state.active_sessions.lock().await.remove(&session_id) {
-                let _ = acp.close().await;
+            let session_id = params
+                .get("session_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned);
+            let mut native_session_id = params
+                .get("native_session_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned);
+            let delete_native_folder = params
+                .get("delete_native_folder")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+
+            if session_id.is_none() && native_session_id.is_none() {
+                return Err((
+                    -32602,
+                    "session.delete requires session_id or native_session_id".into(),
+                ));
             }
-            let deleted = state
-                .core_db
-                .delete_agent_session(&session_id)
-                .map_err(internal)?;
-            Ok(json!({ "deleted": deleted }))
+
+            let existing_rec = if let Some(ref sid) = session_id {
+                state.core_db.get_agent_session(sid).ok().flatten()
+            } else {
+                None
+            };
+            if native_session_id.is_none() {
+                if let Some(ref rec) = existing_rec {
+                    native_session_id = rec.native_session_id.clone();
+                }
+            }
+
+            // Close active ACP handle first so Windows doesn't hold a lockfile when deleting the folder.
+            if let Some(ref sid) = session_id {
+                crate::native_sync::stop_watching_native_session(sid);
+                state.brain_observers.lock().await.remove(sid);
+                state
+                    .pending_prompts
+                    .lock()
+                    .await
+                    .retain(|(s, _), _| s != sid);
+                if let Some(acp) = state.active_sessions.lock().await.remove(sid) {
+                    let _ = acp.close().await;
+                }
+            }
+
+            let mut deleted_native_folder = false;
+            let mut deleted_path: Option<String> = None;
+            if delete_native_folder {
+                if let Some(ref nid) = native_session_id {
+                    let nid_owned = nid.clone();
+                    let folder_res = tokio::task::spawn_blocking(move || {
+                        crate::native_sync::delete_copilot_session_folder(&nid_owned)
+                    })
+                    .await
+                    .map_err(internal)?;
+                    match folder_res {
+                        Ok(Some(path)) => {
+                            deleted_native_folder = true;
+                            deleted_path = Some(path.to_string_lossy().into_owned());
+                        }
+                        Ok(None) => {}
+                        Err(err) => {
+                            return Err((-32005, err));
+                        }
+                    }
+                }
+            }
+
+            let mut deleted = false;
+            if let Some(ref sid) = session_id {
+                if let Some(ref rec) = existing_rec {
+                    let key = crate::project_main_loop::project_main_session_setting_key(
+                        &rec.project_id,
+                    );
+                    if lookup_project_main_session_id(&state.core_db, &rec.project_id).as_deref()
+                        == Some(sid.as_str())
+                    {
+                        let _ = state.core_db.set_setting(&key, &Value::Null);
+                    }
+                }
+                let _ = state.core_db.delete_session_meta(&format!("orca:{sid}"));
+                deleted = state
+                    .core_db
+                    .delete_agent_session(sid)
+                    .map_err(internal)?;
+            }
+            if let Some(ref nid) = native_session_id {
+                let _ = state.core_db.delete_session_meta(&format!("native:{nid}"));
+            }
+            Ok(json!({
+                "deleted": deleted,
+                "deleted_native_folder": deleted_native_folder,
+                "deleted_path": deleted_path,
+                "session_id": session_id,
+                "native_session_id": native_session_id,
+            }))
         }
         "memory.harvest" => {
             let harvest_state = Arc::clone(state);
@@ -3118,6 +3322,278 @@ fn lookup_session_meta_for(
         }
     }
     (None, Vec::new())
+}
+
+fn is_session_hidden(
+    hidden_keys: &std::collections::HashSet<String>,
+    session_id: &str,
+    native_session_id: Option<&str>,
+) -> bool {
+    if let Some(nid) = native_session_id {
+        if hidden_keys.contains(&format!("native:{nid}")) {
+            return true;
+        }
+    }
+    !session_id.is_empty() && hidden_keys.contains(&format!("orca:{session_id}"))
+}
+
+fn lookup_project_main_session_id(db: &CoreDb, project_id: &str) -> Option<String> {
+    let key = crate::project_main_loop::project_main_session_setting_key(project_id);
+    db.get_setting(&key)
+        .ok()
+        .flatten()
+        .and_then(|v| v.as_str().map(str::trim).filter(|s| !s.is_empty()).map(ToOwned::to_owned))
+}
+
+fn list_all_project_main_session_ids(db: &CoreDb) -> std::collections::HashSet<String> {
+    let mut out = std::collections::HashSet::new();
+    for proj in db.list_projects().unwrap_or_default() {
+        if let Some(sid) = lookup_project_main_session_id(db, &proj.id) {
+            out.insert(sid);
+        }
+    }
+    out
+}
+
+fn pick_primary_project_worktree(db: &CoreDb, project: &ProjectRecord) -> Option<WorktreeRecord> {
+    let wts = db.list_worktrees(Some(&project.id)).unwrap_or_default();
+    let root_norm = crate::native_sync::normalize_path_key(&project.root_path);
+    wts.iter()
+        .find(|w| {
+            w.archived_at.is_none()
+                && !root_norm.is_empty()
+                && crate::native_sync::normalize_path_key(&w.path) == root_norm
+        })
+        .or_else(|| {
+            wts.iter().find(|w| {
+                w.archived_at.is_none()
+                    && !w.branch.as_deref().unwrap_or("").starts_with("helm/")
+            })
+        })
+        .or_else(|| wts.iter().find(|w| w.archived_at.is_none()))
+        .or_else(|| wts.first())
+        .cloned()
+}
+
+async fn ensure_project_main_session(
+    state: &Arc<DaemonState>,
+    project: &ProjectRecord,
+    requested_model: Option<&str>,
+    requested_effort: Option<&str>,
+) -> Result<(String, Arc<AcpTransportSession>, String, String, WorktreeRecord, bool), (i32, String)> {
+    let primary_wt = pick_primary_project_worktree(&state.core_db, project).ok_or_else(|| {
+        (
+            -32004,
+            format!("Project '{}' has no worktree yet.", project.name),
+        )
+    })?;
+    let now_ms = Utc::now().timestamp_millis();
+
+    if let Some(existing_sid) = lookup_project_main_session_id(&state.core_db, &project.id) {
+        if let Ok(Some(mut rec)) = state.core_db.get_agent_session(&existing_sid) {
+            // 1. Reuse already-live in-memory ACP session.
+            let live_acp = state.active_sessions.lock().await.get(&existing_sid).cloned();
+            if let Some(acp) = live_acp {
+                if let Some(model) = requested_model {
+                    let _ = acp.set_config_option("model", json!(model)).await;
+                }
+                if let Some(eff) = requested_effort {
+                    let _ = acp
+                        .set_config_option("reasoning_effort", json!(eff))
+                        .await;
+                    let _ = state.core_db.set_session_effort(&existing_sid, Some(eff));
+                }
+                let caps = acp.capabilities();
+                let actual_model = caps
+                    .current_model
+                    .clone()
+                    .or_else(|| requested_model.map(ToOwned::to_owned))
+                    .or_else(|| rec.model.clone())
+                    .unwrap_or_default();
+                let native_id = rec
+                    .native_session_id
+                    .clone()
+                    .unwrap_or_else(|| acp.native_session_id.clone());
+                rec.model = if actual_model.is_empty() {
+                    rec.model.clone()
+                } else {
+                    Some(actual_model.clone())
+                };
+                rec.status = "live".into();
+                rec.updated_at = now_ms;
+                let _ = state.core_db.upsert_agent_session(&rec);
+                return Ok((existing_sid, acp, actual_model, native_id, primary_wt, false));
+            }
+
+            // 2. Resume persisted native Copilot session if still present on disk.
+            if let Some(resume_nid) = rec.native_session_id.clone() {
+                let (ev_tx, ev_rx) = mpsc::unbounded_channel();
+                let wt_for_resume = state
+                    .core_db
+                    .get_worktree(&rec.worktree_id)
+                    .ok()
+                    .flatten()
+                    .unwrap_or_else(|| primary_wt.clone());
+                let mut launch_opts = build_interactive_launch_options(
+                    state,
+                    &existing_sid,
+                    project,
+                    &wt_for_resume,
+                    AgentKind::Copilot,
+                    PermissionMode::FullAccess,
+                    requested_model
+                        .map(ToOwned::to_owned)
+                        .or_else(|| rec.model.clone()),
+                    requested_effort.map(ToOwned::to_owned),
+                    None,
+                    Some(resume_nid.clone()),
+                )
+                .await;
+                launch_opts.bot_role = Some("worker".to_string());
+                match AcpTransportSession::start(launch_opts, ev_tx).await {
+                    Ok(acp) => {
+                        if let Some(model) = requested_model {
+                            let _ = acp.set_config_option("model", json!(model)).await;
+                        }
+                        if let Some(eff) = requested_effort {
+                            let _ = acp
+                                .set_config_option("reasoning_effort", json!(eff))
+                                .await;
+                            let _ = state.core_db.set_session_effort(&existing_sid, Some(eff));
+                        }
+                        let caps = acp.capabilities();
+                        let actual_model = caps
+                            .current_model
+                            .clone()
+                            .or_else(|| requested_model.map(ToOwned::to_owned))
+                            .or_else(|| rec.model.clone())
+                            .unwrap_or_default();
+                        let acp_native_id = acp.native_session_id.clone();
+                        rec.native_session_id = Some(acp_native_id.clone());
+                        rec.model = if actual_model.is_empty() {
+                            rec.model.clone()
+                        } else {
+                            Some(actual_model.clone())
+                        };
+                        rec.status = "live".into();
+                        rec.updated_at = now_ms;
+                        let _ = state.core_db.upsert_agent_session(&rec);
+                        state
+                            .active_sessions
+                            .lock()
+                            .await
+                            .insert(existing_sid.clone(), Arc::clone(&acp));
+                        crate::native_sync::record_acp_watermark(&existing_sid, &acp_native_id);
+                        crate::native_sync::start_watching_native_session(
+                            Arc::clone(state),
+                            existing_sid.clone(),
+                            acp_native_id.clone(),
+                        );
+                        spawn_acp_event_pump(Arc::clone(state), existing_sid.clone(), ev_rx);
+                        return Ok((
+                            existing_sid,
+                            acp,
+                            actual_model,
+                            acp_native_id,
+                            wt_for_resume,
+                            false,
+                        ));
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            "project main loop resume failed for {} ({resume_nid}): {err}; starting fresh",
+                            project.name
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Create a fresh persistent Main Loop session for this project.
+    let session_id = Uuid::new_v4().to_string();
+    let (ev_tx, ev_rx) = mpsc::unbounded_channel();
+    let mut launch_opts = build_interactive_launch_options(
+        state,
+        &session_id,
+        project,
+        &primary_wt,
+        AgentKind::Copilot,
+        PermissionMode::FullAccess,
+        requested_model.map(ToOwned::to_owned),
+        requested_effort.map(ToOwned::to_owned),
+        None,
+        None,
+    )
+    .await;
+    launch_opts.bot_role = Some("worker".to_string());
+    let acp = AcpTransportSession::start(launch_opts, ev_tx)
+        .await
+        .map_err(internal)?;
+    let initial_caps = acp.capabilities();
+    let actual_model = initial_caps
+        .current_model
+        .clone()
+        .or_else(|| requested_model.map(ToOwned::to_owned))
+        .unwrap_or_default();
+    let acp_native_id = acp.native_session_id.clone();
+    let rec = AgentSessionRecord {
+        id: session_id.clone(),
+        project_id: project.id.clone(),
+        worktree_id: primary_wt.id.clone(),
+        agent_kind: AgentKind::Copilot,
+        native_session_id: Some(acp_native_id.clone()),
+        model: if actual_model.is_empty() {
+            None
+        } else {
+            Some(actual_model.clone())
+        },
+        permission_mode: PermissionMode::FullAccess,
+        context_epoch: 1,
+        compaction_deadline_at: None,
+        last_usage: initial_caps.current_context_window.map(|cw| {
+            orca_protocol::ContextUsage {
+                context_window: Some(cw),
+                ..Default::default()
+            }
+        }),
+        status: "live".into(),
+        created_at: now_ms,
+        updated_at: now_ms,
+    };
+    state.core_db.upsert_agent_session(&rec).map_err(internal)?;
+    if let Some(eff) = initial_caps
+        .current_effort
+        .as_deref()
+        .or(requested_effort)
+    {
+        let _ = state.core_db.set_session_effort(&session_id, Some(eff));
+    }
+    let title = format!("{} · Main Loop", project.name);
+    let _ = state
+        .core_db
+        .upsert_session_meta(&format!("orca:{session_id}"), Some(&title), &["main-loop".into()]);
+    let _ = state
+        .core_db
+        .upsert_session_meta(&format!("native:{acp_native_id}"), Some(&title), &["main-loop".into()]);
+    let key = crate::project_main_loop::project_main_session_setting_key(&project.id);
+    state
+        .core_db
+        .set_setting(&key, &json!(session_id))
+        .map_err(internal)?;
+    state
+        .active_sessions
+        .lock()
+        .await
+        .insert(session_id.clone(), Arc::clone(&acp));
+    crate::native_sync::record_acp_watermark(&session_id, &acp_native_id);
+    crate::native_sync::start_watching_native_session(
+        Arc::clone(state),
+        session_id.clone(),
+        acp_native_id.clone(),
+    );
+    spawn_acp_event_pump(Arc::clone(state), session_id.clone(), ev_rx);
+    Ok((session_id, acp, actual_model, acp_native_id, primary_wt, true))
 }
 
 fn req_str(params: &Value, key: &str) -> Result<String, (i32, String)> {
@@ -3655,76 +4131,96 @@ async fn handle_v2_helm_dispatch_live(
         crate::run::Difficulty::Difficult => Some("high".to_string()),
     };
 
-    // Start a real Copilot ACP worker session bound to this dispatch.
-    let session_id = Uuid::new_v4().to_string();
-    let (ev_tx, ev_rx) = mpsc::unbounded_channel();
-    let mut launch_opts = build_interactive_launch_options(
-        state,
-        &session_id,
-        &project,
-        &worktree,
-        AgentKind::Copilot,
-        PermissionMode::FullAccess,
-        Some(route.executor_model.clone()),
-        requested_effort.clone(),
-        None,
-        None,
-    )
-    .await;
-    // Stamp ORCA_BOT_ROLE=worker so local red-line guards remain active while skipping interactive-only hooks.
-    launch_opts.bot_role = Some("worker".to_string());
+    // For direct dispatches, reuse the project's persistent Main Loop ACP session (context sharing
+    // across tasks while keeping edits isolated in `helm/<run_id>` git worktrees).
+    // For campaign_pilot, keep a dedicated isolated worker session.
+    let use_project_main_session = dispatch_mode == "direct";
+    let (session_id, acp, actual_model, acp_native_id) = if use_project_main_session {
+        let (sid, handle, model, nid, _main_wt, _created) = ensure_project_main_session(
+            state,
+            &project,
+            Some(&route.executor_model),
+            requested_effort.as_deref(),
+        )
+        .await?;
+        let resolved_model = if model.is_empty() {
+            route.executor_model.clone()
+        } else {
+            model
+        };
+        (sid, handle, resolved_model, nid)
+    } else {
+        let session_id = Uuid::new_v4().to_string();
+        let (ev_tx, ev_rx) = mpsc::unbounded_channel();
+        let mut launch_opts = build_interactive_launch_options(
+            state,
+            &session_id,
+            &project,
+            &worktree,
+            AgentKind::Copilot,
+            PermissionMode::FullAccess,
+            Some(route.executor_model.clone()),
+            requested_effort.clone(),
+            None,
+            None,
+        )
+        .await;
+        // Stamp ORCA_BOT_ROLE=worker so local red-line guards remain active while skipping interactive-only hooks.
+        launch_opts.bot_role = Some("worker".to_string());
 
-    let acp = AcpTransportSession::start(launch_opts, ev_tx)
-        .await
-        .map_err(internal)?;
+        let acp = AcpTransportSession::start(launch_opts, ev_tx)
+            .await
+            .map_err(internal)?;
 
-    let initial_caps = acp.capabilities();
-    let actual_model = initial_caps
-        .current_model
-        .clone()
-        .unwrap_or_else(|| route.executor_model.clone());
-    let actual_family = crate::run::infer_model_family(&actual_model);
-    let rec = AgentSessionRecord {
-        id: session_id.clone(),
-        project_id: project.id.clone(),
-        worktree_id: worktree.id.clone(),
-        agent_kind: AgentKind::Copilot,
-        native_session_id: Some(acp.native_session_id.clone()),
-        model: Some(actual_model.clone()),
-        permission_mode: PermissionMode::FullAccess,
-        context_epoch: 1,
-        compaction_deadline_at: None,
-        last_usage: initial_caps.current_context_window.map(|cw| {
-            orca_protocol::ContextUsage {
-                context_window: Some(cw),
-                ..Default::default()
-            }
-        }),
-        status: "live".into(),
-        created_at: now_ms,
-        updated_at: now_ms,
+        let initial_caps = acp.capabilities();
+        let actual_model = initial_caps
+            .current_model
+            .clone()
+            .unwrap_or_else(|| route.executor_model.clone());
+        let rec = AgentSessionRecord {
+            id: session_id.clone(),
+            project_id: project.id.clone(),
+            worktree_id: worktree.id.clone(),
+            agent_kind: AgentKind::Copilot,
+            native_session_id: Some(acp.native_session_id.clone()),
+            model: Some(actual_model.clone()),
+            permission_mode: PermissionMode::FullAccess,
+            context_epoch: 1,
+            compaction_deadline_at: None,
+            last_usage: initial_caps.current_context_window.map(|cw| {
+                orca_protocol::ContextUsage {
+                    context_window: Some(cw),
+                    ..Default::default()
+                }
+            }),
+            status: "live".into(),
+            created_at: now_ms,
+            updated_at: now_ms,
+        };
+        state.core_db.upsert_agent_session(&rec).map_err(internal)?;
+        if let Some(eff) = initial_caps
+            .current_effort
+            .as_deref()
+            .or(requested_effort.as_deref())
+        {
+            let _ = state.core_db.set_session_effort(&session_id, Some(eff));
+        }
+        let acp_native_id = acp.native_session_id.clone();
+        state
+            .active_sessions
+            .lock()
+            .await
+            .insert(session_id.clone(), Arc::clone(&acp));
+        crate::native_sync::record_acp_watermark(&session_id, &acp_native_id);
+        crate::native_sync::start_watching_native_session(
+            Arc::clone(state),
+            session_id.clone(),
+            acp_native_id.clone(),
+        );
+        spawn_acp_event_pump(Arc::clone(state), session_id.clone(), ev_rx);
+        (session_id, acp, actual_model, acp_native_id)
     };
-    state.core_db.upsert_agent_session(&rec).map_err(internal)?;
-    if let Some(eff) = initial_caps
-        .current_effort
-        .as_deref()
-        .or(requested_effort.as_deref())
-    {
-        let _ = state.core_db.set_session_effort(&session_id, Some(eff));
-    }
-    let acp_native_id = acp.native_session_id.clone();
-    state
-        .active_sessions
-        .lock()
-        .await
-        .insert(session_id.clone(), Arc::clone(&acp));
-    crate::native_sync::record_acp_watermark(&session_id, &acp_native_id);
-    crate::native_sync::start_watching_native_session(
-        Arc::clone(state),
-        session_id.clone(),
-        acp_native_id.clone(),
-    );
-    spawn_acp_event_pump(Arc::clone(state), session_id.clone(), ev_rx);
+    let actual_family = crate::run::infer_model_family(&actual_model);
 
     let now_rfc = Utc::now().to_rfc3339();
     let campaign_id = if dispatch_mode == "campaign_pilot" {
@@ -3805,35 +4301,88 @@ async fn handle_v2_helm_dispatch_live(
     let bg_base_branch = base_branch.clone();
     let bg_base_sha = base_sha.clone();
     let bg_shared_junctions = shared_junctions.clone();
+    let bg_use_project_main = use_project_main_session;
 
     tokio::spawn(async move {
+        let main_lock_handle = if bg_use_project_main {
+            Some(crate::project_main_loop::project_main_lock(&bg_project.id))
+        } else {
+            None
+        };
+        let _main_turn_guard = match main_lock_handle.as_ref() {
+            Some(m) => Some(m.lock().await),
+            None => None,
+        };
+        let turn_since_seq = bg_state
+            .core_db
+            .latest_journal_seq(&bg_session_id)
+            .unwrap_or(0);
         let turn_id = Uuid::new_v4().to_string();
         {
             let mut comp = bg_state.compaction.lock().await;
             comp.on_turn_start(&bg_session_id, &turn_id);
         }
+        let resolved_cfg =
+            resolve_project_config(None, None, None, Some(&bg_project.config));
+        let orca_skills_dir = crate::work_engine::resolve_config_root().join("skills");
+        let extra_skill_roots = if orca_skills_dir.is_dir() {
+            vec![orca_skills_dir]
+        } else {
+            vec![]
+        };
+        let dynamic_skills = crate::project_main_loop::select_dynamic_task_skills(
+            Path::new(&bg_project.root_path),
+            Path::new(&bg_worktree.path),
+            &extra_skill_roots,
+            &resolved_cfg.disabled_skills,
+            &bg_prompt,
+            crate::project_main_loop::MAX_DYNAMIC_SKILLS_PER_TURN,
+            crate::project_main_loop::MAX_DYNAMIC_SKILL_TOTAL_BYTES,
+        );
+        let loaded_skill_ids: Vec<String> =
+            dynamic_skills.iter().map(|s| s.id.clone()).collect();
+        let dynamic_skill_block =
+            crate::project_main_loop::format_dynamic_skills_block(&dynamic_skills);
         let _ = bg_state.core_db.append_journal_event(
             &bg_session_id,
             1,
             Some(&turn_id),
             "user.prompt",
-            &json!({ "text": bg_prompt, "image_count": images.len() }),
+            &json!({
+                "text": bg_prompt,
+                "image_count": images.len(),
+                "loaded_skills": loaded_skill_ids,
+                "project_main_session": bg_use_project_main,
+            }),
             None,
         );
         let guard = crate::native_sync::begin_acp_turn(&bg_session_id, Some(bg_native_id));
         let wire_prompt = {
             let now = Utc::now().timestamp_millis();
-            if let Some(suffix) = build_interactive_turn_memory_suffix(
+            let wt_directive = if bg_use_project_main && bg_isolated_worktree {
+                format!(
+                    "\n\n[Isolated Task Worktree]\nRun ID: {}\nWorktree path: {}\nBranch: {}\nPerform ALL edits, git commands, and verification inside this isolated worktree, NOT in {}.",
+                    bg_run.id,
+                    bg_worktree.path,
+                    bg_task_branch.as_deref().unwrap_or("HEAD"),
+                    bg_project.root_path
+                )
+            } else {
+                String::new()
+            };
+            let skill_part = dynamic_skill_block.unwrap_or_default();
+            let mem_part = build_interactive_turn_memory_suffix(
                 &bg_state,
                 &bg_project,
                 &bg_session_id,
                 &bg_prompt,
                 now,
-            ) {
-                format!("{bg_prompt}{suffix}{}", crate::card_synthesis::summary_contract_footer())
-            } else {
-                format!("{bg_prompt}{}", crate::card_synthesis::summary_contract_footer())
-            }
+            )
+            .unwrap_or_default();
+            format!(
+                "{bg_prompt}{wt_directive}{skill_part}{mem_part}{}",
+                crate::card_synthesis::summary_contract_footer()
+            )
         };
         let prompt_res = acp.prompt_with_images(&wire_prompt, &images).await;
         drop(guard);
@@ -3844,11 +4393,19 @@ async fn handle_v2_helm_dispatch_live(
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
         let _ = bg_state.core_db.compact_session_deltas(&bg_session_id);
         let _ = bg_state.core_db.drop_analysis_before_final(&bg_session_id);
-
-        let events = bg_state
+        let turn_until_seq = bg_state
             .core_db
-            .list_journal_events(&bg_session_id, 0)
-            .unwrap_or_default();
+            .latest_journal_seq(&bg_session_id)
+            .unwrap_or(0);
+
+        let events: Vec<_> = bg_state
+            .core_db
+            .list_journal_events(&bg_session_id, turn_since_seq)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|e| e.seq <= turn_until_seq)
+            .collect();
+        drop(_main_turn_guard);
         let wt_path = Path::new(&bg_worktree.path);
         let (raw_diff, _wt_stats) = crate::card_synthesis::collect_worktree_diff_and_stats(
             wt_path,
@@ -3896,6 +4453,9 @@ async fn handle_v2_helm_dispatch_live(
         let mut final_run = bg_run.clone();
         final_run.lifecycle = "sealed".into();
         final_run.kripke = kripke.into();
+        if !loaded_skill_ids.is_empty() {
+            final_run.skill = Some(loaded_skill_ids.join(","));
+        }
         final_run.milestones_json =
             serde_json::to_string(&synth.milestones).unwrap_or_else(|_| "[]".into());
         final_run.sealed_at = Some(sealed_at.clone());
@@ -4044,6 +4604,10 @@ async fn handle_v2_helm_dispatch_live(
                 "obligations": synth.story.obligations,
                 "time_breakdown": synth.time_breakdown,
                 "capsule_mode": if used_prose_rescue { "prose_rescue" } else { "structured" },
+                "journal_since_seq": turn_since_seq,
+                "journal_until_seq": turn_until_seq,
+                "loaded_skills": loaded_skill_ids,
+                "project_main_session": bg_use_project_main,
                 "flow_card": flow_card,
                 "replies": []
             })
@@ -4065,6 +4629,7 @@ async fn handle_v2_helm_dispatch_live(
     Ok(json!({
         "run": run,
         "session_id": session_id,
+        "project_main_session": use_project_main_session,
         "worktree_id": worktree.id,
         "worktree_path": worktree.path,
         "isolated_worktree": isolated_worktree,
@@ -4094,10 +4659,18 @@ async fn resynthesize_card_in_place(
     else {
         return Ok(None);
     };
-    let events = state
+    let since_seq = payload
+        .get("journal_since_seq")
+        .and_then(Value::as_i64)
+        .unwrap_or(0);
+    let until_seq = payload.get("journal_until_seq").and_then(Value::as_i64);
+    let events: Vec<_> = state
         .core_db
-        .list_journal_events(&session_id, 0)
-        .unwrap_or_default();
+        .list_journal_events(&session_id, since_seq)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|e| until_seq.map_or(true, |u| e.seq <= u))
+        .collect();
     if events.is_empty() {
         return Ok(None);
     }

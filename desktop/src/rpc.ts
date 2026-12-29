@@ -122,6 +122,8 @@ export interface AgentSessionRecord {
   native_session_id: string | null
   title?: string | null
   labels?: string[]
+  hidden?: boolean
+  is_project_main?: boolean
   model?: string | null
   effort?: string | null
   permission_mode: PermissionMode | string
@@ -1380,3 +1382,53 @@ export const v2MediaPreview = (params: {
 
 export const v2CardsResynthesize = (params: { card_id?: string } = {}) =>
   daemonRpc<{ updated: Record<string, unknown>[] }>('v2.cards.resynthesize', params)
+
+export const sessionSetHidden = (params: {
+  session_id?: string | null
+  native_session_id?: string | null
+  hidden: boolean
+}) =>
+  daemonRpc<{
+    ok: boolean
+    meta_key: string
+    session_id?: string | null
+    native_session_id?: string | null
+    hidden: boolean
+  }>('session.set_hidden', {
+    session_id: params.session_id || undefined,
+    native_session_id: params.native_session_id || undefined,
+    hidden: params.hidden,
+  })
+
+export const sessionDelete = (params: {
+  session_id?: string | null
+  native_session_id?: string | null
+  delete_native_folder?: boolean
+}) =>
+  daemonRpc<{
+    deleted: boolean
+    deleted_native_folder: boolean
+    deleted_path?: string | null
+    session_id?: string | null
+    native_session_id?: string | null
+  }>('session.delete', {
+    session_id: params.session_id || undefined,
+    native_session_id: params.native_session_id || undefined,
+    delete_native_folder: params.delete_native_folder ?? false,
+  })
+
+export const sessionGetOrStartProjectMain = (params: {
+  project_id: string
+  model?: string
+  effort?: string
+}) =>
+  daemonRpc<{
+    session_id: string
+    native_session_id: string
+    project_id: string
+    worktree_id: string
+    worktree_path: string
+    model: string
+    is_project_main: boolean
+    created: boolean
+  }>('session.get_or_start_project_main', params)

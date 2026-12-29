@@ -143,6 +143,7 @@ CREATE TABLE IF NOT EXISTS session_meta (
   meta_key TEXT PRIMARY KEY,
   title TEXT,
   labels_json TEXT NOT NULL DEFAULT '[]',
+  hidden INTEGER NOT NULL DEFAULT 0,
   updated_at INTEGER NOT NULL
 );
 "#;
@@ -217,6 +218,21 @@ impl CoreDb {
         crate::scheduler::migrate_scheduler_schema(conn)?;
         Self::migrate_session_dual_mode_columns(conn)?;
         Self::migrate_journal_channel_columns(conn)?;
+        Self::migrate_session_meta_hidden_column(conn)?;
+        Ok(())
+    }
+
+    fn migrate_session_meta_hidden_column(conn: &Connection) -> StorageResult<()> {
+        let mut stmt = conn.prepare("PRAGMA table_info(session_meta)")?;
+        let names: Vec<String> = stmt
+            .query_map([], |r| r.get::<_, String>(1))?
+            .collect::<Result<_, _>>()?;
+        if !names.iter().any(|n| n == "hidden") {
+            conn.execute(
+                "ALTER TABLE session_meta ADD COLUMN hidden INTEGER NOT NULL DEFAULT 0",
+                [],
+            )?;
+        }
         Ok(())
     }
 
@@ -1199,6 +1215,54 @@ impl CoreDb {
         Ok(())
     }
 
+    pub fn set_session_hidden(&self, meta_key: &str, hidden: bool) -> StorageResult<()> {
+        self.assert_active()?;
+        let mut conn = self.conn.lock().expect("core db lock poisoned");
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let now = Utc::now().timestamp_millis();
+        let flag: i64 = if hidden { 1 } else { 0 };
+        tx.execute(
+            "INSERT INTO session_meta (meta_key, title, labels_json, hidden, updated_at)
+             VALUES (?1, NULL, '[]', ?2, ?3)
+             ON CONFLICT(meta_key) DO UPDATE SET
+               hidden = excluded.hidden,
+               updated_at = excluded.updated_at",
+            params![meta_key, flag, now],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn list_hidden_session_keys(&self) -> StorageResult<std::collections::HashSet<String>> {
+        let conn = self.conn.lock().expect("core db lock poisoned");
+        let mut stmt = conn.prepare("SELECT meta_key FROM session_meta WHERE hidden != 0")?;
+        let mut out = std::collections::HashSet::new();
+        for row in stmt.query_map([], |r| r.get::<_, String>(0))? {
+            out.insert(row?);
+        }
+        Ok(out)
+    }
+
+    pub fn delete_session_meta(&self, meta_key: &str) -> StorageResult<bool> {
+        self.assert_active()?;
+        let conn = self.conn.lock().expect("core db lock poisoned");
+        let changed = conn.execute(
+            "DELETE FROM session_meta WHERE meta_key = ?1",
+            params![meta_key],
+        )?;
+        Ok(changed > 0)
+    }
+
+    pub fn latest_journal_seq(&self, session_id: &str) -> StorageResult<i64> {
+        let conn = self.conn.lock().expect("core db lock poisoned");
+        let seq: i64 = conn.query_row(
+            "SELECT COALESCE(MAX(seq), 0) FROM journal_events WHERE session_id = ?1",
+            params![session_id],
+            |r| r.get(0),
+        )?;
+        Ok(seq)
+    }
+
     pub fn count_journal_events(&self, session_id: &str) -> StorageResult<i64> {
         let conn = self.conn.lock().expect("core db lock poisoned");
         let count: i64 = conn.query_row(
@@ -1712,5 +1776,95 @@ mod tests {
         assert_eq!(remaining[0].payload["type"], "tool_update");
         assert_eq!(remaining[1].payload["text"], "final answer");
         assert_eq!(remaining[2].payload["text"], "active next turn");
+    }
+
+    #[test]
+    fn session_meta_hidden_migration_and_latest_seq() {
+        let legacy = Connection::open_in_memory().unwrap();
+        legacy
+            .execute_batch(
+                "CREATE TABLE session_meta (
+                   meta_key TEXT PRIMARY KEY,
+                   title TEXT,
+                   labels_json TEXT NOT NULL DEFAULT '[]',
+                   updated_at INTEGER NOT NULL
+                 );
+                 INSERT INTO session_meta (meta_key, title, labels_json, updated_at)
+                 VALUES ('native:abc', 'Legacy Title', '[\"tag\"]', 1);",
+            )
+            .unwrap();
+        CoreDb::migrate_session_meta_hidden_column(&legacy).unwrap();
+        // Idempotent second call
+        CoreDb::migrate_session_meta_hidden_column(&legacy).unwrap();
+        let hidden: i64 = legacy
+            .query_row(
+                "SELECT hidden FROM session_meta WHERE meta_key = 'native:abc'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(hidden, 0);
+
+        let db = CoreDb::open_in_memory().unwrap();
+        db.upsert_session_meta("native:s1", Some("My Session"), &["work".into()])
+            .unwrap();
+        db.set_session_hidden("native:s1", true).unwrap();
+        assert!(db.list_hidden_session_keys().unwrap().contains("native:s1"));
+        let (title, labels) = db.get_session_meta("native:s1").unwrap().unwrap();
+        assert_eq!(title.as_deref(), Some("My Session"));
+        assert_eq!(labels, vec!["work".to_string()]);
+        // Upserting meta must preserve hidden flag
+        db.upsert_session_meta("native:s1", Some("Renamed"), &["work".into()])
+            .unwrap();
+        assert!(db.list_hidden_session_keys().unwrap().contains("native:s1"));
+        db.set_session_hidden("native:s1", false).unwrap();
+        assert!(db.list_hidden_session_keys().unwrap().is_empty());
+        assert!(db.delete_session_meta("native:s1").unwrap());
+        assert!(!db.delete_session_meta("native:s1").unwrap());
+
+        assert_eq!(db.latest_journal_seq("missing-session").unwrap(), 0);
+        db.upsert_project(&ProjectRecord {
+            id: "p1".into(),
+            name: "demo".into(),
+            root_path: "/tmp/demo".into(),
+            config: ProjectConfig::default(),
+            updated_at: 1,
+        })
+        .unwrap();
+        db.upsert_worktree(&WorktreeRecord {
+            id: "wt1".into(),
+            project_id: "p1".into(),
+            kind: WorktreeKind::Folder,
+            path: "/tmp/demo".into(),
+            branch: None,
+            members: vec![],
+            archived_at: None,
+            created_at: 1,
+        })
+        .unwrap();
+        db.upsert_agent_session(&AgentSessionRecord {
+            id: "s1".into(),
+            project_id: "p1".into(),
+            worktree_id: "wt1".into(),
+            agent_kind: AgentKind::Copilot,
+            native_session_id: None,
+            model: None,
+            permission_mode: PermissionMode::Auto,
+            context_epoch: 1,
+            compaction_deadline_at: None,
+            last_usage: None,
+            status: "live".into(),
+            created_at: 1,
+            updated_at: 1,
+        })
+        .unwrap();
+        let e1 = db
+            .append_journal_event("s1", 1, None, "user.prompt", &serde_json::json!({"text": "hi"}), None)
+            .unwrap();
+        let e2 = db
+            .append_journal_event("s1", 1, None, "user.prompt", &serde_json::json!({"text": "bye"}), None)
+            .unwrap();
+        assert!(e2 > e1);
+        assert_eq!(db.latest_journal_seq("s1").unwrap(), e2);
     }
 }

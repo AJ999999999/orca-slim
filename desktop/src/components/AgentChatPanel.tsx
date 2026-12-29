@@ -19,6 +19,7 @@ import {
   Shield,
   Sparkles,
   TerminalSquare,
+  Trash2,
   X,
 } from 'lucide-react'
 import type { AgentKind, PermissionMode } from '../rpc'
@@ -94,6 +95,7 @@ export function AgentChatPanel({ projectId, worktreeId }: Props) {
     listNativeCliSessions,
     attachNativeCliSession,
     updateSessionMeta,
+    deleteSession,
     resendOrEditTurn,
     discoverModels,
     startSession,
@@ -132,6 +134,7 @@ export function AgentChatPanel({ projectId, worktreeId }: Props) {
       listNativeCliSessions: s.listNativeCliSessions,
       attachNativeCliSession: s.attachNativeCliSession,
       updateSessionMeta: s.updateSessionMeta,
+      deleteSession: s.deleteSession,
       resendOrEditTurn: s.resendOrEditTurn,
       discoverModels: s.discoverModels,
       startSession: s.startSession,
@@ -457,18 +460,38 @@ export function AgentChatPanel({ projectId, worktreeId }: Props) {
     await sendPrompt(text, undefined, images)
   }
 
-  const handleCloseOrDeleteSession = (s: { id: string; agent_kind: string; status: string }) => {
-    if (s.status === 'closed') {
-      requestConfirm({
-        title: 'Delete closed session?',
-        description: `Permanently delete this closed ${s.agent_kind} session and its journal history?`,
-        confirmLabel: 'Delete session',
-        destructive: true,
-        onConfirm: () => closeSession(s.id, true),
-      })
-    } else {
-      void closeSession(s.id, false)
-    }
+  const handleCloseOrDeleteSession = (s: {
+    id: string
+    agent_kind: string
+    status: string
+    title?: string | null
+    native_session_id: string | null
+  }) => {
+    void closeSession(s.id, false)
+  }
+
+  const handleRealDeleteSession = (s: {
+    id: string
+    agent_kind: string
+    title?: string | null
+    native_session_id: string | null
+  }) => {
+    const label = s.title || s.native_session_id?.slice(0, 8) || s.agent_kind
+    const diskNote = s.native_session_id
+      ? ` This also permanently deletes ~/.copilot/session-state/${s.native_session_id} from disk.`
+      : ''
+    requestConfirm({
+      title: `Delete session "${label}"?`,
+      description: `Removes the session record and its history from Orca Slim.${diskNote}`,
+      confirmLabel: 'Delete permanently',
+      destructive: true,
+      onConfirm: () =>
+        void deleteSession({
+          sessionId: s.id,
+          nativeSessionId: s.native_session_id,
+          deleteNativeFolder: true,
+        }),
+    })
   }
 
   const activeModelOptions = useMemo(() => {
@@ -653,7 +676,16 @@ export function AgentChatPanel({ projectId, worktreeId }: Props) {
       {/* Single slim 34px Session Strip (replaces 4 stacked bars!) */}
       <div className="acp-slim-header">
         <div className="acp-sessions-scroll" role="tablist" aria-label="ACP sessions">
-          {sessions.map((s) => {
+          {[...sessions]
+            .filter((s) => !s.hidden || s.id === activeSessionId)
+            .sort((a, b) =>
+              Boolean(a.is_project_main) === Boolean(b.is_project_main)
+                ? 0
+                : a.is_project_main
+                  ? -1
+                  : 1,
+            )
+            .map((s) => {
             const isActive = s.id === activeSessionId
             const isClosed = s.status === 'closed'
             const isRenaming = renamingTabId === s.id
@@ -710,6 +742,11 @@ export function AgentChatPanel({ projectId, worktreeId }: Props) {
                     >
                       {tabLabel}
                     </span>
+                    {s.is_project_main && (
+                      <span className="acp-pill cyan mono" style={{ padding: '0 var(--space-1)' }}>
+                        MAIN
+                      </span>
+                    )}
                     {firstLabel && (
                       <span className="acp-pill" style={{ padding: '0 var(--space-1)' }}>
                         {firstLabel}
@@ -721,25 +758,39 @@ export function AgentChatPanel({ projectId, worktreeId }: Props) {
                       </span>
                     )}
                     {isActive && (
-                      <button
-                        type="button"
-                        className="acp-session-close"
-                        title="Rename session"
-                        aria-label="Rename session"
-                        onClick={(e) => {
-                          e.stopPropagation()
-                          setRenamingTabId(s.id)
-                          setTabRenameDraft(s.title || autoTitle || '')
-                        }}
-                      >
-                        <Pencil size={10} />
-                      </button>
+                      <>
+                        <button
+                          type="button"
+                          className="acp-session-close"
+                          title="Rename session"
+                          aria-label="Rename session"
+                          onClick={(e) => {
+                            e.stopPropagation()
+                            setRenamingTabId(s.id)
+                            setTabRenameDraft(s.title || autoTitle || '')
+                          }}
+                        >
+                          <Pencil size={10} />
+                        </button>
+                        <button
+                          type="button"
+                          className="acp-session-close"
+                          title="Delete session and Copilot folder"
+                          aria-label={`Delete ${s.agent_kind} session permanently`}
+                          onClick={(e) => {
+                            e.stopPropagation()
+                            handleRealDeleteSession(s)
+                          }}
+                        >
+                          <Trash2 size={10} />
+                        </button>
+                      </>
                     )}
                     <button
                       type="button"
                       className="acp-session-close"
-                      title={isClosed ? 'Delete closed session' : 'Close session'}
-                      aria-label={isClosed ? `Delete ${s.agent_kind} session` : `Close ${s.agent_kind} session`}
+                      title="Close & hide session tab"
+                      aria-label={`Close and hide ${s.agent_kind} session`}
                       onClick={(e) => {
                         e.stopPropagation()
                         handleCloseOrDeleteSession(s)

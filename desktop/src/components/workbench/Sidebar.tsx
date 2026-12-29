@@ -7,6 +7,8 @@ import {
   ChevronDown,
   ChevronRight,
   Copy,
+  Eye,
+  EyeOff,
   FolderGit2,
   FolderKanban,
   FolderOpen,
@@ -17,6 +19,7 @@ import {
   Pencil,
   Plus,
   RefreshCw,
+  Repeat,
   Send,
   Star,
   Trash2,
@@ -72,6 +75,9 @@ export function Sidebar() {
   const activeSessionId = useSessionStore((s) => s.activeSessionId)
   const selectSession = useSessionStore((s) => s.selectSession)
   const updateSessionMeta = useSessionStore((s) => s.updateSessionMeta)
+  const setSessionHidden = useSessionStore((s) => s.setSessionHidden)
+  const deleteSession = useSessionStore((s) => s.deleteSession)
+  const openProjectMainSession = useSessionStore((s) => s.openProjectMainSession)
 
   const activeBotsCount = useAmbientStore((s) => s.activeBotsCount)
   const readyBotGatesCount = useAmbientStore((s) => s.readyBotGatesCount)
@@ -81,13 +87,45 @@ export function Sidebar() {
 
   const [projectsOpen, setProjectsOpen] = useState(true)
   const [worktreesOpen, setWorktreesOpen] = useState(true)
+  const [showArchivedWorktrees, setShowArchivedWorktrees] = useState(false)
   const [sessionsOpen, setSessionsOpen] = useState(true)
+  const [showHiddenSessions, setShowHiddenSessions] = useState(false)
   const [renamingSessionId, setRenamingSessionId] = useState<string | null>(null)
   const [renameDraft, setRenameDraft] = useState('')
   const [quickAnswerOpen, setQuickAnswerOpen] = useState(false)
   const [quickDraft, setQuickDraft] = useState('')
 
   const activeProject = projects.find((p) => p.id === activeProjectId) ?? null
+  const activeWorktrees = worktrees.filter((w) => !w.archived_at)
+  const archivedWorktrees = worktrees.filter((w) => Boolean(w.archived_at))
+  const orderedSessions = [...sessions].sort((a, b) => {
+    if (Boolean(a.is_project_main) !== Boolean(b.is_project_main)) {
+      return a.is_project_main ? -1 : 1
+    }
+    return 0
+  })
+  const visibleSessions = orderedSessions.filter((s) => !s.hidden)
+  const hiddenSessions = orderedSessions.filter((s) => Boolean(s.hidden))
+  const hasVisibleMainSession = visibleSessions.some((s) => Boolean(s.is_project_main))
+
+  const confirmDeleteSession = (s: (typeof sessions)[number]) => {
+    const label = s.title || s.native_session_id?.slice(0, 8) || s.agent_kind
+    const diskNote = s.native_session_id
+      ? ` This also permanently deletes ~/.copilot/session-state/${s.native_session_id} from disk.`
+      : ''
+    requestConfirm({
+      title: `Delete session "${label}"?`,
+      description: `Removes the session record and its history from Orca Slim.${diskNote}`,
+      confirmLabel: 'Delete permanently',
+      destructive: true,
+      onConfirm: () =>
+        void deleteSession({
+          sessionId: s.id,
+          nativeSessionId: s.native_session_id,
+          deleteNativeFolder: true,
+        }),
+    })
+  }
 
   return (
     <aside className="wb-sidebar" data-testid="workbench-sidebar">
@@ -200,7 +238,7 @@ export function Sidebar() {
           >
             {worktreesOpen ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
             <span>Worktrees</span>
-            <span className="sidebar-count">{worktrees.length}</span>
+            <span className="sidebar-count">{activeWorktrees.length}</span>
           </button>
           {activeProjectId && (
             <div className="row-tight">
@@ -230,7 +268,7 @@ export function Sidebar() {
 
         {worktreesOpen && (
           <div className="sidebar-list">
-            {worktrees.map((w) => {
+            {(showArchivedWorktrees ? worktrees : activeWorktrees).map((w) => {
               const summary = gitSummaries[w.id]
               const label = w.branch || pathBasename(w.path) || w.id
               const isActive = w.id === activeWorktreeId
@@ -338,8 +376,23 @@ export function Sidebar() {
                 </div>
               )
             })}
-            {activeProjectId && worktrees.length === 0 && (
+            {activeProjectId && activeWorktrees.length === 0 && archivedWorktrees.length === 0 && (
               <div className="empty-hint">No worktrees in this project.</div>
+            )}
+            {archivedWorktrees.length > 0 && (
+              <button
+                type="button"
+                className="sidebar-pulse-btn"
+                onClick={() => setShowArchivedWorktrees((v) => !v)}
+                data-testid="sidebar-archived-worktrees-toggle"
+              >
+                <Archive size={11} className="muted-icon" />
+                <span className="muted-xs">
+                  {showArchivedWorktrees
+                    ? `Hide archived (${archivedWorktrees.length})`
+                    : `Archived (${archivedWorktrees.length})`}
+                </span>
+              </button>
             )}
           </div>
         )}
@@ -356,23 +409,37 @@ export function Sidebar() {
           >
             {sessionsOpen ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
             <span>Sessions</span>
-            <span className="sidebar-count">{sessions.length}</span>
+            <span className="sidebar-count">{visibleSessions.length}</span>
           </button>
-          <button
-            type="button"
-            className="acp-btn acp-btn-ghost acp-btn-xs"
-            title="View, search, rename & label all Copilot sessions across workspaces and CLI"
-            data-testid="sidebar-all-sessions-btn"
-            onClick={() => setSessionsModalOpen(true)}
-          >
-            <MessagesSquare size={11} />
-            <span>All</span>
-          </button>
+          <div className="row-tight">
+            {activeProjectId && !hasVisibleMainSession && (
+              <button
+                type="button"
+                className="acp-btn acp-btn-ghost acp-btn-xs"
+                title="Open or start this project's persistent Main Loop session"
+                data-testid="sidebar-main-loop-btn"
+                onClick={() => void openProjectMainSession(activeProjectId)}
+              >
+                <Repeat size={11} />
+                <span>Main</span>
+              </button>
+            )}
+            <button
+              type="button"
+              className="acp-btn acp-btn-ghost acp-btn-xs"
+              title="View, search, rename, hide & delete all Copilot sessions across workspaces and CLI"
+              data-testid="sidebar-all-sessions-btn"
+              onClick={() => setSessionsModalOpen(true)}
+            >
+              <MessagesSquare size={11} />
+              <span>All</span>
+            </button>
+          </div>
         </div>
 
         {sessionsOpen && (
           <div className="sidebar-list">
-            {sessions.map((s) => {
+            {(showHiddenSessions ? orderedSessions : visibleSessions).map((s) => {
               const isActive = s.id === activeSessionId
               const isRenaming = renamingSessionId === s.id
               const displayName =
@@ -435,11 +502,18 @@ export function Sidebar() {
                       >
                         <span className="list-item-main">
                           <span className={`acp-agent-dot ${s.agent_kind}`} />
-                          <span className="truncate">{displayName}</span>
+                          <span className={`truncate ${s.hidden ? 'archived-text' : ''}`}>
+                            {displayName}
+                          </span>
                         </span>
-                        {labels.length > 0 && (
+                        {(s.is_project_main || labels.length > 0) && (
                           <span className="worktree-badges">
-                            <span className="badge badge-muted">{labels[0]}</span>
+                            {s.is_project_main && (
+                              <span className="badge badge-muted mono">MAIN</span>
+                            )}
+                            {labels.length > 0 && (
+                              <span className="badge badge-muted">{labels[0]}</span>
+                            )}
                             {labels.length > 1 && (
                               <span className="badge badge-muted mono">+{labels.length - 1}</span>
                             )}
@@ -459,13 +533,56 @@ export function Sidebar() {
                         >
                           <Pencil size={11} />
                         </button>
+                        <button
+                          type="button"
+                          className="icon-btn"
+                          title={s.hidden ? 'Unhide session' : 'Hide session'}
+                          aria-label={s.hidden ? 'Unhide session' : 'Hide session'}
+                          onClick={() =>
+                            void setSessionHidden({
+                              sessionId: s.id,
+                              nativeSessionId: s.native_session_id,
+                              hidden: !s.hidden,
+                            })
+                          }
+                        >
+                          {s.hidden ? <Eye size={11} /> : <EyeOff size={11} />}
+                        </button>
+                        <button
+                          type="button"
+                          className="icon-btn danger"
+                          title="Delete session and Copilot folder"
+                          aria-label="Delete session and Copilot folder"
+                          onClick={() => confirmDeleteSession(s)}
+                        >
+                          <Trash2 size={11} />
+                        </button>
                       </div>
                     </>
                   )}
                 </div>
               )
             })}
-            {sessions.length === 0 && (
+            {hiddenSessions.length > 0 && (
+              <button
+                type="button"
+                className="sidebar-pulse-btn"
+                onClick={() => setShowHiddenSessions((v) => !v)}
+                data-testid="sidebar-hidden-sessions-toggle"
+              >
+                {showHiddenSessions ? (
+                  <EyeOff size={11} className="muted-icon" />
+                ) : (
+                  <Eye size={11} className="muted-icon" />
+                )}
+                <span className="muted-xs">
+                  {showHiddenSessions
+                    ? `Hide hidden (${hiddenSessions.length})`
+                    : `Show hidden (${hiddenSessions.length})`}
+                </span>
+              </button>
+            )}
+            {visibleSessions.length === 0 && hiddenSessions.length === 0 && (
               <button
                 type="button"
                 className="sidebar-pulse-btn"
