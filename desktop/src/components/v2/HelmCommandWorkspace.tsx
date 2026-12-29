@@ -8,7 +8,6 @@ import {
   FolderPlus,
   GitBranch,
   Layers,
-  MessageSquare,
   Paperclip,
   Send,
   Sparkles,
@@ -302,11 +301,11 @@ export function HelmCommandWorkspace() {
                           </span>
                         )}
                       </div>
-                      {(entry.kindTone === 'running' || entry.kindTone === 'revising') && entry.sessionId ? (
+                      {entry.sessionId ? (
                         <button
                           type="button"
                           className={`hc-status-badge tone-${entry.kindTone} clickable`}
-                          title="Open live Copilot session"
+                          title="Open Copilot session"
                           onClick={() =>
                             void openSessionInLiveChat(
                               entry.projectId,
@@ -316,16 +315,23 @@ export function HelmCommandWorkspace() {
                             )
                           }
                         >
-                          <span className="fd-pulse-dot" />
+                          {(entry.kindTone === 'running' || entry.kindTone === 'revising') && (
+                            <span className="fd-pulse-dot" />
+                          )}
+                          {entry.kindTone === 'merged' && <Check size={11} />}
                           <span>{entry.kindLabel}</span>
                         </button>
-                      ) : entry.card && entry.kindTone === 'needs_you' ? (
+                      ) : entry.card ? (
                         <button
                           type="button"
                           className={`hc-status-badge tone-${entry.kindTone} clickable`}
                           title="Review in Flow Deck"
                           onClick={() => openFlowCard(entry.card!.id)}
                         >
+                          {(entry.kindTone === 'running' || entry.kindTone === 'revising') && (
+                            <span className="fd-pulse-dot" />
+                          )}
+                          {entry.kindTone === 'merged' && <Check size={11} />}
                           <span>{entry.kindLabel}</span>
                         </button>
                       ) : (
@@ -340,8 +346,8 @@ export function HelmCommandWorkspace() {
                     </div>
                     <div className="hc-capsule-title">{entry.title}</div>
                     {entry.subtitle && <div className="hc-capsule-sub">{entry.subtitle}</div>}
-                    <div className="hc-capsule-actions">
-                      {entry.card && (entry.kindTone === 'needs_you' || entry.kindTone === 'revising') && (
+                    {entry.card && (entry.kindTone === 'needs_you' || entry.kindTone === 'revising') && (
+                      <div className="hc-capsule-actions">
                         <button
                           type="button"
                           className="fd-btn-indigo"
@@ -351,25 +357,8 @@ export function HelmCommandWorkspace() {
                           <span>Review in Flow Deck</span>
                           <ArrowRight size={12} />
                         </button>
-                      )}
-                      {entry.sessionId && (
-                        <button
-                          type="button"
-                          className="fd-btn-ghost"
-                          onClick={() =>
-                            void openSessionInLiveChat(
-                              entry.projectId,
-                              entry.worktreeId ?? null,
-                              entry.sessionId ?? null,
-                              { from: 'helm', title: entry.title },
-                            )
-                          }
-                        >
-                          <MessageSquare size={12} />
-                          <span>Peek Live Chat</span>
-                        </button>
-                      )}
-                    </div>
+                      </div>
+                    )}
                   </article>
                 ))}
                 <div ref={streamEndRef} />
