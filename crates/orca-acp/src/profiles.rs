@@ -41,10 +41,34 @@ impl AcpProviderProfile {
         additional_dirs: &[PathBuf],
         isolate_critic: bool,
     ) -> Vec<String> {
+        self.build_spawn_args_for_options(permission_mode, additional_dirs, isolate_critic, &[])
+    }
+
+    pub fn build_spawn_args_for_options(
+        &self,
+        permission_mode: PermissionMode,
+        additional_dirs: &[PathBuf],
+        isolate_critic: bool,
+        available_tools: &[String],
+    ) -> Vec<String> {
         let mut args: Vec<String> = self.base_args.iter().map(|s| (*s).to_string()).collect();
         if self.agent == AgentKind::Copilot && isolate_critic {
             // Keep Copilot's global v7 craft kernel ON for lead/worker/ea; isolate only stateless JSON Critic.
             args.push("--no-custom-instructions".into());
+        }
+        if self.agent == AgentKind::Copilot {
+            let scoped: Vec<&str> = available_tools
+                .iter()
+                .map(String::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .collect();
+            if !scoped.is_empty() {
+                args.push("--available-tools".into());
+                for tool in scoped {
+                    args.push(tool.to_string());
+                }
+            }
         }
         if self.agent == AgentKind::Antigravity && permission_mode == PermissionMode::FullAccess {
             args.push("--yolo".into());
@@ -119,6 +143,19 @@ impl AcpProviderProfile {
         }
         None
     }
+}
+
+pub fn copilot_readonly_tools(include_programmatic: bool) -> Vec<String> {
+    let mut tools = vec![
+        "view".to_string(),
+        "grep".to_string(),
+        "glob".to_string(),
+        "web_fetch".to_string(),
+    ];
+    if include_programmatic {
+        tools.push("run_program".to_string());
+    }
+    tools
 }
 
 pub fn profile_for(agent: AgentKind) -> AcpProviderProfile {

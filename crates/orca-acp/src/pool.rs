@@ -13,6 +13,7 @@ use tokio::sync::{mpsc, Mutex};
 
 pub const DEFAULT_WARM_POOL_MAX_IDLE: usize = 2;
 pub const DEFAULT_WARM_POOL_IDLE_TTL: Duration = Duration::from_secs(120);
+pub const DEFAULT_SUSPENDED_TTL: Duration = Duration::from_secs(30 * 60);
 
 /// Cryptographic seal key for pooling initialized ACP stdio processes.
 /// Covers provider, permission ceiling, canonical cwd, exact sealed env (without per-turn
@@ -22,6 +23,7 @@ pub struct WarmPoolKey {
     pub agent: AgentKind,
     pub permission_mode: PermissionMode,
     pub pool_role: Option<String>,
+    pub tool_profile: Option<String>,
     pub canonical_cwd: PathBuf,
     pub env_sha256: String,
     pub cmd_sha256: String,
@@ -32,6 +34,7 @@ impl WarmPoolKey {
         agent: AgentKind,
         permission_mode: PermissionMode,
         pool_role: Option<&str>,
+        tool_profile: Option<&str>,
         cwd: &std::path::Path,
         sealed_env: &BTreeMap<String, String>,
         bin: &str,
@@ -59,6 +62,7 @@ impl WarmPoolKey {
             agent,
             permission_mode,
             pool_role: pool_role.map(ToOwned::to_owned),
+            tool_profile: tool_profile.map(ToOwned::to_owned),
             canonical_cwd,
             env_sha256,
             cmd_sha256,
@@ -111,6 +115,7 @@ impl WarmAcpPool {
             opts.agent,
             opts.permission_mode,
             opts.pool_role.as_deref(),
+            opts.tool_profile.as_deref(),
             &opts.cwd,
             &sealed_env,
             &bin,
@@ -268,6 +273,14 @@ impl PooledAcpTurn {
         self.session.proc.pid()
     }
 
+    /// Detaches an active turn for durable `decision_fork` suspension without calling
+    /// `session/delete` or cleaning up Copilot's on-disk `session-state/<native_id>`.
+    pub fn detach_for_suspension(mut self) -> Arc<AcpTransportSession> {
+        self.finished = true;
+        self.session.proc.set_event_sink(None);
+        Arc::clone(&self.session)
+    }
+
     /// Ends the turn's ACP session (`session/delete` + Copilot session-state cleanup),
     /// detaches the turn's event sink so event readers exit cleanly, and returns the
     /// underlying stdio process to the pool when `healthy` and still alive.
@@ -306,6 +319,113 @@ impl Drop for PooledAcpTurn {
                     proc.kill().await;
                 });
             }
+        }
+    }
+}
+
+/// Live suspended ACP session parked outside `WarmAcpPool` while waiting for a human
+/// decision (`decision_fork` / `[ORCA_SUSPEND_FOR_CARD]`). Never calls `session/delete`
+/// or `cleanup_copilot_session_state` so `--resume <native_session_id>` remains viable
+/// after TTL eviction or daemon restart.
+pub struct SuspendedSessionEntry {
+    pub card_id: String,
+    pub run_id: String,
+    pub native_session_id: String,
+    pub worktree_path: PathBuf,
+    pub session: Arc<AcpTransportSession>,
+    pub suspended_at: Instant,
+}
+
+pub struct SuspendedSessionRegistry {
+    ttl: Duration,
+    entries: Mutex<BTreeMap<String, SuspendedSessionEntry>>,
+}
+
+impl Default for SuspendedSessionRegistry {
+    fn default() -> Self {
+        Self::new(DEFAULT_SUSPENDED_TTL)
+    }
+}
+
+impl SuspendedSessionRegistry {
+    pub fn new(ttl: Duration) -> Self {
+        Self {
+            ttl,
+            entries: Mutex::new(BTreeMap::new()),
+        }
+    }
+
+    pub async fn suspend(
+        &self,
+        card_id: String,
+        run_id: String,
+        worktree_path: PathBuf,
+        turn: PooledAcpTurn,
+    ) -> String {
+        self.evict_stale().await;
+        let session = turn.detach_for_suspension();
+        let native_session_id = session.native_session_id.clone();
+        let entry = SuspendedSessionEntry {
+            card_id: card_id.clone(),
+            run_id,
+            native_session_id: native_session_id.clone(),
+            worktree_path,
+            session,
+            suspended_at: Instant::now(),
+        };
+        let replaced = self.entries.lock().await.insert(card_id, entry);
+        if let Some(old) = replaced {
+            old.session.proc.kill().await;
+        }
+        native_session_id
+    }
+
+    pub async fn take(&self, card_id: &str) -> Option<SuspendedSessionEntry> {
+        self.evict_stale().await;
+        let entry = self.entries.lock().await.remove(card_id)?;
+        if entry.session.is_alive() {
+            Some(entry)
+        } else {
+            entry.session.proc.kill().await;
+            None
+        }
+    }
+
+    pub async fn len(&self) -> usize {
+        self.evict_stale().await;
+        self.entries.lock().await.len()
+    }
+
+    pub async fn is_empty(&self) -> bool {
+        self.len().await == 0
+    }
+
+    pub async fn evict_stale(&self) {
+        let now = Instant::now();
+        let expired: Vec<SuspendedSessionEntry> = {
+            let mut guard = self.entries.lock().await;
+            let stale_keys: Vec<String> = guard
+                .iter()
+                .filter(|(_, e)| {
+                    !e.session.is_alive() || now.duration_since(e.suspended_at) > self.ttl
+                })
+                .map(|(k, _)| k.clone())
+                .collect();
+            stale_keys.into_iter().filter_map(|k| guard.remove(&k)).collect()
+        };
+        for entry in expired {
+            // Kill process only; preserve on-disk Copilot session state for `--resume`.
+            entry.session.proc.kill().await;
+        }
+    }
+
+    pub async fn shutdown(&self) {
+        let drained: Vec<SuspendedSessionEntry> = {
+            let mut guard = self.entries.lock().await;
+            std::mem::take(&mut *guard).into_values().collect()
+        };
+        for entry in drained {
+            entry.session.proc.kill().await;
         }
     }
 }
@@ -391,6 +511,8 @@ rl.on('line', (line) => {
             require_pinned_model: false,
             pool_role: role.map(ToOwned::to_owned),
             bot_role: role.map(ToOwned::to_owned),
+            tool_profile: None,
+            available_tools: vec![],
             command_override: Some((
                 "node".into(),
                 vec![script.to_string_lossy().into_owned()],
@@ -497,5 +619,81 @@ rl.on('line', (line) => {
 
         pool.shutdown().await;
         assert_eq!(pool.idle_count().await, 0);
+    }
+
+    #[test]
+    fn warm_pool_key_partitions_by_tool_profile() {
+        let env = BTreeMap::new();
+        let k1 = WarmPoolKey::compute(
+            AgentKind::Copilot,
+            PermissionMode::Ask,
+            Some("worker"),
+            Some("default"),
+            std::path::Path::new("."),
+            &env,
+            "copilot",
+            &["--acp".into()],
+        );
+        let k2 = WarmPoolKey::compute(
+            AgentKind::Copilot,
+            PermissionMode::Ask,
+            Some("worker"),
+            Some("readonly"),
+            std::path::Path::new("."),
+            &env,
+            "copilot",
+            &["--acp".into()],
+        );
+        assert_ne!(k1, k2);
+    }
+
+    #[tokio::test]
+    async fn suspended_session_registry_preserves_session_and_evicts_stale() {
+        let dir = tempdir().unwrap();
+        let script = write_mock_pool_acp_script(dir.path());
+        let pool = Arc::new(WarmAcpPool::new(2, Duration::from_secs(60)));
+        let registry = SuspendedSessionRegistry::new(Duration::from_millis(80));
+
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let turn = pool
+            .checkout(
+                make_opts(dir.path().to_path_buf(), &script, PermissionMode::Ask, Some("worker"), "sus"),
+                tx,
+            )
+            .await
+            .unwrap();
+        let orig_sid = turn.session.native_session_id.clone();
+
+        let nid = registry
+            .suspend("card-1".into(), "run-1".into(), dir.path().to_path_buf(), turn)
+            .await;
+        assert_eq!(nid, orig_sid);
+        assert_eq!(pool.idle_count().await, 0, "suspended session must not return to WarmAcpPool");
+
+        let resumed = registry.take("card-1").await.expect("live suspended session should resume");
+        assert_eq!(resumed.native_session_id, orig_sid);
+        let (tx2, rx2) = mpsc::unbounded_channel();
+        resumed.session.proc.set_event_sink(Some(tx2));
+        resumed.session.prompt("after fork").await.unwrap();
+        resumed.session.proc.set_event_sink(None);
+        let out = collect_text(rx2).await;
+        assert!(out.contains("deleted=0"), "suspend must never call session/delete: {out}");
+        resumed.session.close().await.unwrap();
+
+        // Stale eviction kills expired process cleanly.
+        let (tx3, _rx3) = mpsc::unbounded_channel();
+        let turn3 = pool
+            .checkout(
+                make_opts(dir.path().to_path_buf(), &script, PermissionMode::Ask, Some("worker"), "stale"),
+                tx3,
+            )
+            .await
+            .unwrap();
+        registry
+            .suspend("card-stale".into(), "run-2".into(), dir.path().to_path_buf(), turn3)
+            .await;
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert!(registry.take("card-stale").await.is_none());
+        assert_eq!(registry.len().await, 0);
     }
 }

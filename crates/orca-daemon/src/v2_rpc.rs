@@ -70,7 +70,7 @@ pub async fn try_handle_v2_rpc(
 ) -> Option<Result<Value>> {
     let res = match method {
         "v2.dashboard.get" => handle_dashboard_get(v2).await,
-        "v2.helm.dispatch" | "v2.first_mate.dispatch" => handle_first_mate_dispatch(v2, params).await,
+        "v2.helm.dispatch" => handle_helm_dispatch(v2, params).await,
         "v2.cards.list" => handle_cards_list(v2, params),
         "v2.cards.get" => handle_cards_get(v2, params),
         "v2.cards.action" => handle_cards_action(v2, params).await,
@@ -124,13 +124,18 @@ async fn handle_dashboard_get(v2: &V2Runtime) -> Result<Value> {
     }))
 }
 
-async fn handle_first_mate_dispatch(v2: &V2Runtime, params: &Value) -> Result<Value> {
+async fn handle_helm_dispatch(v2: &V2Runtime, params: &Value) -> Result<Value> {
     let prompt = params.get("prompt").and_then(Value::as_str).unwrap_or("").trim();
     if prompt.is_empty() {
         return Err(anyhow!("prompt is required"));
     }
     let project_id = params.get("project_id").and_then(Value::as_str).unwrap_or("default");
     let dispatch_mode = params.get("dispatch_mode").and_then(Value::as_str).unwrap_or("direct");
+    if dispatch_mode == "tournament" {
+        return Err(anyhow!(
+            "3-Way Tournament dispatch mode has been removed; use direct or campaign_pilot"
+        ));
+    }
     let difficulty = params
         .get("difficulty")
         .and_then(Value::as_str)
@@ -158,7 +163,6 @@ async fn handle_first_mate_dispatch(v2: &V2Runtime, params: &Value) -> Result<Va
         params.get("campaign_id").and_then(Value::as_str).map(str::to_string)
     };
     let mode_str = match dispatch_mode {
-        "tournament" => "tournament",
         "campaign_pilot" => "review",
         _ => "linear",
     };
@@ -206,15 +210,11 @@ async fn handle_first_mate_dispatch(v2: &V2Runtime, params: &Value) -> Result<Va
     // Also emit an inbox card summarizing dispatch routing.
     let card_type = if dispatch_mode == "campaign_pilot" {
         "pilot_review"
-    } else if dispatch_mode == "tournament" {
-        "tournament"
     } else {
         "review_verdict"
     };
     let severity = if dispatch_mode == "campaign_pilot" {
         "blue"
-    } else if dispatch_mode == "tournament" {
-        "purple"
     } else {
         "green"
     };
@@ -585,7 +585,7 @@ mod tests {
         // Dispatch a pilot task via v2 RPC.
         let disp = try_handle_v2_rpc(
             &v2,
-            "v2.first_mate.dispatch",
+            "v2.helm.dispatch",
             &json!({
                 "prompt": "Migrate Login.vue to Login.razor",
                 "project_id": "blazor",

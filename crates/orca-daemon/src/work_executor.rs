@@ -29,6 +29,7 @@ use std::collections::BTreeMap;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 use tokio::sync::{broadcast, mpsc, Notify};
@@ -173,6 +174,12 @@ impl WorkAgentRunner for AcpWorkAgentRunner {
                 }
                 dirs
             };
+            let suspend_cwd = req.cwd.clone();
+            let suspend_session_id = req.session_id.clone();
+            let suspend_run_id = req
+                .work_item_id
+                .clone()
+                .unwrap_or_else(|| req.session_id.clone());
             let turn = state
                 .acp_pool
                 .checkout(
@@ -193,6 +200,8 @@ impl WorkAgentRunner for AcpWorkAgentRunner {
                         require_pinned_model: req.require_pinned_model,
                         pool_role: Some(pool_role.to_string()),
                         bot_role: Some(bot_role),
+                        tool_profile: None,
+                        available_tools: vec![],
                         command_override: None,
                     },
                     ev_tx,
@@ -201,6 +210,8 @@ impl WorkAgentRunner for AcpWorkAgentRunner {
                 .map_err(|e| format!("failed to start ACP session: {e}"))?;
 
             let sess_reader = Arc::clone(&turn.session);
+            let suspended_flag = Arc::new(AtomicBool::new(false));
+            let suspended_reader = Arc::clone(&suspended_flag);
             let progress_state = Arc::clone(&state);
             let progress_wi = req.work_item_id.clone();
             let progress_bot = req.owner_bot;
@@ -213,6 +224,11 @@ impl WorkAgentRunner for AcpWorkAgentRunner {
                 while let Some(ev) = ev_rx.recv().await {
                     match ev {
                         AcpEvent::TextDelta { text: chunk } => {
+                            if chunk.contains("[ORCA_SUSPEND_FOR_CARD]")
+                                && !suspended_reader.swap(true, Ordering::SeqCst)
+                            {
+                                let _ = sess_reader.cancel().await;
+                            }
                             if text.len() < MAX_CAPTURED_OUTPUT_CHARS {
                                 let remaining = MAX_CAPTURED_OUTPUT_CHARS - text.len();
                                 if chunk.len() <= remaining {
@@ -226,7 +242,14 @@ impl WorkAgentRunner for AcpWorkAgentRunner {
                                 }
                             }
                         }
-                        AcpEvent::ToolUpdate { name, status, .. } => {
+                        AcpEvent::ToolUpdate { name, status, output, .. } => {
+                            if let Some(ref out) = output {
+                                if out.to_string().contains("[ORCA_SUSPEND_FOR_CARD]")
+                                    && !suspended_reader.swap(true, Ordering::SeqCst)
+                                {
+                                    let _ = sess_reader.cancel().await;
+                                }
+                            }
                             if let (Some(wi_id), Some(bot)) = (&progress_wi, progress_bot) {
                                 let now_inst = Instant::now();
                                 let tool_changed = !name.is_empty() && name != last_tool_name;
@@ -279,13 +302,23 @@ impl WorkAgentRunner for AcpWorkAgentRunner {
             });
 
             let prompt_res = turn.session.prompt(&req.prompt_text).await;
-            turn.finish(prompt_res.is_ok()).await;
+            let was_suspended = suspended_flag.load(Ordering::SeqCst);
+            if was_suspended {
+                let _ = state
+                    .suspended_sessions
+                    .suspend(suspend_session_id, suspend_run_id, suspend_cwd, turn)
+                    .await;
+            } else {
+                turn.finish(prompt_res.is_ok()).await;
+            }
 
             let captured = reader.await.unwrap_or_default();
             let duration_ms = started.elapsed().as_millis() as u64;
 
-            if let Err(err) = prompt_res {
-                return Err(format!("ACP prompt failed: {err}"));
+            if !was_suspended {
+                if let Err(err) = prompt_res {
+                    return Err(format!("ACP prompt failed: {err}"));
+                }
             }
 
             Ok(AgentTurnOutput {
@@ -3157,6 +3190,7 @@ mod tests {
             ],
             consult_counts: Mutex::new(HashMap::new()),
             acp_pool: Arc::new(orca_acp::WarmAcpPool::default()),
+            suspended_sessions: Arc::new(orca_acp::SuspendedSessionRegistry::default()),
             v2: {
                 let v2_dir = std::env::temp_dir().join(format!("orca-v2-test-{}", uuid::Uuid::new_v4().simple()));
                 Arc::new(crate::v2_rpc::V2Runtime::init(&v2_dir, &v2_dir, &v2_dir.join("ledger")).unwrap())

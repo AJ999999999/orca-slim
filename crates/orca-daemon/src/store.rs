@@ -9,10 +9,11 @@ use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-pub const V2_DB_FILENAME: &str = "orca.db";
+pub const V2_DB_FILENAME: &str = "orca-core.db";
+pub const LEGACY_V2_DB_FILENAME: &str = "orca.db";
 
 const V2_SCHEMA_SQL: &str = r#"
-CREATE TABLE IF NOT EXISTS runs (
+CREATE TABLE IF NOT EXISTS v2_runs (
     id TEXT PRIMARY KEY,
     campaign_id TEXT,
     project_id TEXT NOT NULL,
@@ -41,14 +42,14 @@ CREATE TABLE IF NOT EXISTS runs (
     created_at TEXT NOT NULL,
     sealed_at TEXT
 );
-CREATE INDEX IF NOT EXISTS idx_runs_campaign_proj ON runs(campaign_id, project_id, created_at DESC);
-CREATE INDEX IF NOT EXISTS idx_runs_group ON runs(group_id, lifecycle);
-CREATE INDEX IF NOT EXISTS idx_runs_workstream ON runs(workstream_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_v2_runs_campaign_proj ON v2_runs(campaign_id, project_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_v2_runs_group ON v2_runs(group_id, lifecycle);
+CREATE INDEX IF NOT EXISTS idx_v2_runs_workstream ON v2_runs(workstream_id, created_at DESC);
 
-CREATE TABLE IF NOT EXISTS notes (
+CREATE TABLE IF NOT EXISTS v2_notes (
     id TEXT PRIMARY KEY,
     scope TEXT NOT NULL,
-    run_id TEXT REFERENCES runs(id),
+    run_id TEXT REFERENCES v2_runs(id),
     kind TEXT NOT NULL CHECK (kind IN ('fact','decision','dead_end','premise_overturned','friction','grader_miss','waiver','ruling','precedent')),
     subject TEXT NOT NULL,
     body TEXT NOT NULL,
@@ -64,14 +65,14 @@ CREATE TABLE IF NOT EXISTS notes (
     source_event_id TEXT NOT NULL,
     created_at TEXT NOT NULL
 );
-CREATE INDEX IF NOT EXISTS idx_notes_scope_active ON notes(scope, disposition, valid_to, decay DESC);
+CREATE INDEX IF NOT EXISTS idx_v2_notes_scope_active ON v2_notes(scope, disposition, valid_to, decay DESC);
 CREATE VIRTUAL TABLE IF NOT EXISTS notes_fts USING fts5(id UNINDEXED, scope UNINDEXED, subject, body);
 
-CREATE TABLE IF NOT EXISTS cards (
+CREATE TABLE IF NOT EXISTS v2_cards (
     id TEXT PRIMARY KEY,
     campaign_id TEXT,
     project_id TEXT NOT NULL,
-    run_id TEXT REFERENCES runs(id),
+    run_id TEXT REFERENCES v2_runs(id),
     mailbox_folder TEXT NOT NULL DEFAULT 'inbox' CHECK (mailbox_folder IN ('inbox','ea_maintenance','support_queue','zpd_digest','auto_approved','archive')),
     card_type TEXT NOT NULL CHECK (card_type IN ('pilot_review','guard_ask','pushback','review_verdict','tournament','waiver_reminder','sleep_proposal','auto_approved_audit','ea_maintenance','support_triage','zpd_digest')),
     severity TEXT NOT NULL CHECK (severity IN ('red','yellow','blue','purple','green','gray')),
@@ -88,7 +89,7 @@ CREATE TABLE IF NOT EXISTS cards (
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
-CREATE INDEX IF NOT EXISTS idx_cards_mailbox ON cards(mailbox_folder, status, is_flagged DESC, severity, updated_at DESC);
+CREATE INDEX IF NOT EXISTS idx_v2_cards_mailbox ON v2_cards(mailbox_folder, status, is_flagged DESC, severity, updated_at DESC);
 "#;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -352,6 +353,7 @@ impl V2Store {
         fs::create_dir_all(data_dir)?;
         let db_path = data_dir.join(V2_DB_FILENAME);
         let conn = open_configured_db(&db_path)?;
+        migrate_legacy_orca_db_if_needed(&conn, data_dir)?;
         Ok(Self {
             data_dir: data_dir.to_path_buf(),
             db_path,
@@ -523,7 +525,7 @@ impl V2Store {
                     model, model_family, copilot_session_id, skill, worktree_path, precedent_id,
                     lifecycle, kripke, friction_score, handoff_json, milestones_json,
                     unchecked_paths_json, created_at, sealed_at
-             FROM runs WHERE 1=1",
+             FROM v2_runs WHERE 1=1",
         );
         let mut params_vec: Vec<rusqlite::types::Value> = Vec::new();
         if let Some(cid) = campaign_id {
@@ -548,7 +550,7 @@ impl V2Store {
                     model, model_family, copilot_session_id, skill, worktree_path, precedent_id,
                     lifecycle, kripke, friction_score, handoff_json, milestones_json,
                     unchecked_paths_json, created_at, sealed_at
-             FROM runs WHERE id = ?",
+             FROM v2_runs WHERE id = ?",
         )?;
         let mut rows = stmt.query_map([id], map_run_row)?;
         match rows.next() {
@@ -562,7 +564,7 @@ impl V2Store {
         let mut sql = String::from(
             "SELECT id, scope, run_id, kind, subject, body, meta_json, disposition, kripke,
                     valid_to, superseded_by, expires_at, decay, pinned, cluster_key, source_event_id, created_at
-             FROM notes WHERE 1=1",
+             FROM v2_notes WHERE 1=1",
         );
         let mut params_vec: Vec<rusqlite::types::Value> = Vec::new();
         if let Some(s) = scope {
@@ -588,7 +590,7 @@ impl V2Store {
             "SELECT n.id, n.scope, n.run_id, n.kind, n.subject, n.body, n.meta_json, n.disposition, n.kripke,
                     n.valid_to, n.superseded_by, n.expires_at, n.decay, n.pinned, n.cluster_key, n.source_event_id, n.created_at
              FROM notes_fts f
-             JOIN notes n ON n.id = f.id
+             JOIN v2_notes n ON n.id = f.id
              WHERE notes_fts MATCH ?
              ORDER BY n.pinned DESC, n.decay DESC
              LIMIT ?",
@@ -603,7 +605,7 @@ impl V2Store {
             "SELECT id, campaign_id, project_id, run_id, mailbox_folder, card_type, severity,
                     title, summary_json, payload_json, kripke, danger_flags_json, action_hash,
                     is_read, is_flagged, remind_at, status, created_at, updated_at
-             FROM cards WHERE 1=1",
+             FROM v2_cards WHERE 1=1",
         );
         let mut params_vec: Vec<rusqlite::types::Value> = Vec::new();
         if let Some(f) = folder {
@@ -625,7 +627,7 @@ impl V2Store {
             "SELECT id, campaign_id, project_id, run_id, mailbox_folder, card_type, severity,
                     title, summary_json, payload_json, kripke, danger_flags_json, action_hash,
                     is_read, is_flagged, remind_at, status, created_at, updated_at
-             FROM cards WHERE id = ?",
+             FROM v2_cards WHERE id = ?",
         )?;
         let mut rows = stmt.query_map([id], map_card_row)?;
         match rows.next() {
@@ -635,96 +637,81 @@ impl V2Store {
     }
 
     pub fn rebuild_from_jsonl(&self) -> Result<RebuildReport> {
-        let report = rebuild_db(&self.data_dir)?;
-        let new_conn = open_configured_db(&self.db_path)?;
-        let mut guard = self.conn.lock().map_err(|_| anyhow!("orca.db lock poisoned"))?;
-        *guard = new_conn;
-        Ok(report)
+        rebuild_db(&self.data_dir)
     }
 
     pub fn table_counts(&self) -> Result<(usize, usize, usize)> {
-        let conn = self.conn.lock().map_err(|_| anyhow!("orca.db lock poisoned"))?;
-        let runs: i64 = conn.query_row("SELECT COUNT(*) FROM runs", [], |r| r.get(0))?;
-        let notes: i64 = conn.query_row("SELECT COUNT(*) FROM notes", [], |r| r.get(0))?;
-        let cards: i64 = conn.query_row("SELECT COUNT(*) FROM cards", [], |r| r.get(0))?;
+        let conn = self.conn.lock().map_err(|_| anyhow!("orca-core.db lock poisoned"))?;
+        let runs: i64 = conn.query_row("SELECT COUNT(*) FROM v2_runs", [], |r| r.get(0))?;
+        let notes: i64 = conn.query_row("SELECT COUNT(*) FROM v2_notes", [], |r| r.get(0))?;
+        let cards: i64 = conn.query_row("SELECT COUNT(*) FROM v2_cards", [], |r| r.get(0))?;
         Ok((runs as usize, notes as usize, cards as usize))
-    }
-
-    /// Normalizes legacy card/run `project_id` values (e.g. `"orca-slim"`) to the registered
-    /// project UUID and rewrites legacy `" > First Mate > "` breadcrumbs to `" > Helm > "`.
-    pub fn normalize_legacy_records(&self, projects: &[(String, String)]) -> Result<usize> {
-        let known_ids: std::collections::HashSet<&str> =
-            projects.iter().map(|(id, _)| id.as_str()).collect();
-        let by_name: std::collections::HashMap<String, (&str, &str)> = projects
-            .iter()
-            .map(|(id, name)| (name.to_ascii_lowercase(), (id.as_str(), name.as_str())))
-            .collect();
-
-        let mut updated_count = 0usize;
-        let now = Utc::now().to_rfc3339();
-
-        for mut run in self.list_runs(None, None)? {
-            let mut changed = false;
-            if !known_ids.contains(run.project_id.as_str()) {
-                if let Some((canon_id, canon_name)) =
-                    by_name.get(&run.project_id.to_ascii_lowercase())
-                {
-                    run.project_id = (*canon_id).to_string();
-                    if let Ok(mut handoff) = serde_json::from_str::<Value>(&run.handoff_json) {
-                        if let Some(obj) = handoff.as_object_mut() {
-                            obj.insert("project_name".into(), Value::String((*canon_name).to_string()));
-                            run.handoff_json = serde_json::to_string(&handoff)?;
-                        }
-                    }
-                    changed = true;
-                }
-            }
-            if changed {
-                self.upsert_run(&run)?;
-                updated_count += 1;
-            }
-        }
-
-        for mut card in self.list_cards(None, false)? {
-            let mut changed = false;
-            if !known_ids.contains(card.project_id.as_str()) {
-                if let Some((canon_id, canon_name)) =
-                    by_name.get(&card.project_id.to_ascii_lowercase())
-                {
-                    card.project_id = (*canon_id).to_string();
-                    let mut payload =
-                        serde_json::from_str::<Value>(&card.payload_json).unwrap_or_else(|_| Value::Object(Default::default()));
-                    if let Some(obj) = payload.as_object_mut() {
-                        obj.insert("project_id".into(), Value::String((*canon_id).to_string()));
-                        obj.insert("project_name".into(), Value::String((*canon_name).to_string()));
-                        card.payload_json = serde_json::to_string(&payload)?;
-                    }
-                    changed = true;
-                }
-            }
-            if card.summary_json.contains(" > First Mate > ") {
-                card.summary_json = card.summary_json.replace(" > First Mate > ", " > Helm > ");
-                changed = true;
-            }
-            if changed {
-                card.updated_at = now.clone();
-                self.upsert_card(&card)?;
-                updated_count += 1;
-            }
-        }
-
-        Ok(updated_count)
     }
 }
 
-/// Deterministic crash-recovery rebuild: drops/recreates `orca.db` strictly from `projects/*/events.jsonl`.
+/// One-time idempotent migration copying legacy `orca.db` (`runs`/`notes`/`cards`) into
+/// `orca-core.db` (`v2_runs`/`v2_notes`/`v2_cards`), then renaming `orca.db` to `.migrated.bak`.
+fn migrate_legacy_orca_db_if_needed(conn: &Connection, data_dir: &Path) -> Result<()> {
+    let legacy_path = data_dir.join(LEGACY_V2_DB_FILENAME);
+    if !legacy_path.is_file() {
+        return Ok(());
+    }
+    let existing_runs: i64 = conn.query_row("SELECT COUNT(*) FROM v2_runs", [], |r| r.get(0))?;
+    let existing_notes: i64 = conn.query_row("SELECT COUNT(*) FROM v2_notes", [], |r| r.get(0))?;
+    let existing_cards: i64 = conn.query_row("SELECT COUNT(*) FROM v2_cards", [], |r| r.get(0))?;
+    if existing_runs > 0 || existing_notes > 0 || existing_cards > 0 {
+        return Ok(());
+    }
+
+    conn.execute(
+        "ATTACH DATABASE ?1 AS legacy_v2",
+        [legacy_path.to_string_lossy().as_ref()],
+    )?;
+    let migrate_res = (|| -> Result<()> {
+        let has_table = |name: &str| -> bool {
+            conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM legacy_v2.sqlite_master WHERE type='table' AND name=?1)",
+                [name],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap_or(0)
+                != 0
+        };
+        let tx = conn.unchecked_transaction()?;
+        if has_table("runs") {
+            tx.execute_batch("INSERT OR IGNORE INTO v2_runs SELECT * FROM legacy_v2.runs;")?;
+        }
+        if has_table("notes") {
+            tx.execute_batch("INSERT OR IGNORE INTO v2_notes SELECT * FROM legacy_v2.notes;")?;
+            tx.execute_batch(
+                "DELETE FROM notes_fts;
+                 INSERT INTO notes_fts (id, scope, subject, body)
+                 SELECT id, scope, subject, body FROM v2_notes;",
+            )?;
+        }
+        if has_table("cards") {
+            tx.execute_batch("INSERT OR IGNORE INTO v2_cards SELECT * FROM legacy_v2.cards;")?;
+        }
+        tx.commit()?;
+        Ok(())
+    })();
+    let _ = conn.execute("DETACH DATABASE legacy_v2", []);
+    migrate_res?;
+
+    let _ = fs::remove_file(data_dir.join(format!("{LEGACY_V2_DB_FILENAME}-wal")));
+    let _ = fs::remove_file(data_dir.join(format!("{LEGACY_V2_DB_FILENAME}-shm")));
+    let bak_path = data_dir.join(format!("{LEGACY_V2_DB_FILENAME}.migrated.bak"));
+    if bak_path.exists() {
+        let _ = fs::remove_file(&bak_path);
+    }
+    fs::rename(&legacy_path, &bak_path)?;
+    Ok(())
+}
+
+/// Deterministic crash-recovery rebuild: replays `projects/*/events.jsonl` in place into
+/// `v2_runs`, `v2_notes`, and `v2_cards` inside `orca-core.db` without deleting `orca-core.db`.
 pub fn rebuild_db(data_dir: &Path) -> Result<RebuildReport> {
     fs::create_dir_all(data_dir)?;
-    let db_path = data_dir.join(V2_DB_FILENAME);
-    let tmp_path = data_dir.join(format!("{V2_DB_FILENAME}.rebuild.tmp"));
-    let _ = fs::remove_file(&tmp_path);
-
-    let conn = open_configured_db(&tmp_path)?;
     let projects_dir = data_dir.join("projects");
     let mut envelopes: Vec<V2EventEnvelope> = Vec::new();
     if projects_dir.is_dir() {
@@ -747,22 +734,25 @@ pub fn rebuild_db(data_dir: &Path) -> Result<RebuildReport> {
         }
     }
     envelopes.sort_by(|a, b| a.timestamp.cmp(&b.timestamp).then(a.seq.cmp(&b.seq)));
+
+    let db_path = data_dir.join(V2_DB_FILENAME);
+    let conn = open_configured_db(&db_path)?;
+    let tx = conn.unchecked_transaction()?;
+    tx.execute_batch(
+        "DELETE FROM v2_cards;
+         DELETE FROM notes_fts;
+         DELETE FROM v2_notes;
+         DELETE FROM v2_runs;",
+    )?;
     let events_replayed = envelopes.len();
     for env in &envelopes {
-        apply_event(&conn, &env.event)?;
+        apply_event(&tx, &env.event)?;
     }
-    let runs_count: i64 = conn.query_row("SELECT COUNT(*) FROM runs", [], |r| r.get(0))?;
-    let notes_count: i64 = conn.query_row("SELECT COUNT(*) FROM notes", [], |r| r.get(0))?;
-    let cards_count: i64 = conn.query_row("SELECT COUNT(*) FROM cards", [], |r| r.get(0))?;
-    drop(conn);
+    tx.commit()?;
 
-    // Replace existing DB (plus any stale WAL/SHM sidecars).
-    let _ = fs::remove_file(data_dir.join(format!("{V2_DB_FILENAME}-wal")));
-    let _ = fs::remove_file(data_dir.join(format!("{V2_DB_FILENAME}-shm")));
-    if db_path.exists() {
-        let _ = fs::remove_file(&db_path);
-    }
-    fs::rename(&tmp_path, &db_path)?;
+    let runs_count: i64 = conn.query_row("SELECT COUNT(*) FROM v2_runs", [], |r| r.get(0))?;
+    let notes_count: i64 = conn.query_row("SELECT COUNT(*) FROM v2_notes", [], |r| r.get(0))?;
+    let cards_count: i64 = conn.query_row("SELECT COUNT(*) FROM v2_cards", [], |r| r.get(0))?;
 
     Ok(RebuildReport {
         events_replayed,
@@ -820,7 +810,7 @@ fn apply_event(conn: &Connection, event: &V2Event) -> Result<()> {
     match event {
         V2Event::RunUpserted { run } => {
             conn.execute(
-                "INSERT INTO runs (
+                "INSERT INTO v2_runs (
                     id, campaign_id, project_id, bot_id, parent_id, group_id, workstream_id,
                     depends_json, is_critical_path, mode, role, entry_point, difficulty,
                     model, model_family, copilot_session_id, skill, worktree_path, precedent_id,
@@ -876,13 +866,13 @@ fn apply_event(conn: &Connection, event: &V2Event) -> Result<()> {
             sealed_at,
         } => {
             conn.execute(
-                "UPDATE runs SET lifecycle = ?1, kripke = ?2, sealed_at = ?3 WHERE id = ?4",
+                "UPDATE v2_runs SET lifecycle = ?1, kripke = ?2, sealed_at = ?3 WHERE id = ?4",
                 params![lifecycle, kripke, sealed_at, id],
             )?;
         }
         V2Event::NoteUpserted { note } | V2Event::PrecedentCreated { note } => {
             conn.execute(
-                "INSERT INTO notes (
+                "INSERT INTO v2_notes (
                     id, scope, run_id, kind, subject, body, meta_json, disposition, kripke,
                     valid_to, superseded_by, expires_at, decay, pinned, cluster_key, source_event_id, created_at
                 ) VALUES (
@@ -923,25 +913,25 @@ fn apply_event(conn: &Connection, event: &V2Event) -> Result<()> {
             superseded_by,
         } => {
             conn.execute(
-                "UPDATE notes SET valid_to = ?1, superseded_by = ?2 WHERE id = ?3",
+                "UPDATE v2_notes SET valid_to = ?1, superseded_by = ?2 WHERE id = ?3",
                 params![valid_to, superseded_by, id],
             )?;
         }
         V2Event::NoteDecayed { id, decay } => {
             conn.execute(
-                "UPDATE notes SET decay = ?1 WHERE id = ?2 AND pinned = 0",
+                "UPDATE v2_notes SET decay = ?1 WHERE id = ?2 AND pinned = 0",
                 params![decay, id],
             )?;
         }
         V2Event::PrecedentRevoked { id, valid_to } => {
             conn.execute(
-                "UPDATE notes SET valid_to = ?1, disposition = 'rejected' WHERE id = ?2",
+                "UPDATE v2_notes SET valid_to = ?1, disposition = 'rejected' WHERE id = ?2",
                 params![valid_to, id],
             )?;
         }
         V2Event::CardUpserted { card } => {
             conn.execute(
-                "INSERT INTO cards (
+                "INSERT INTO v2_cards (
                     id, campaign_id, project_id, run_id, mailbox_folder, card_type, severity,
                     title, summary_json, payload_json, kripke, danger_flags_json, action_hash,
                     is_read, is_flagged, remind_at, status, created_at, updated_at
@@ -988,25 +978,25 @@ fn apply_event(conn: &Connection, event: &V2Event) -> Result<()> {
             updated_at,
         } => {
             if let Some(v) = mailbox_folder {
-                conn.execute("UPDATE cards SET mailbox_folder = ?1, updated_at = ?2 WHERE id = ?3", params![v, updated_at, id])?;
+                conn.execute("UPDATE v2_cards SET mailbox_folder = ?1, updated_at = ?2 WHERE id = ?3", params![v, updated_at, id])?;
             }
             if let Some(v) = status {
-                conn.execute("UPDATE cards SET status = ?1, updated_at = ?2 WHERE id = ?3", params![v, updated_at, id])?;
+                conn.execute("UPDATE v2_cards SET status = ?1, updated_at = ?2 WHERE id = ?3", params![v, updated_at, id])?;
             }
             if let Some(v) = is_read {
-                conn.execute("UPDATE cards SET is_read = ?1, updated_at = ?2 WHERE id = ?3", params![v, updated_at, id])?;
+                conn.execute("UPDATE v2_cards SET is_read = ?1, updated_at = ?2 WHERE id = ?3", params![v, updated_at, id])?;
             }
             if let Some(v) = is_flagged {
-                conn.execute("UPDATE cards SET is_flagged = ?1, updated_at = ?2 WHERE id = ?3", params![v, updated_at, id])?;
+                conn.execute("UPDATE v2_cards SET is_flagged = ?1, updated_at = ?2 WHERE id = ?3", params![v, updated_at, id])?;
             }
             if let Some(v) = remind_at {
-                conn.execute("UPDATE cards SET remind_at = ?1, updated_at = ?2 WHERE id = ?3", params![v, updated_at, id])?;
+                conn.execute("UPDATE v2_cards SET remind_at = ?1, updated_at = ?2 WHERE id = ?3", params![v, updated_at, id])?;
             }
             if let Some(v) = summary_json {
-                conn.execute("UPDATE cards SET summary_json = ?1, updated_at = ?2 WHERE id = ?3", params![v, updated_at, id])?;
+                conn.execute("UPDATE v2_cards SET summary_json = ?1, updated_at = ?2 WHERE id = ?3", params![v, updated_at, id])?;
             }
             if let Some(v) = payload_json {
-                conn.execute("UPDATE cards SET payload_json = ?1, updated_at = ?2 WHERE id = ?3", params![v, updated_at, id])?;
+                conn.execute("UPDATE v2_cards SET payload_json = ?1, updated_at = ?2 WHERE id = ?3", params![v, updated_at, id])?;
             }
         }
     }
@@ -1335,53 +1325,79 @@ mod tests {
     }
 
     #[test]
-    fn normalize_legacy_records_merges_name_to_uuid_and_rewrites_helm_breadcrumb() {
+    fn rebuild_db_preserves_core_db_tables_in_place() {
         let dir = tempfile::tempdir().unwrap();
+        let core_db_path = dir.path().join(V2_DB_FILENAME);
+        let core_db = orca_storage::CoreDb::open(&core_db_path).unwrap();
+        core_db
+            .upsert_project(&orca_protocol::ProjectRecord {
+                id: "proj-keep".into(),
+                name: "keep-me".into(),
+                root_path: dir.path().to_string_lossy().to_string(),
+                config: orca_protocol::ProjectConfig::default(),
+                updated_at: 1,
+            })
+            .unwrap();
+        drop(core_db);
+
         let store = V2Store::open(dir.path()).unwrap();
         let now = Utc::now().to_rfc3339();
-        let uuid = "1eed3dd3-20ea-4208-b564-eb12914da776";
-
         store
             .upsert_card(&CardRow {
-                id: "card-legacy".into(),
+                id: "card-v2".into(),
                 campaign_id: None,
-                project_id: "orca-slim".into(),
+                project_id: "proj-keep".into(),
                 run_id: None,
-                mailbox_folder: "archive".into(),
+                mailbox_folder: "inbox".into(),
                 card_type: "review_verdict".into(),
                 severity: "green".into(),
-                title: "Legacy card".into(),
-                summary_json: r#"{"header":{"breadcrumb":"orca-slim > First Mate > direct"}}"#.into(),
-                payload_json: r#"{"project_id":"orca-slim"}"#.into(),
+                title: "Rebuild me".into(),
+                summary_json: "{}".into(),
+                payload_json: "{}".into(),
                 kripke: "true".into(),
                 danger_flags_json: "[]".into(),
                 action_hash: None,
-                is_read: 1,
+                is_read: 0,
                 is_flagged: 0,
                 remind_at: None,
-                status: "archived".into(),
+                status: "inbox".into(),
                 created_at: now.clone(),
                 updated_at: now,
             })
             .unwrap();
+        drop(store);
 
-        let count = store
-            .normalize_legacy_records(&[(uuid.to_string(), "orca-slim".to_string())])
+        let report = rebuild_db(dir.path()).unwrap();
+        assert_eq!(report.cards_count, 1);
+        assert!(report.db_path.ends_with(V2_DB_FILENAME));
+
+        let core_after = orca_storage::CoreDb::open(&core_db_path).unwrap();
+        assert!(core_after.get_project("proj-keep").unwrap().is_some());
+    }
+
+    #[test]
+    fn migrates_legacy_orca_db_into_orca_core_db_and_backs_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let legacy_path = dir.path().join(LEGACY_V2_DB_FILENAME);
+        let legacy_conn = Connection::open(&legacy_path).unwrap();
+        legacy_conn
+            .execute_batch(
+                "CREATE TABLE runs (id TEXT PRIMARY KEY, campaign_id TEXT, project_id TEXT NOT NULL, bot_id TEXT, parent_id TEXT, group_id TEXT NOT NULL, workstream_id TEXT NOT NULL, depends_json TEXT NOT NULL, is_critical_path INTEGER NOT NULL, mode TEXT NOT NULL, role TEXT NOT NULL, entry_point TEXT NOT NULL, difficulty TEXT NOT NULL, model TEXT, model_family TEXT, copilot_session_id TEXT, skill TEXT, worktree_path TEXT, precedent_id TEXT, lifecycle TEXT NOT NULL, kripke TEXT NOT NULL, friction_score REAL NOT NULL, handoff_json TEXT NOT NULL, milestones_json TEXT NOT NULL, unchecked_paths_json TEXT NOT NULL, created_at TEXT NOT NULL, sealed_at TEXT);
+                 CREATE TABLE notes (id TEXT PRIMARY KEY, scope TEXT NOT NULL, run_id TEXT, kind TEXT NOT NULL, subject TEXT NOT NULL, body TEXT NOT NULL, meta_json TEXT NOT NULL, disposition TEXT NOT NULL, kripke TEXT NOT NULL, valid_to TEXT, superseded_by TEXT, expires_at TEXT, decay REAL NOT NULL, pinned INTEGER NOT NULL, cluster_key TEXT, source_event_id TEXT NOT NULL, created_at TEXT NOT NULL);
+                 CREATE TABLE cards (id TEXT PRIMARY KEY, campaign_id TEXT, project_id TEXT NOT NULL, run_id TEXT, mailbox_folder TEXT NOT NULL, card_type TEXT NOT NULL, severity TEXT NOT NULL, title TEXT NOT NULL, summary_json TEXT NOT NULL, payload_json TEXT NOT NULL, kripke TEXT NOT NULL, danger_flags_json TEXT NOT NULL, action_hash TEXT, is_read INTEGER NOT NULL, is_flagged INTEGER NOT NULL, remind_at TEXT, status TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+                 INSERT INTO runs VALUES ('r-leg', NULL, 'p1', 'lead', NULL, 'g1', 'w1', '[]', 0, 'linear', 'team_lead', 'chat', 'medium', NULL, NULL, NULL, NULL, NULL, NULL, 'sealed', 'true', 0.0, '{}', '[]', '[]', '2026-12-27T00:00:00Z', NULL);
+                 INSERT INTO notes VALUES ('n-leg', 'p1', 'r-leg', 'fact', 'Legacy', 'Migrated note body', '{}', 'active', 'true', NULL, NULL, NULL, 1.0, 0, NULL, 'e1', '2026-12-27T00:00:00Z');
+                 INSERT INTO cards VALUES ('c-leg', NULL, 'p1', 'r-leg', 'inbox', 'review_verdict', 'green', 'Migrated card', '{}', '{}', 'true', '[]', NULL, 0, 0, NULL, 'inbox', '2026-12-27T00:00:00Z', '2026-12-27T00:00:00Z');",
+            )
             .unwrap();
-        assert_eq!(count, 1);
+        drop(legacy_conn);
 
-        let updated = store.get_card("card-legacy").unwrap().unwrap();
-        assert_eq!(updated.project_id, uuid);
-        assert!(updated.summary_json.contains(" > Helm > "));
-        assert!(!updated.summary_json.contains("First Mate"));
-        let payload: Value = serde_json::from_str(&updated.payload_json).unwrap();
-        assert_eq!(payload["project_id"], uuid);
-        assert_eq!(payload["project_name"], "orca-slim");
-
-        // Second pass is idempotent.
-        let count2 = store
-            .normalize_legacy_records(&[(uuid.to_string(), "orca-slim".to_string())])
-            .unwrap();
-        assert_eq!(count2, 0);
+        let store = V2Store::open(dir.path()).unwrap();
+        assert_eq!(store.table_counts().unwrap(), (1, 1, 1));
+        assert!(store.get_run("r-leg").unwrap().is_some());
+        assert!(store.get_card("c-leg").unwrap().is_some());
+        assert_eq!(store.search_notes_fts("Migrated", 5).unwrap().len(), 1);
+        assert!(!legacy_path.exists());
+        assert!(dir.path().join(format!("{LEGACY_V2_DB_FILENAME}.migrated.bak")).is_file());
     }
 }

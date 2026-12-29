@@ -106,6 +106,12 @@ pub enum AcpEvent {
     UsageUpdate {
         usage: ContextUsage,
     },
+    ForegroundActivity {
+        /// `"turn_start"` | `"assistant_idle"` | `"session_idle"`
+        phase: String,
+        #[serde(default)]
+        aborted: bool,
+    },
     CompactionState {
         /// `"scheduled"` | `"running"` | `"completed"` | `"released"`
         phase: String,
@@ -156,6 +162,10 @@ pub struct AcpLaunchOptions {
     /// Optional headless Orca bot role (`"lead"`, `"worker"`, `"ea"`, `"critic"`, `"probe"`).
     /// `None` marks an interactive human-driven Workbench chat session.
     pub bot_role: Option<String>,
+    /// Optional tool-profile partition tag included in `WarmPoolKey`.
+    pub tool_profile: Option<String>,
+    /// Optional Copilot CLI `--available-tools` allowlist for profile-scoped workers.
+    pub available_tools: Vec<String>,
     /// Optional binary/args override for deterministic tests.
     pub command_override: Option<(String, Vec<String>)>,
 }
@@ -171,6 +181,7 @@ pub(crate) struct InitializedAcpProcess {
     child: Mutex<Child>,
     event_sink: Arc<StdMutex<Option<mpsc::UnboundedSender<AcpEvent>>>>,
     alive: Arc<AtomicBool>,
+    steering_supported: AtomicBool,
     pid: Option<u32>,
 }
 
@@ -268,12 +279,41 @@ impl InitializedAcpProcess {
                     continue;
                 }
 
-                // Incoming notification (`session/update` or `session/usage`)
+                // Incoming notification (`session/update`, `session/usage`, or Copilot runtime event)
                 if method == "session/update" {
                     parse_session_update(&params, &reader_profile, &ev_tx);
                 } else if method == "session/usage" {
                     if let Some(usage) = parse_context_usage(&params) {
                         let _ = ev_tx.send(AcpEvent::UsageUpdate { usage });
+                    }
+                } else if method == "github.com/copilot/sessionEvent" {
+                    // Ignore subagent runtime events carrying `params.agentId`.
+                    if params.get("agentId").is_none() {
+                        match params.get("type").and_then(Value::as_str) {
+                            Some("assistant.turn_start") => {
+                                let _ = ev_tx.send(AcpEvent::ForegroundActivity {
+                                    phase: "turn_start".into(),
+                                    aborted: false,
+                                });
+                            }
+                            Some("assistant.idle") => {
+                                let aborted = params
+                                    .pointer("/data/aborted")
+                                    .and_then(Value::as_bool)
+                                    .unwrap_or(false);
+                                let _ = ev_tx.send(AcpEvent::ForegroundActivity {
+                                    phase: "assistant_idle".into(),
+                                    aborted,
+                                });
+                            }
+                            Some("session.idle") => {
+                                let _ = ev_tx.send(AcpEvent::ForegroundActivity {
+                                    phase: "session_idle".into(),
+                                    aborted: false,
+                                });
+                            }
+                            _ => {}
+                        }
                     }
                 }
             }
@@ -296,11 +336,12 @@ impl InitializedAcpProcess {
             child: Mutex::new(child),
             event_sink,
             alive,
+            steering_supported: AtomicBool::new(false),
             pid,
         });
 
         // ACP `initialize` handshake
-        if let Err(err) = proc
+        let init_res = match proc
             .request(
                 "initialize",
                 json!({
@@ -310,9 +351,18 @@ impl InitializedAcpProcess {
             )
             .await
         {
-            let _ = proc.kill().await;
-            return Err(err);
-        }
+            Ok(res) => res,
+            Err(err) => {
+                let _ = proc.kill().await;
+                return Err(err);
+            }
+        };
+        let steering_supported = init_res
+            .pointer("/_meta/steering/supported")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        proc.steering_supported
+            .store(steering_supported, Ordering::SeqCst);
 
         Ok(proc)
     }
@@ -394,13 +444,19 @@ impl InitializedAcpProcess {
 }
 
 pub(crate) fn client_capabilities_for(opts: &AcpLaunchOptions) -> Value {
+    let mut copilot_meta = serde_json::Map::new();
     if opts.bot_role.is_none() {
+        copilot_meta.insert("interactive".into(), json!(true));
+        if opts.agent == AgentKind::Copilot {
+            copilot_meta.insert(
+                "events".into(),
+                json!(["assistant.turn_start", "assistant.idle", "session.idle"]),
+            );
+        }
         json!({
             "elicitation": { "form": {} },
             "_meta": {
-                "github.com/copilot": {
-                    "interactive": true
-                }
+                "github.com/copilot": Value::Object(copilot_meta)
             }
         })
     } else {
@@ -408,12 +464,17 @@ pub(crate) fn client_capabilities_for(opts: &AcpLaunchOptions) -> Value {
         // instead of hitting `-32001` on `ask_user`, and auto-approve read-only shell probes
         // on Ask-mode roles (`lead`, `ea`, `critic`, `readonly-diag`).
         let approve_ro_shell = opts.permission_mode == PermissionMode::Ask;
+        copilot_meta.insert("interactive".into(), json!(false));
+        copilot_meta.insert("approveReadOnlyShellCommands".into(), json!(approve_ro_shell));
+        if opts.agent == AgentKind::Copilot {
+            copilot_meta.insert(
+                "events".into(),
+                json!(["assistant.turn_start", "assistant.idle", "session.idle"]),
+            );
+        }
         json!({
             "_meta": {
-                "github.com/copilot": {
-                    "interactive": false,
-                    "approveReadOnlyShellCommands": approve_ro_shell
-                }
+                "github.com/copilot": Value::Object(copilot_meta)
             }
         })
     }
@@ -429,10 +490,11 @@ pub(crate) fn resolve_spawn_plan(
         Some((b, a)) => (b.clone(), a.clone()),
         None => (
             profile.binary.to_string(),
-            profile.build_spawn_args_for_role(
+            profile.build_spawn_args_for_options(
                 opts.permission_mode,
                 &opts.additional_dirs,
                 isolate_critic,
+                &opts.available_tools,
             ),
         ),
     };
@@ -707,6 +769,27 @@ impl AcpTransportSession {
         self.proc.is_alive()
     }
 
+    pub fn supports_steering(&self) -> bool {
+        self.proc.steering_supported.load(Ordering::SeqCst)
+    }
+
+    pub async fn steer(&self, text: &str) -> AcpResult<Value> {
+        if !self.supports_steering() {
+            return Err(AcpError::Protocol(
+                "provider does not support _session/steering".into(),
+            ));
+        }
+        self.proc
+            .request(
+                "_session/steering",
+                json!({
+                    "sessionId": self.native_session_id,
+                    "prompt": [{ "type": "text", "text": text }]
+                }),
+            )
+            .await
+    }
+
     pub fn update_capabilities(&self, mut next: AcpSessionCapabilities) {
         if let Ok(mut guard) = self.capabilities.lock() {
             if next.models.is_empty() && !guard.models.is_empty() {
@@ -904,6 +987,8 @@ pub async fn discover_agent_capabilities(
                 require_pinned_model: false,
                 pool_role: None,
                 bot_role: Some("probe".into()),
+                tool_profile: None,
+                available_tools: vec![],
                 command_override,
             },
             ev_tx,
@@ -1482,6 +1567,8 @@ rl.on('line', (line) => {
                 require_pinned_model: false,
                 pool_role: None,
                 bot_role: None,
+                tool_profile: None,
+                available_tools: vec![],
                 command_override: Some((
                     "node".into(),
                     vec![script.to_string_lossy().into_owned()],
@@ -1669,6 +1756,8 @@ rl.on('line', (line) => {
             require_pinned_model: false,
             pool_role: bot_role.map(ToOwned::to_owned),
             bot_role: bot_role.map(ToOwned::to_owned),
+            tool_profile: None,
+            available_tools: vec![],
             command_override: None,
         };
 
@@ -1881,6 +1970,8 @@ for line in sys.stdin:
                 require_pinned_model: false,
                 pool_role: None,
                 bot_role: None,
+                tool_profile: None,
+                available_tools: vec![],
                 command_override: Some((
                     "python".into(),
                     vec![
@@ -1951,6 +2042,8 @@ rl.on('line', (line) => {
                 require_pinned_model: false,
                 pool_role: None,
                 bot_role: None,
+                tool_profile: None,
+                available_tools: vec![],
                 command_override: Some((
                     "node".into(),
                     vec![script.to_string_lossy().into_owned()],
@@ -1980,5 +2073,179 @@ rl.on('line', (line) => {
         assert_eq!(blocks[1]["mimeType"], "image/png");
         assert_eq!(blocks[1]["data"], "iVBORw0KGgo=");
         session.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn acp_steering_and_foreground_activity_events() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("mock-steer-acp.mjs");
+        std::fs::write(
+            &script,
+            r#"
+import readline from 'node:readline';
+const rl = readline.createInterface({ input: process.stdin });
+rl.on('line', (line) => {
+  const msg = JSON.parse(line);
+  if (msg.method === 'initialize') {
+    console.log(JSON.stringify({
+      jsonrpc: '2.0',
+      id: msg.id,
+      result: { protocolVersion: 1, _meta: { steering: { supported: true } } }
+    }));
+  } else if (msg.method === 'session/new') {
+    console.log(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 'steer-1' } }));
+  } else if (msg.method === 'session/set_config_option') {
+    console.log(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { ok: true } }));
+  } else if (msg.method === '_session/steering') {
+    console.log(JSON.stringify({
+      jsonrpc: '2.0',
+      method: 'github.com/copilot/sessionEvent',
+      params: { sessionId: 'steer-1', agentId: 'sub-1', type: 'assistant.idle', data: { aborted: true } }
+    }));
+    console.log(JSON.stringify({
+      jsonrpc: '2.0',
+      method: 'github.com/copilot/sessionEvent',
+      params: { sessionId: 'steer-1', type: 'assistant.idle', data: { aborted: false } }
+    }));
+    console.log(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { outcome: 'injected', echoed: msg.params.prompt[0].text } }));
+  }
+});
+"#,
+        )
+        .unwrap();
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let sess = AcpTransportSession::start(
+            AcpLaunchOptions {
+                session_id: "sess-steer".into(),
+                agent: AgentKind::Copilot,
+                cwd: dir.path().to_path_buf(),
+                additional_dirs: vec![],
+                skill_dirs: vec![],
+                permission_mode: PermissionMode::Ask,
+                model: None,
+                effort: None,
+                context_window: None,
+                instructions_text: None,
+                resume_native_id: None,
+                project_env: BTreeMap::new(),
+                mcp_servers: vec![],
+                require_pinned_model: false,
+                pool_role: None,
+                bot_role: None,
+                tool_profile: None,
+                available_tools: vec![],
+                command_override: Some((
+                    "node".into(),
+                    vec![script.to_string_lossy().into_owned()],
+                )),
+            },
+            tx,
+        )
+        .await
+        .unwrap();
+
+        assert!(sess.supports_steering());
+        let res = sess.steer("focus on tests").await.unwrap();
+        assert_eq!(res["outcome"], "injected");
+        assert_eq!(res["echoed"], "focus on tests");
+
+        let mut foreground = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            if let AcpEvent::ForegroundActivity { phase, aborted } = ev {
+                foreground.push((phase, aborted));
+            }
+        }
+        assert_eq!(foreground, vec![("assistant_idle".to_string(), false)]);
+        sess.close().await.unwrap();
+
+        let script_no = dir.path().join("mock-no-steer.mjs");
+        std::fs::write(
+            &script_no,
+            r#"
+import readline from 'node:readline';
+const rl = readline.createInterface({ input: process.stdin });
+rl.on('line', (line) => {
+  const msg = JSON.parse(line);
+  if (msg.method === 'initialize') {
+    console.log(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1 } }));
+  } else if (msg.method === 'session/new') {
+    console.log(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 'no-steer-1' } }));
+  } else if (msg.method === 'session/set_config_option') {
+    console.log(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { ok: true } }));
+  }
+});
+"#,
+        )
+        .unwrap();
+        let (tx2, _rx2) = mpsc::unbounded_channel();
+        let sess2 = AcpTransportSession::start(
+            AcpLaunchOptions {
+                session_id: "sess-no-steer".into(),
+                agent: AgentKind::Antigravity,
+                cwd: dir.path().to_path_buf(),
+                additional_dirs: vec![],
+                skill_dirs: vec![],
+                permission_mode: PermissionMode::Ask,
+                model: None,
+                effort: None,
+                context_window: None,
+                instructions_text: None,
+                resume_native_id: None,
+                project_env: BTreeMap::new(),
+                mcp_servers: vec![],
+                require_pinned_model: false,
+                pool_role: None,
+                bot_role: None,
+                tool_profile: None,
+                available_tools: vec![],
+                command_override: Some((
+                    "node".into(),
+                    vec![script_no.to_string_lossy().into_owned()],
+                )),
+            },
+            tx2,
+        )
+        .await
+        .unwrap();
+        assert!(!sess2.supports_steering());
+        assert!(sess2.steer("nudge").await.is_err());
+        sess2.close().await.unwrap();
+    }
+
+    #[test]
+    fn available_tools_spawn_args_and_events_subscription() {
+        let opts = AcpLaunchOptions {
+            session_id: "s-tools".into(),
+            agent: AgentKind::Copilot,
+            cwd: PathBuf::from("."),
+            additional_dirs: vec![],
+            skill_dirs: vec![],
+            permission_mode: PermissionMode::Ask,
+            model: None,
+            effort: None,
+            context_window: None,
+            instructions_text: None,
+            resume_native_id: None,
+            project_env: BTreeMap::new(),
+            mcp_servers: vec![],
+            require_pinned_model: false,
+            pool_role: Some("diag".into()),
+            bot_role: Some("worker".into()),
+            tool_profile: Some("readonly".into()),
+            available_tools: crate::copilot_readonly_tools(true),
+            command_override: None,
+        };
+        let (_, _, args, _) = resolve_spawn_plan(&opts, false);
+        let idx = args.iter().position(|a| a == "--available-tools").unwrap();
+        assert_eq!(
+            &args[idx + 1..idx + 6],
+            &["view", "grep", "glob", "web_fetch", "run_program"]
+        );
+        let caps = client_capabilities_for(&opts);
+        assert_eq!(
+            caps["_meta"]["github.com/copilot"]["events"],
+            json!(["assistant.turn_start", "assistant.idle", "session.idle"])
+        );
     }
 }

@@ -103,7 +103,7 @@ enum Commands {
         action: ReviewAction,
     },
     ChaosDrill,
-    /// Deterministically rebuild orca.db from append-only projects/*/events.jsonl.
+    /// Deterministically rebuild orca-core.db (v2_* tables) from append-only projects/*/events.jsonl.
     RebuildDb {
         #[arg(long)]
         data_dir: Option<std::path::PathBuf>,

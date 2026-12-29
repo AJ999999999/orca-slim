@@ -42,17 +42,6 @@ pub fn resolve_ledger_dir() -> PathBuf {
             return PathBuf::from(dir);
         }
     }
-    let legacy = if cfg!(windows) {
-        PathBuf::from("C:/WorkSpace/wiki/ledger")
-    } else {
-        std::env::var_os("HOME")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("."))
-            .join("wiki/ledger")
-    };
-    if legacy.is_dir() {
-        return legacy;
-    }
     crate::work_engine::resolve_data_root().join("memory")
 }
 

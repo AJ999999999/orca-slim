@@ -58,7 +58,7 @@ struct Cli {
     #[arg(long)]
     endpoint: Option<String>,
 
-    /// Deterministic crash-recovery rebuild of orca.db from projects/*/events.jsonl and exit.
+    /// Deterministic crash-recovery rebuild of orca-core.db (v2_* tables) from projects/*/events.jsonl and exit.
     #[arg(long, default_value_t = false)]
     rebuild_db: bool,
 }
@@ -111,14 +111,6 @@ async fn main() -> Result<()> {
         .map(PathBuf::from)
         .unwrap_or_else(|_| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
     let v2 = Arc::new(v2_rpc::V2Runtime::init(&data_dir, &config_root, &ledger_dir)?);
-    if let Ok(projects) = core_db.list_projects() {
-        let pairs: Vec<(String, String)> = projects.into_iter().map(|p| (p.id, p.name)).collect();
-        match v2.store.normalize_legacy_records(&pairs) {
-            Ok(n) if n > 0 => tracing::info!("normalized {n} legacy v2 card/run record(s)"),
-            Ok(_) => {}
-            Err(err) => tracing::warn!("legacy v2 normalization skipped: {err}"),
-        }
-    }
 
     let state = Arc::new(DaemonState {
         endpoint,
@@ -142,6 +134,7 @@ async fn main() -> Result<()> {
         ],
         consult_counts: Mutex::new(HashMap::new()),
         acp_pool: Arc::new(orca_acp::WarmAcpPool::default()),
+        suspended_sessions: Arc::new(orca_acp::SuspendedSessionRegistry::default()),
         v2,
         shutdown: Arc::new(Notify::new()),
     });

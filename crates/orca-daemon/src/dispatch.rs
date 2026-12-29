@@ -6,7 +6,7 @@ use chrono::Utc;
 use orca_acp::{
     discover_agent_capabilities, parse_session_capabilities, AcpEvent, AcpImageAttachment,
     AcpLaunchOptions, AcpModelOption, AcpTransportSession, AgyBrainObserver, CompactionAction,
-    IdleCompactionController, RewindCheckpointService, WarmAcpPool,
+    IdleCompactionController, SuspendedSessionRegistry, WarmAcpPool,
 };
 use orca_context::{
     build_immutable_kernel, compile_prompt_ir, load_skill_index,
@@ -51,6 +51,7 @@ pub struct DaemonState {
     pub consult_semaphores: [Arc<Semaphore>; 2],
     pub consult_counts: Mutex<HashMap<String, u32>>,
     pub acp_pool: Arc<WarmAcpPool>,
+    pub suspended_sessions: Arc<SuspendedSessionRegistry>,
     pub v2: Arc<crate::v2_rpc::V2Runtime>,
     pub shutdown: Arc<Notify>,
 }
@@ -425,6 +426,8 @@ async fn build_interactive_launch_options(
         require_pinned_model: false,
         pool_role: None,
         bot_role: None,
+        tool_profile: None,
+        available_tools: vec![],
         command_override: None,
     }
 }
@@ -631,7 +634,7 @@ async fn dispatch_inner(
     if let Some(mcp_res) = try_handle_mcp(state, method, params.clone()).await {
         return mcp_res;
     }
-    if method == "v2.helm.dispatch" || method == "v2.first_mate.dispatch" {
+    if method == "v2.helm.dispatch" {
         return handle_v2_helm_dispatch_live(state, &params).await;
     }
     if method == "v2.cards.action" {
@@ -1411,20 +1414,6 @@ async fn dispatch_inner(
             // Ensure or transparently revive the live ACP process BEFORE appending to journal
             let acp = ensure_live_session(state, &session_id).await?;
 
-            if let Some(wt) = state
-                .core_db
-                .get_worktree(&rec.worktree_id)
-                .map_err(internal)?
-            {
-                let _ = RewindCheckpointService::capture(
-                    &state.core_db,
-                    &session_id,
-                    &wt.id,
-                    Path::new(&wt.path),
-                    &turn_id,
-                );
-            }
-
             {
                 let mut comp = state.compaction.lock().await;
                 comp.on_turn_start(&session_id, &turn_id);
@@ -1489,6 +1478,55 @@ async fn dispatch_inner(
                 .await;
             });
             Ok(json!({ "turn_id": turn_id, "result": result }))
+        }
+        "session.steer" => {
+            let session_id = req_str(&params, "session_id")?;
+            let text = params
+                .get("text")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .trim()
+                .to_string();
+            if text.is_empty() {
+                return Err((-32602, "session.steer requires non-empty text".into()));
+            }
+            let acp = state.active_sessions.lock().await.get(&session_id).cloned();
+            let Some(acp) = acp else {
+                return Ok(json!({
+                    "outcome": "promptRequired",
+                    "steered": false,
+                    "reason": "noLiveSession"
+                }));
+            };
+            if !acp.supports_steering() {
+                return Ok(json!({
+                    "outcome": "unsupported",
+                    "steered": false
+                }));
+            }
+            let res = acp.steer(&text).await.map_err(internal)?;
+            let outcome = res
+                .get("outcome")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown");
+            let steered = outcome == "injected";
+            if steered {
+                if let Ok(Some(rec)) = state.core_db.get_agent_session(&session_id) {
+                    let _ = state.core_db.append_journal_event(
+                        &session_id,
+                        rec.context_epoch,
+                        None,
+                        "user.steer",
+                        &json!({ "text": text }),
+                        None,
+                    );
+                }
+            }
+            Ok(json!({
+                "outcome": outcome,
+                "steered": steered,
+                "result": res
+            }))
         }
         "session.reply" => {
             let session_id = req_str(&params, "session_id")?;
@@ -2339,10 +2377,8 @@ async fn dispatch_inner(
             Ok(out)
         }
         "session.checkpoints" => {
-            let session_id = req_str(&params, "session_id")?;
-            let cps = RewindCheckpointService::list(&state.core_db, &session_id)
-                .map_err(internal)?;
-            Ok(serde_json::to_value(cps).map_err(internal)?)
+            let _session_id = req_str(&params, "session_id")?;
+            Ok(json!([]))
         }
         "v2.routing.get" => {
             let cache_key = "agent_models:copilot";
@@ -2882,12 +2918,15 @@ async fn dispatch_inner(
                         pinned_count += 1;
                     }
                 } else if e.status == "candidate" && pending_candidates.len() < 12 {
+                    let is_soul = e.scope == "global" && e.kind == "judgment";
+                    if !is_soul {
+                        continue;
+                    }
                     let quote = e
                         .material_facts
                         .first()
                         .map(|f| f.quote.clone())
                         .unwrap_or_default();
-                    let is_soul = e.scope == "global" && e.kind == "judgment";
                     pending_candidates.push(json!({
                         "id": e.id,
                         "kind": e.kind,
@@ -3376,6 +3415,12 @@ async fn handle_v2_helm_dispatch_live(
     if prompt.is_empty() && images.is_empty() {
         return Err((-32602, "prompt or image attachment is required".into()));
     }
+    if params.get("dispatch_mode").and_then(Value::as_str) == Some("tournament") {
+        return Err((
+            -32602,
+            "3-Way Tournament dispatch mode has been removed; use direct or campaign_pilot".into(),
+        ));
+    }
 
     let req_project_id = params
         .get("project_id")
@@ -3691,7 +3736,6 @@ async fn handle_v2_helm_dispatch_live(
             .map(str::to_string)
     };
     let mode_str = match dispatch_mode.as_str() {
-        "tournament" => "tournament",
         "campaign_pilot" => "review",
         _ => "linear",
     };
@@ -3764,13 +3808,6 @@ async fn handle_v2_helm_dispatch_live(
 
     tokio::spawn(async move {
         let turn_id = Uuid::new_v4().to_string();
-        let _ = RewindCheckpointService::capture(
-            &bg_state.core_db,
-            &bg_session_id,
-            &bg_worktree.id,
-            Path::new(&bg_worktree.path),
-            &turn_id,
-        );
         {
             let mut comp = bg_state.compaction.lock().await;
             comp.on_turn_start(&bg_session_id, &turn_id);
@@ -3848,8 +3885,6 @@ async fn handle_v2_helm_dispatch_live(
             ("ungrounded", "red")
         } else if bg_dispatch_mode == "campaign_pilot" {
             ("true", "blue")
-        } else if bg_dispatch_mode == "tournament" {
-            ("true", "purple")
         } else if synth.archetype == "decision" {
             ("true", "yellow")
         } else {
@@ -3885,8 +3920,6 @@ async fn handle_v2_helm_dispatch_live(
 
         let card_type = if bg_dispatch_mode == "campaign_pilot" {
             "pilot_review"
-        } else if bg_dispatch_mode == "tournament" {
-            "tournament"
         } else if kripke != "true" {
             "guard_ask"
         } else {
@@ -4094,8 +4127,6 @@ async fn resynthesize_card_in_place(
         ("ungrounded", "red")
     } else if mode == "campaign_pilot" {
         ("true", "blue")
-    } else if mode == "tournament" {
-        ("true", "purple")
     } else if synth.archetype == "decision" {
         ("true", "yellow")
     } else {

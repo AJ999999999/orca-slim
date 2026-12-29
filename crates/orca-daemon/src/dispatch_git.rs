@@ -1,7 +1,6 @@
 use crate::dispatch::DaemonState;
-use crate::watchers::{publish_git_changed_for_worktree, publish_git_changed_from_report};
+use crate::watchers::publish_git_changed_from_report;
 use chrono::Utc;
-use orca_acp::RewindCheckpointService;
 use orca_context::{build_sealed_child_env, ChildEnvRole, SealedEnvRequest};
 use orca_protocol::{
     DiffCommentRecord, HookTrustStatus, ProjectConfig, TaskFolderMemberInput, WorktreeKind,
@@ -472,51 +471,13 @@ async fn handle_create_task_folder(
 }
 
 async fn handle_rewind_restore(
-    state: &Arc<DaemonState>,
-    params: Value,
+    _state: &Arc<DaemonState>,
+    _params: Value,
 ) -> Result<Value, (i32, String)> {
-    let checkpoint_id = req_str(&params, "checkpoint_id")?;
-    let create_safety_backup = params
-        .get("create_safety_backup")
-        .and_then(Value::as_bool)
-        .unwrap_or(true);
-    let clean_untracked = params
-        .get("clean_untracked")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-
-    let checkpoint = state
-        .core_db
-        .get_rewind_checkpoint(&checkpoint_id)
-        .map_err(internal)?
-        .ok_or_else(|| (-32004, format!("rewind checkpoint not found: {checkpoint_id}")))?;
-
-    let wt = get_worktree_record(state, &checkpoint.worktree_id)?;
-    let wt_id = wt.id.clone();
-    let wt_path = PathBuf::from(&wt.path);
-    let wt_path_for_status = wt_path.clone();
-    let state_clone = Arc::clone(state);
-
-    let res = tokio::task::spawn_blocking(move || {
-        RewindCheckpointService::restore(
-            &state_clone.core_db,
-            &checkpoint,
-            &wt_path,
-            create_safety_backup,
-            clean_untracked,
-        )
-    })
-    .await
-    .map_err(internal)?
-    .map_err(internal)?;
-
-    let ev_bus = state.event_bus.clone();
-    let _ = tokio::task::spawn_blocking(move || {
-        publish_git_changed_for_worktree(&ev_bus, &wt_id, &wt_path_for_status);
-    })
-    .await;
-
-    serde_json::to_value(res).map_err(internal)
+    Err((
+        -32000,
+        "rewind checkpoints removed; use git worktree or copilot /rewind".into(),
+    ))
 }
 
 async fn handle_project_update_config(
@@ -701,8 +662,6 @@ mod tests {
             })
             .unwrap();
 
-        let cp = RewindCheckpointService::capture(&core_db, "s1", "wt1", repo, "turn-1").unwrap();
-
         let state = Arc::new(DaemonState {
             endpoint: "test".into(),
             core_db,
@@ -727,6 +686,7 @@ mod tests {
             ],
             consult_counts: Mutex::new(HashMap::new()),
             acp_pool: Arc::new(orca_acp::WarmAcpPool::default()),
+            suspended_sessions: Arc::new(orca_acp::SuspendedSessionRegistry::default()),
             v2: {
                 let v2_dir = std::env::temp_dir().join(format!("orca-v2-test-{}", uuid::Uuid::new_v4().simple()));
                 Arc::new(crate::v2_rpc::V2Runtime::init(&v2_dir, &v2_dir, &v2_dir.join("ledger")).unwrap())
@@ -767,16 +727,11 @@ mod tests {
             other => panic!("expected GitChanged after unstage, got {other:?}"),
         }
 
-        // 3. session.rewind_restore -> immediate git.changed with dirty_count == 0
-        handle_rewind_restore(&state, json!({ "checkpoint_id": cp.id }))
+        // 3. session.rewind_restore now returns explicit removal error
+        let err = handle_rewind_restore(&state, json!({ "checkpoint_id": "cp-removed" }))
             .await
-            .unwrap();
-        match rx.try_recv().unwrap() {
-            DaemonNotification::GitChanged(gc) => {
-                assert_eq!(gc.worktree_id, "wt1");
-                assert_eq!(gc.dirty_count, 0);
-            }
-            other => panic!("expected GitChanged after rewind_restore, got {other:?}"),
-        }
+            .unwrap_err();
+        assert_eq!(err.0, -32000);
+        assert!(err.1.contains("rewind checkpoints removed"));
     }
 }
