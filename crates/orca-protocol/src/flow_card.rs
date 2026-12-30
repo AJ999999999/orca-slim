@@ -83,6 +83,15 @@ pub enum WorkerCardCapsule {
         #[serde(default)]
         edited_by_human: bool,
     },
+    Briefing {
+        headline: String,
+        #[serde(default)]
+        highlights: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        recommendation: Option<String>,
+        #[serde(default)]
+        suggested_next: Vec<String>,
+    },
     Watchdog {
         severity: String,
         trigger: String,
@@ -98,6 +107,7 @@ impl WorkerCardCapsule {
             Self::BenchmarkPerf { .. } => "benchmark_perf",
             Self::VisualUi { .. } => "visual_ui",
             Self::OutboxAction { .. } => "outbox_action",
+            Self::Briefing { .. } => "briefing",
             Self::Watchdog { .. } => "watchdog",
         }
     }
@@ -181,6 +191,29 @@ impl WorkerCardCapsule {
                 likely_failure_point: truncate_words(&likely_failure_point, 18),
                 rollback_cmd: rollback_cmd.trim().to_string(),
                 edited_by_human,
+            },
+            Self::Briefing {
+                headline,
+                highlights,
+                recommendation,
+                suggested_next,
+            } => Self::Briefing {
+                headline: truncate_words(&headline, 24),
+                highlights: highlights
+                    .into_iter()
+                    .map(|h| h.trim().to_string())
+                    .filter(|h| !h.is_empty())
+                    .take(6)
+                    .map(|h| truncate_words(&h, 30))
+                    .collect(),
+                recommendation: truncate_opt_words(recommendation, 30),
+                suggested_next: suggested_next
+                    .into_iter()
+                    .map(|n| n.trim().to_string())
+                    .filter(|n| !n.is_empty())
+                    .take(4)
+                    .map(|n| truncate_words(&n, 16))
+                    .collect(),
             },
             Self::Watchdog {
                 severity,
@@ -398,6 +431,22 @@ pub struct FlowTelemetry {
     pub critic_badge: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct CardVerificationReview {
+    pub status: String,
+    pub verdict: String,
+    pub answered_prompt: bool,
+    pub reviewer_model: String,
+    pub reviewer_family: String,
+    pub summary: String,
+    #[serde(default)]
+    pub gaps: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suggested_kind: Option<String>,
+    pub verified_at: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct FlowCardHydrated {
@@ -411,6 +460,10 @@ pub struct FlowCardHydrated {
     pub diff_peek: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub diff_full: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub full_report_md: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verification_review: Option<CardVerificationReview>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub code_anchor_snippet: Option<CodeAnchorSnippet>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -473,24 +526,18 @@ pub struct FlowCard {
 /// (~140 tokens vs. verbose JSON Schema) for injection into `SessionStable` PromptIR.
 pub fn render_capsule_ts_contract() -> String {
     r#"namespace orca_card {
-  // Append one fenced ```orca-card JSON object matching WorkerCardCapsule (omit watchdog; host-only).
+  // Append one fenced ```orca-card JSON object (omit watchdog).
+  // Use "briefing" for read-only analysis, status updates, research, or Q&A (0 files edited). Never use "decision_fork" for polite closing recommendations; reserve it strictly when blocked mid-edit.
   type Risk = "low" | "med" | "high";
   type Rev = "yes" | "partial" | "no";
   type OutboxTarget = { type: "deploy_promote" | "jira_reply" | "gitlab_mr"; ref: string };
-  type ForkOption = {
-    title: string; // <=7w
-    recommended?: boolean;
-    gets: string; // <=8w
-    trade_off: string; // <=8w
-    risk: Risk;
-    scope: string;
-    reversible: Rev;
-  };
+  type ForkOption = { title: string; recommended?: boolean; gets: string; trade_off: string; risk: Risk; scope: string; reversible: Rev };
   type WorkerCardCapsule =
-    | { kind: "merge_lite"; impact: string /* <=15w */; silent_decision?: string /* <=15w */; unchecked?: string /* <=15w */; after_merge?: string /* <=12w */ }
-    | { kind: "decision_fork"; anchor: string; discovery: string /* <=18w */; options: ForkOption[] /* <=4 */ }
-    | { kind: "benchmark_perf"; baseline_path: string; candidate_path: string; change_chips: string[] /* <=3, <=4w */; unchecked?: string /* <=15w */ }
-    | { kind: "visual_ui"; report_path: string; unchecked?: string /* <=12w */ }
+    | { kind: "briefing"; headline: string; highlights?: string[]; recommendation?: string; suggested_next?: string[] }
+    | { kind: "merge_lite"; impact: string; silent_decision?: string; unchecked?: string; after_merge?: string }
+    | { kind: "decision_fork"; anchor: string; discovery: string; options: ForkOption[] }
+    | { kind: "benchmark_perf"; baseline_path: string; candidate_path: string; change_chips: string[]; unchecked?: string }
+    | { kind: "visual_ui"; report_path: string; unchecked?: string }
     | { kind: "outbox_action"; targets: OutboxTarget[]; command?: string; message_md?: string; likely_failure_point: string; rollback_cmd: string };
 }"#
         .to_string()
@@ -729,6 +776,15 @@ mod tests {
                 rollback_cmd: "glab mr note delete".into(),
                 edited_by_human: false,
             },
+            WorkerCardCapsule::Briefing {
+                headline: "Workspace status summary".into(),
+                highlights: vec![
+                    "Main line intact".into(),
+                    "No files edited".into(),
+                ],
+                recommendation: Some("Define acceptance threshold first".into()),
+                suggested_next: vec!["Draft threshold doc".into()],
+            },
             WorkerCardCapsule::Watchdog {
                 severity: "critical".into(),
                 trigger: "2-Strike repeated compile failure".into(),
@@ -780,13 +836,14 @@ mod tests {
     fn renders_compact_ts_capsule_and_tool_namespaces() {
         let ts = render_capsule_ts_contract();
         assert!(ts.contains("namespace orca_card"));
+        assert!(ts.contains("\"briefing\""));
         assert!(ts.contains("\"merge_lite\""));
         assert!(ts.contains("\"decision_fork\""));
         assert!(ts.contains("\"benchmark_perf\""));
         assert!(ts.contains("\"visual_ui\""));
         assert!(ts.contains("\"outbox_action\""));
         assert!(ts.contains("risk: Risk"));
-        assert!(ts.len() < 1200, "TS contract should stay compact, got {} bytes", ts.len());
+        assert!(ts.len() < 1400, "TS contract should stay compact, got {} bytes", ts.len());
 
         let tools = render_tool_ts_namespace(
             "orca_work",
@@ -897,5 +954,44 @@ mod tests {
             count += 1;
         }
         assert_eq!(count, 6, "expected 6 shared golden fixtures");
+    }
+
+    #[test]
+    fn briefing_capsule_and_verification_review_round_trip_preserve_markdown() {
+        let raw = r#"## 一、当前主线
+- 最新产物 `Novel_Project_v2/` 完整保留。
+
+```rs
+fn ok() -> bool { true }
+```
+
+```orca-card
+{"kind":"briefing","headline":"工作区状态汇总","highlights":["主线完整","未修改文件"],"recommendation":"先定验收口径","suggested_next":["编写阈值表"]}
+```"#;
+        let mut parser = StreamableCardParser::new();
+        parser.push_delta(raw);
+        let parsed = parser.finish();
+        assert!(!parsed.used_lenient_fallback);
+        assert_eq!(parsed.capsule.as_ref().map(|c| c.kind_str()), Some("briefing"));
+        assert!(parsed.final_text.contains("## 一、当前主线"));
+        assert!(parsed.final_text.contains("fn ok() -> bool { true }"));
+        assert!(!parsed.final_text.contains("orca-card"));
+
+        let review = CardVerificationReview {
+            status: "done".into(),
+            verdict: "aligned".into(),
+            answered_prompt: true,
+            reviewer_model: "DeepSeek V4.1 Flash".into(),
+            reviewer_family: "deepseek".into(),
+            summary: "Directly answered status update request.".into(),
+            gaps: vec![],
+            suggested_kind: Some("briefing".into()),
+            verified_at: "2026-12-29T19:00:00Z".into(),
+        };
+        let encoded = serde_json::to_string(&review).unwrap();
+        let decoded: CardVerificationReview = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, review);
+        assert!(encoded.contains("\"answeredPrompt\":true"));
+        assert!(encoded.contains("\"suggestedKind\":\"briefing\""));
     }
 }

@@ -1383,6 +1383,17 @@ export const v2MediaPreview = (params: {
 export const v2CardsResynthesize = (params: { card_id?: string } = {}) =>
   daemonRpc<{ updated: Record<string, unknown>[] }>('v2.cards.resynthesize', params)
 
+export const v2CardsVerify = (params: { card_id: string; auto_reclassify?: boolean }) =>
+  daemonRpc<{
+    ok: boolean
+    status: string
+    reviewer_model?: string
+    reviewer_family?: string
+  }>('v2.cards.verify', params)
+
+export const v2CardsReclassify = (params: { card_id: string; target_kind: 'briefing' }) =>
+  daemonRpc<{ ok: boolean; card_id: string; kind: string }>('v2.cards.reclassify', params)
+
 export const sessionSetHidden = (params: {
   session_id?: string | null
   native_session_id?: string | null

@@ -89,7 +89,7 @@ pub struct SynthesizedCard {
     pub milestones: Vec<CompressedMilestone>,
 }
 
-pub const SUMMARY_CONTRACT_FOOTER: &str = "\n\n---\nWhen finished, end your final response concisely with:\n- Why: <one sentence rationale>\n- Changed: <comma-separated file paths, or 'none'>\n- Proof: <exact verification command(s) + result>\n- Unproven: <gaps not checked, or 'none'>\n- Silent decisions: <assumptions made, or 'none'>\n- Needs you: <manual steps or numbered decision options with (default), or 'none'>\nOptionally append a compact ```orca-card JSON micro-capsule matching merge_lite | decision_fork | benchmark_perf | visual_ui | outbox_action.";
+pub const SUMMARY_CONTRACT_FOOTER: &str = "\n\n---\nWhen finished, end your final response concisely with:\n- Why: <one sentence rationale>\n- Changed: <comma-separated file paths, or 'none'>\n- Proof: <exact verification command(s) + result>\n- Unproven: <gaps not checked, or 'none'>\n- Silent decisions: <assumptions made, or 'none'>\n- Needs you: <manual steps or numbered decision options with (default), or 'none'>\nOptionally append a compact ```orca-card JSON micro-capsule matching briefing | merge_lite | decision_fork | benchmark_perf | visual_ui | outbox_action.";
 
 /// Harmony-style canonical footer embedding the compact TypeScript `namespace orca_card` contract
 /// from `orca-protocol` (~140 tokens vs. verbose JSON Schema).
@@ -1166,6 +1166,11 @@ pub fn compute_risk_profile(
             "medium",
             format!("{passed_checks} check(s) passed, with explicit unproven gap(s) noted."),
         )
+    } else if file_count == 0 {
+        (
+            "low",
+            "Read-only session; no code changes require verification.".into(),
+        )
     } else {
         ("low", format!("{passed_checks} check(s) passed with no gaps flagged."))
     };
@@ -1659,8 +1664,6 @@ pub fn synthesize_card_from_run(
     let mut unproven = parsed_unproven;
     if let Some(err) = prompt_err {
         unproven.push(truncate_chars(err, 120));
-    } else if unproven.is_empty() && changed_file_stats.is_empty() && choices.is_empty() {
-        unproven.push("Read-only run; no code diff produced".into());
     }
 
     let risk_profile = compute_risk_profile(
@@ -1685,9 +1688,7 @@ pub fn synthesize_card_from_run(
         total_sec,
     };
 
-    let archetype = if !choices.is_empty()
-        || (dispatch_mode == "direct" && !session_mutated && final_report_raw.contains('？'))
-    {
+    let archetype = if !choices.is_empty() {
         "decision"
     } else if !changed_file_stats.is_empty() || dispatch_mode == "campaign_pilot" {
         "merge"
@@ -1921,8 +1922,8 @@ mod tests {
         assert!(card.verification_rows[0].output_excerpt.contains("built in 6.4s"));
         assert_eq!(card.time_breakdown.checks_sec, 7);
         let ev_risk = card.risk_profile.iter().find(|r| r.id == "evidence").unwrap();
-        assert_eq!(ev_risk.rating, "medium");
-        assert!(ev_risk.reason.contains("1 check(s) passed"), "unexpected reason: {}", ev_risk.reason);
+        assert_eq!(ev_risk.rating, "low");
+        assert!(ev_risk.reason.contains("Read-only session"), "unexpected reason: {}", ev_risk.reason);
     }
 
     #[test]
@@ -1982,5 +1983,33 @@ mod tests {
         assert!(card.verification_rows[2].passed);
         assert!(card.verification_rows[2].output_excerpt.contains("[PASS]"));
         assert_eq!(card.time_breakdown.checks_sec, 19);
+    }
+
+    #[test]
+    fn readonly_chinese_status_report_with_question_mark_stays_note_and_low_risk() {
+        let report = "主公，末将已勘遍全 workspace。未改动任何文件。\n\n一、当前主线\n- 最新产物 v2 完整保留。\n\n末将建议：先定验收口径。不知主公可准许出兵？";
+        let events = vec![ev(
+            1,
+            "acp.event",
+            json!({"type": "text_delta", "text": report}),
+            1_000,
+        )];
+        let dir = tempfile::tempdir().unwrap();
+        let card = synthesize_card_from_run(
+            "analyze the codebase and give me status update",
+            &events,
+            dir.path(),
+            "direct",
+            "Hy4.1 flash",
+            "DeepSeek V4.1 Flash",
+            &empty_matzinger(),
+            None,
+            None,
+        );
+        assert_eq!(card.archetype, "note");
+        assert!(card.unproven.is_empty(), "read-only report must not inject fake unproven gap: {:?}", card.unproven);
+        let ev_axis = card.risk_profile.iter().find(|r| r.id == "evidence").unwrap();
+        assert_eq!(ev_axis.rating, "low");
+        assert!(card.risk_profile.iter().all(|r| r.rating == "low"));
     }
 }

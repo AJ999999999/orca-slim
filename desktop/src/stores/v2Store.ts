@@ -10,8 +10,10 @@ import {
   v2CampaignSteer,
   v2CardsAction,
   v2CardsList,
+  v2CardsReclassify,
   v2CardsReply,
   v2CardsResynthesize,
+  v2CardsVerify,
   v2DashboardGet,
   v2HelmDispatch,
   v2ModelsCatalog,
@@ -46,7 +48,10 @@ function ensureDaemonPolling(getState: () => V2State): void {
       const stillActive =
         s.runs.some((r) => r.lifecycle === 'staged') ||
         s.cards.some(
-          (c) => c.resolution?.status === 'revising' || c.flow_card?.status === 'revising',
+          (c) =>
+            c.resolution?.status === 'revising' ||
+            c.flow_card?.status === 'revising' ||
+            c.flow_card?.hydrated?.verificationReview?.status === 'running',
         )
       if (!stillActive && runPollTimer !== null) {
         window.clearInterval(runPollTimer)
@@ -753,6 +758,116 @@ const SEED_CARDS: V2CardRecord[] = [
     created_at: '2026-12-27T09:40:00Z',
     updated_at: '2026-12-27T09:40:00Z',
   },
+  {
+    id: 'card-briefing-status',
+    campaign_id: null,
+    project_id: 'localLLM',
+    project_name: 'localLLM',
+    run_id: null,
+    mailbox_folder: 'inbox',
+    card_type: 'review_verdict',
+    severity: 'green',
+    title: 'analyze the codebase and give me status update',
+    summary: {
+      mailbox_folder: 'inbox',
+      card_type: 'review_verdict',
+      severity: 'green',
+      header: {
+        title: 'analyze the codebase and give me status update',
+        breadcrumb: 'localLLM > Briefing > read-only',
+        executor_model: 'Hy4.1 flash',
+        reviewer_model: 'DeepSeek V4.1 Flash',
+        difficulty: 'easy',
+      },
+      ten_second_box: {
+        done: 'Read-only workspace audit completed with no files modified.',
+        proof: 'No repository files modified; pure status briefing.',
+        unproven: [],
+        silent_decisions: [],
+      },
+      gates: { kripke: 'true', danger_flags: [], unchecked_paths: [], can_quick_approve: true },
+      compressed_milestones: [],
+      attachments: { review_html_path: null, diff_ref: null, tournament_gems: [], second_opinion: null },
+      actions: ['approve'],
+    },
+    diff_preview: '',
+    archetype: 'note',
+    isolated_worktree: false,
+    flow_card: {
+      id: 'card-briefing-status',
+      taskKey: 'LOCA-1C26',
+      projectId: 'localLLM',
+      projectName: 'localLLM',
+      isolatedWorktree: false,
+      kind: 'briefing',
+      priority: 'normal',
+      status: 'needs_you',
+      title: 'analyze the codebase and give me status update',
+      subtitle: 'Hy4.1 flash · Read-only Briefing · 0 files changed · 1m 13s',
+      createdAt: Date.parse('2026-12-29T17:15:00Z'),
+      capsule: {
+        kind: 'briefing',
+        headline: 'Workspace holds two active lines (Tianshen style rewrite v2 and novel_writer/); no files modified.',
+        highlights: [
+          'Tianshen rewrite v2 keeps 14 chapters (50,513 chars) with 94% sentence-length match.',
+          'Comma, conjunction, and dialogue ratios still diverge from the reference baseline.',
+          'novel_writer/ is at HEAD 4904f62 with 9/18 scenes approved and README status outdated.',
+        ],
+        recommendation: 'Define explicit acceptance thresholds before starting another rewrite pass.',
+        suggested_next: [
+          'Draft style acceptance threshold table',
+          'Update outdated novel_writer README status',
+          'Run mechanical punctuation calibration on v2',
+        ],
+      },
+      obligations: [],
+      pinnedAnnotations: [],
+      thread: [],
+      hydrated: {
+        fullReportMd:
+          'Inspected the entire workspace. This is a **local LLM inference + novel style** research folder; only `novel_writer/` is a Git repo. **No files were modified.**\n\n### 1. Active Mainline (`STATE.md` 2026-12-26)\n- **Goal:** Match 《天神下凡》 style across Preface + Chapters 1–13.\n- **Latest output:** `Novel_Project_Vol1_Rewrite_TianshenStyle_v2/` (14 chapters, 50,513 chars) and `00_Style_Match_Report_v2.md`.\n- **Metrics:** Average sentence length `57.0` vs `60.5` (`94%`), `0` 18-char overlaps, while comma density (`63.7` vs `53.4`) and dialogue ratio (`32.3%` vs `24.7%`) still diverge.\n\n### 2. Corpora & Local Inference\n- Clean corpora under `extract_tianshenxiafan/`, `extract_ouzhou/`, `extract_laoshiren/` (`685` world model files).\n- Local stack: `llama-cpp b13369`, 3 GGUF models, and `15` finetuning scripts. No `llama-server` currently running.\n\n### 3. Secondary Line (`novel_writer/`)\n- HEAD `4904f62` with 2 untracked files (`output/notebook_upload/`, `output/stage1_story_bible.md`).\n- Live `--status`: `18` beats, `9/18` scenes approved (`11,840` chars); `README.md:131-132` still claims `30/30` scenes.\n\n**Recommendation:** Lock quantitative acceptance thresholds first, then run one mechanical calibration pass on v2.',
+        riskRadar: {
+          level: 'low',
+          score: 7,
+          axes: [
+            { axis: 'Blast radius', score: 1, reason: 'Read-only session; no repository files modified.' },
+            { axis: 'Behavior', score: 1, reason: 'No behavioral change to code.' },
+            { axis: 'Undo', score: 1, reason: 'Nothing to revert.' },
+            { axis: 'Evidence', score: 1, reason: 'Read-only session; no code changes require verification.' },
+            { axis: 'Sensitivity', score: 1, reason: 'No auth, crypto, or security-boundary files touched.' },
+            { axis: 'Novelty', score: 1, reason: 'Follows existing repository patterns and tokens.' },
+            { axis: 'Dependencies', score: 1, reason: 'No new external dependencies introduced.' },
+          ],
+        },
+        verificationReview: {
+          status: 'done',
+          verdict: 'aligned',
+          answeredPrompt: true,
+          reviewerModel: 'DeepSeek V4.1 Flash',
+          reviewerFamily: 'deepseek',
+          summary: 'Directly answered your status update ask with concrete workspace metrics and file paths. Correctly classified as Briefing with no code risk.',
+          gaps: [],
+          suggestedKind: 'briefing',
+          verifiedAt: '2026-12-29T17:16:30Z',
+        },
+        telemetry: {
+          workSec: 73,
+          checksSec: 0,
+          reviewSec: 8,
+          credits: 0.4,
+          criticBadge: 'DeepSeek V4.1 Flash',
+        },
+      },
+    },
+    living_handoff: makeHandoff('ws:briefing', 'Status update briefing', ['Audited workspace'], [], [], 'Review findings', 1),
+    replies: [],
+    is_read: false,
+    is_flagged: false,
+    remind_at: null,
+    status: 'inbox',
+    created_at: '2026-12-29T17:15:00Z',
+    updated_at: '2026-12-29T17:16:30Z',
+  },
 ]
 
 const SEED_DAG: V2DagNode[] = [
@@ -1074,6 +1189,8 @@ interface V2State {
   ) => Promise<void>
   rerunBenchCard: (id: string) => Promise<void>
   resynthesizeCard: (id: string) => Promise<void>
+  verifyCard: (id: string) => Promise<void>
+  reclassifyCard: (id: string, targetKind: 'briefing') => Promise<void>
   clearDispatchError: () => void
   performCardAction: (
     id: string,
@@ -1512,6 +1629,143 @@ export const useV2Store = create<V2State>((set, get) => ({
       await get().refreshFromDaemon()
     } catch {
       // keep existing card state if daemon cannot resynthesize right now
+    }
+  },
+
+  verifyCard: async (id) => {
+    const now = new Date().toISOString()
+    set((s) => ({
+      cards: s.cards.map((c) => {
+        if (c.id !== id || !c.flow_card) return c
+        return {
+          ...c,
+          flow_card: {
+            ...c.flow_card,
+            hydrated: {
+              ...c.flow_card.hydrated,
+              verificationReview: {
+                status: 'running',
+                verdict: 'pending',
+                answeredPrompt: false,
+                reviewerModel: c.summary.header.reviewer_model ?? 'orthogonal reviewer',
+                reviewerFamily: 'orthogonal',
+                summary: 'Independently checking worker output against your prompt…',
+                gaps: [],
+                verifiedAt: now,
+              },
+            },
+          },
+        }
+      }),
+    }))
+
+    if (!hasElectronBridge()) {
+      window.setTimeout(() => {
+        set((s) => ({
+          cards: s.cards.map((c) => {
+            if (c.id !== id || !c.flow_card) return c
+            const isForkNoDiff =
+              c.flow_card.kind === 'decision_fork' && (c.changed_file_stats?.length ?? 0) === 0
+            return {
+              ...c,
+              flow_card: {
+                ...c.flow_card,
+                hydrated: {
+                  ...c.flow_card.hydrated,
+                  verificationReview: {
+                    status: 'done',
+                    verdict: isForkNoDiff ? 'misaligned' : 'aligned',
+                    answeredPrompt: true,
+                    reviewerModel: 'DeepSeek V4.1 Flash',
+                    reviewerFamily: 'deepseek',
+                    summary: isForkNoDiff
+                      ? 'Worker answered your question without modifying files; Briefing is a better fit than Decision Fork.'
+                      : 'Independent check confirms the card summary aligns with the worker report and evidence.',
+                    gaps: isForkNoDiff ? ['Card kind was decision_fork on a read-only run'] : [],
+                    suggestedKind: isForkNoDiff ? 'briefing' : undefined,
+                    verifiedAt: new Date().toISOString(),
+                  },
+                },
+              },
+            }
+          }),
+        }))
+      }, 350)
+      return
+    }
+
+    try {
+      await v2CardsVerify({ card_id: id, auto_reclassify: true })
+      await get().refreshFromDaemon()
+      ensureDaemonPolling(get)
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Verification request failed.'
+      set((s) => ({
+        cards: s.cards.map((c) => {
+          if (c.id !== id || !c.flow_card) return c
+          return {
+            ...c,
+            flow_card: {
+              ...c.flow_card,
+              hydrated: {
+                ...c.flow_card.hydrated,
+                verificationReview: {
+                  status: 'error',
+                  verdict: 'error',
+                  answeredPrompt: false,
+                  reviewerModel: c.summary.header.reviewer_model ?? 'reviewer',
+                  reviewerFamily: 'orthogonal',
+                  summary: msg,
+                  gaps: [],
+                  verifiedAt: new Date().toISOString(),
+                },
+              },
+            },
+          }
+        }),
+      }))
+    }
+  },
+
+  reclassifyCard: async (id, targetKind) => {
+    set((s) => ({
+      cards: s.cards.map((c) => {
+        if (c.id !== id || !c.flow_card) return c
+        const fc = c.flow_card
+        const headline =
+          fc.capsule.kind === 'decision_fork'
+            ? fc.capsule.discovery || fc.title
+            : fc.capsule.kind === 'merge_lite'
+              ? fc.capsule.impact || fc.title
+              : fc.title
+        const suggestedNext =
+          fc.capsule.kind === 'decision_fork'
+            ? fc.capsule.options.slice(0, 4).map((o) => o.title)
+            : []
+        return {
+          ...c,
+          archetype: 'note',
+          severity: 'green',
+          flow_card: {
+            ...fc,
+            kind: targetKind,
+            capsule: {
+              kind: 'briefing',
+              headline,
+              highlights: fc.hydrated.whatChanged ?? [],
+              suggested_next: suggestedNext,
+            },
+          },
+        }
+      }),
+    }))
+
+    if (!hasElectronBridge()) return
+    try {
+      await v2CardsReclassify({ card_id: id, target_kind: targetKind })
+      await get().refreshFromDaemon()
+    } catch {
+      void get().refreshFromDaemon()
     }
   },
 

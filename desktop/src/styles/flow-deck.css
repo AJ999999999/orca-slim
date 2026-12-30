@@ -2584,6 +2584,218 @@ button.fd-bg-worker-row.clickable:hover {
   color: var(--muted-foreground);
 }
 
+/* ==========================================================================
+   Universal Briefing Primitive, Card | Full Report Toggle & Re-Verify Banner
+   Strictly matte reading surfaces (backdrop-filter: none) + tokens.css only.
+   ========================================================================== */
+.fd-kind-briefing {
+  background: rgba(82, 209, 235, 0.16);
+  color: var(--lg-accent-cyan);
+}
+
+.light .fd-kind-briefing {
+  color: #0369a1;
+}
+
+.fd-card-head-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1-5);
+  flex-wrap: wrap;
+}
+
+.fd-view-seg {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-0-5);
+  height: var(--control-h-sm);
+  padding: var(--space-0-5);
+  border-radius: var(--radius-sm);
+  background: var(--lg-segment-track);
+  border: var(--lg-hairline-width) solid var(--lg-hairline);
+  backdrop-filter: none;
+}
+
+.fd-view-seg-btn {
+  display: inline-flex;
+  align-items: center;
+  height: var(--control-h-xs);
+  padding-inline: var(--space-2);
+  border: none;
+  border-radius: var(--radius-xs);
+  background: transparent;
+  color: var(--muted-foreground);
+  font-size: var(--text-2xs);
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background var(--motion-hover), color var(--motion-hover);
+}
+
+.fd-view-seg-btn:hover {
+  color: var(--foreground);
+}
+
+.fd-view-seg-btn.active {
+  background: var(--tab-active);
+  color: var(--foreground);
+  font-weight: 600;
+}
+
+.fd-verify-trigger {
+  height: var(--control-h-sm);
+  padding-inline: var(--space-2);
+  font-size: var(--text-2xs);
+}
+
+.fd-verify-banner {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1-5);
+  padding: var(--space-2-5) var(--space-3);
+  border-radius: var(--radius-md);
+  background: var(--lg-inset-card);
+  border: var(--lg-hairline-width) solid var(--lg-hairline-strong);
+  backdrop-filter: none;
+}
+
+.fd-verify-banner.verdict-aligned {
+  border-color: var(--status-success-border);
+  background: var(--status-success-bg);
+}
+
+.fd-verify-banner.verdict-partial,
+.fd-verify-banner.verdict-misaligned,
+.fd-verify-banner.verdict-error {
+  border-color: var(--lg-banner-amber-border);
+  background: var(--lg-banner-amber-bg);
+}
+
+.fd-verify-banner.verdict-running {
+  border-color: var(--lg-accent-blue);
+}
+
+.fd-verify-pill {
+  display: inline-flex;
+  align-items: center;
+  height: var(--control-h-xs);
+  padding-inline: var(--space-1-5);
+  border-radius: var(--radius-pill);
+  font-size: var(--text-3xs);
+  font-weight: 700;
+  letter-spacing: 0.03em;
+  white-space: nowrap;
+  background: var(--lg-segment-track);
+  color: var(--foreground);
+}
+
+.fd-verify-pill.verdict-aligned {
+  color: var(--status-success);
+}
+
+.fd-verify-pill.verdict-partial,
+.fd-verify-pill.verdict-misaligned,
+.fd-verify-pill.verdict-error {
+  color: var(--status-warning-text);
+}
+
+.fd-verify-pill.verdict-running {
+  color: var(--lg-accent-blue);
+}
+
+.fd-verify-summary {
+  font-size: var(--text-xs);
+  line-height: var(--leading-normal);
+  color: var(--foreground);
+}
+
+.fd-verify-gaps {
+  margin: var(--space-0);
+  padding-left: var(--space-4);
+  font-size: var(--text-2xs);
+  line-height: var(--leading-normal);
+  color: var(--muted-foreground);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-0-5);
+}
+
+.fd-report-body {
+  flex-shrink: 0;
+  min-width: 0;
+  overflow-x: auto;
+  backdrop-filter: none;
+}
+
+.fd-report-body .acp-markdown {
+  font-size: var(--text-xs);
+  line-height: var(--leading-relaxed);
+  color: var(--foreground);
+}
+
+.fd-report-body .acp-markdown h1,
+.fd-report-body .acp-markdown h2,
+.fd-report-body .acp-markdown h3,
+.fd-report-body .acp-markdown h4 {
+  margin-top: var(--space-3);
+  margin-bottom: var(--space-1);
+  font-size: var(--text-sm);
+  font-weight: 600;
+  line-height: var(--leading-snug);
+}
+
+.fd-report-body .acp-markdown h1:first-child,
+.fd-report-body .acp-markdown h2:first-child,
+.fd-report-body .acp-markdown h3:first-child,
+.fd-report-body .acp-markdown p:first-child {
+  margin-top: var(--space-0);
+}
+
+.fd-report-body .acp-markdown ul,
+.fd-report-body .acp-markdown ol {
+  margin: var(--space-1) var(--space-0) var(--space-2) var(--space-0);
+  padding-left: var(--space-4);
+}
+
+.fd-report-body .acp-markdown li {
+  margin-bottom: var(--space-1);
+}
+
+.fd-report-body .acp-markdown code {
+  font-family: var(--font-mono);
+  font-size: var(--text-2xs);
+  padding: var(--space-0) var(--space-1);
+  border-radius: var(--radius-xs);
+  background: var(--chat-inline-code-surface);
+  border: var(--lg-hairline-width) solid var(--chat-inline-code-border);
+}
+
+.fd-next-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-1-5);
+}
+
+.fd-next-chip {
+  display: inline-flex;
+  align-items: center;
+  min-height: var(--control-h-sm);
+  padding: var(--space-1) var(--space-2-5);
+  border-radius: var(--radius-pill);
+  border: var(--lg-hairline-width) solid var(--lg-hairline-strong);
+  background: var(--lg-inset-matte);
+  color: var(--foreground);
+  font-size: var(--text-2xs);
+  text-align: left;
+  cursor: pointer;
+  transition: border-color var(--motion-hover), background var(--motion-hover);
+}
+
+.fd-next-chip:hover {
+  border-color: var(--lg-accent-blue);
+  background: var(--pill-hover-bg);
+}
+
 @media (max-width: 639px) {
   .fd-helm-peek,
   .hc-edge-peek {

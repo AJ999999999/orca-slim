@@ -71,10 +71,6 @@ fn truncate_words(s: &str, max_words: usize) -> String {
     }
 }
 
-/// Canonical capsule extraction delegated to `orca_protocol::StreamableCardParser`
-/// (single Rust codec; rejects host-only `watchdog` capsules emitted by workers).
-pub use orca_protocol::extract_worker_capsule;
-
 /// Deterministic fallback converting `SynthesizedCard` into a strict word-capped capsule
 /// within `PROSE_RESCUE_MAX_TOKENS` (~180 words) when a worker omitted a JSON capsule.
 pub fn rescue_prose_to_capsule(synth: &SynthesizedCard) -> (WorkerCardCapsule, bool) {
@@ -118,6 +114,24 @@ pub fn rescue_prose_to_capsule(synth: &SynthesizedCard) -> (WorkerCardCapsule, b
                 .unwrap_or_default(),
             discovery: truncate_words(&discovery, PROSE_RESCUE_MAX_TOKENS.min(18)),
             options,
+        }
+        .sanitize_word_caps();
+        return (cap, true);
+    }
+
+    if synth.archetype == "note"
+        || (synth.changed_file_stats.is_empty() && synth.archetype != "decision")
+    {
+        let headline_src = if !synth.story.why.trim().is_empty() {
+            synth.story.why.as_str()
+        } else {
+            synth.done_line.as_str()
+        };
+        let cap = WorkerCardCapsule::Briefing {
+            headline: truncate_words(headline_src, 24),
+            highlights: synth.story.what_changed.iter().take(6).cloned().collect(),
+            recommendation: None,
+            suggested_next: synth.story.obligations.iter().take(4).cloned().collect(),
         }
         .sanitize_word_caps();
         return (cap, true);
@@ -674,9 +688,18 @@ pub fn build_flow_card_from_synthesis(
     ctx: FlowCardBuildCtx<'_>,
     synth: &SynthesizedCard,
 ) -> (FlowCard, bool) {
-    let (capsule, used_rescue) = match extract_worker_capsule(&synth.final_report) {
+    let mut parser = orca_protocol::StreamableCardParser::new();
+    parser.push_delta(&synth.final_report);
+    let parsed_stream = parser.finish();
+    let (capsule, used_rescue) = match parsed_stream.capsule {
         Some(cap) => (cap, false),
         None => rescue_prose_to_capsule(synth),
+    };
+    let clean_report_md = parsed_stream.final_text.trim();
+    let full_report_md = if clean_report_md.is_empty() {
+        None
+    } else {
+        Some(truncate_utf8_bytes(clean_report_md, 16 * 1024))
     };
 
     let touched_files: Vec<FlowTouchedFile> = synth
@@ -756,6 +779,7 @@ pub fn build_flow_card_from_synthesis(
         } else {
             Some(truncate_utf8_bytes(ctx.raw_diff, 24 * 1024))
         },
+        full_report_md,
         proof_pills: if proof_pills.is_empty() {
             None
         } else {
@@ -818,7 +842,9 @@ pub fn build_flow_card_from_synthesis(
             hydrated.outbox_id = Some(format!("outbox-{}", &sha[..16]));
             hydrated.payload_sha256 = Some(sha);
         }
-        WorkerCardCapsule::MergeLite { .. } | WorkerCardCapsule::Watchdog { .. } => {}
+        WorkerCardCapsule::MergeLite { .. }
+        | WorkerCardCapsule::Briefing { .. }
+        | WorkerCardCapsule::Watchdog { .. } => {}
     }
 
     let card = FlowCard {
@@ -846,6 +872,54 @@ pub fn build_flow_card_from_synthesis(
     };
 
     (card, used_rescue)
+}
+
+/// Reclassifies a card (typically a misclassified read-only `decision_fork`) into the
+/// universal `briefing` archetype while preserving prior options as `suggested_next`
+/// and keeping `full_report_md` and `verification_review` intact.
+pub fn reclassify_card_to_briefing(card: &mut FlowCard, headline_override: Option<&str>) {
+    let (fallback_headline, highlights, suggested_next) = match &card.capsule {
+        WorkerCardCapsule::DecisionFork {
+            discovery, options, ..
+        } => (
+            if discovery.trim().is_empty() {
+                card.title.clone()
+            } else {
+                discovery.clone()
+            },
+            Vec::new(),
+            options.iter().take(4).map(|o| o.title.clone()).collect(),
+        ),
+        WorkerCardCapsule::MergeLite { impact, .. } => (
+            if impact.trim().is_empty() {
+                card.title.clone()
+            } else {
+                impact.clone()
+            },
+            card.hydrated.what_changed.clone().unwrap_or_default(),
+            Vec::new(),
+        ),
+        WorkerCardCapsule::Briefing {
+            headline,
+            highlights,
+            suggested_next,
+            ..
+        } => (headline.clone(), highlights.clone(), suggested_next.clone()),
+        _ => (card.title.clone(), Vec::new(), Vec::new()),
+    };
+    let headline = headline_override
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or(fallback_headline);
+    card.capsule = WorkerCardCapsule::Briefing {
+        headline,
+        highlights,
+        recommendation: None,
+        suggested_next,
+    }
+    .sanitize_word_caps();
+    card.kind = "briefing".into();
 }
 
 /// Host-generated 2-Strike Watchdog card (0 LLM calls).
@@ -1245,5 +1319,89 @@ mod tests {
         assert_eq!(card.hydrated.proof_pills.as_ref().unwrap()[0].command.as_deref(), Some("npm run build"));
         assert_eq!(card.hydrated.proof_pills.as_ref().unwrap()[0].summary.as_deref(), Some("built in 5s"));
         assert!(card.hydrated.diff_full.unwrap().contains("attachments.ts"));
+    }
+
+    #[test]
+    fn briefing_hydration_preserves_full_report_and_reclassify_keeps_options() {
+        let dir = tempfile::tempdir().unwrap();
+        let report = "## 一、当前主线\n- `novel_writer/` 正常。\n\n```orca-card\n{\"kind\":\"briefing\",\"headline\":\"工作区现状汇总\",\"highlights\":[\"主线完整\"]}\n```";
+        let mut synth = sample_synth(report);
+        synth.archetype = "note".into();
+        synth.risk_profile = crate::card_synthesis::compute_risk_profile(
+            &[],
+            &[],
+            &crate::gate::MatzingerReport {
+                kripke: crate::store::KripkeState::True,
+                danger_flags: vec![],
+                assertion_delta: 0,
+                unauthorized_test_or_ci_edits: vec![],
+                added_suppressions: vec![],
+            },
+            "true",
+            &[],
+        );
+
+        let (card, used_rescue) = build_flow_card_from_synthesis(
+            FlowCardBuildCtx {
+                card_id: "b1".into(),
+                task_key: "LOCA-1".into(),
+                project_id: "p1".into(),
+                project_name: "localLLM".into(),
+                branch: None,
+                isolated_worktree: false,
+                priority: "normal".into(),
+                title: "Status update".into(),
+                subtitle: "Hy4.1".into(),
+                created_at: 1,
+                session_id: None,
+                worktree_id: None,
+                worktree_root: dir.path(),
+                data_dir: dir.path(),
+                base_sha: None,
+                cli_version: "1.0.129",
+                raw_diff: "",
+                critic_badge: None,
+                raw_log_ref: None,
+            },
+            &synth,
+        );
+        assert!(!used_rescue);
+        assert_eq!(card.kind, "briefing");
+        let full = card.hydrated.full_report_md.as_deref().unwrap();
+        assert!(full.contains("## 一、当前主线"));
+        assert!(!full.contains("orca-card"));
+        let rr = card.hydrated.risk_radar.as_ref().unwrap();
+        assert_eq!(rr.level, "low");
+        assert_eq!(rr.score, 7);
+
+        let mut fork_card = card.clone();
+        fork_card.kind = "decision_fork".into();
+        fork_card.capsule = WorkerCardCapsule::DecisionFork {
+            anchor: "report.md:88".into(),
+            discovery: "v2 drifted on punctuation".into(),
+            options: vec![DecisionForkOption {
+                title: "机械校准v2".into(),
+                recommended: true,
+                gets: "fast".into(),
+                trade_off: "not 100%".into(),
+                risk: "low".into(),
+                scope: "1-repo".into(),
+                reversible: "yes".into(),
+            }],
+        };
+        reclassify_card_to_briefing(&mut fork_card, None);
+        assert_eq!(fork_card.kind, "briefing");
+        match &fork_card.capsule {
+            WorkerCardCapsule::Briefing {
+                headline,
+                suggested_next,
+                ..
+            } => {
+                assert_eq!(headline, "v2 drifted on punctuation");
+                assert_eq!(suggested_next, &vec!["机械校准v2".to_string()]);
+            }
+            other => panic!("expected Briefing, got {other:?}"),
+        }
+        assert!(fork_card.hydrated.full_report_md.is_some());
     }
 }

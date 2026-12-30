@@ -18,7 +18,16 @@ function deriveFlowCardStatus(rec: V2CardRecord): FlowCard['status'] {
   return rec.flow_card?.status ?? 'needs_you'
 }
 
+function stripOrcaCardFences(md: string): string {
+  const withoutXml = md.replace(/<final_answer>[\s\S]*?<\/final_answer>/gi, '').replace(/<\/?final_answer>/gi, '')
+  const withoutCapsules = withoutXml.replace(/```(?:orca-card|json)\s*\r?\n[\s\S]*?```/gi, (block) =>
+    block.includes('"kind"') ? '' : block,
+  )
+  return withoutCapsules.trim()
+}
+
 function toFlowCard(rec: V2CardRecord): FlowCard {
+  const backfilledReport = rec.assistant_summary ? stripOrcaCardFences(rec.assistant_summary) : ''
   if (rec.flow_card) {
     // Backfill rich context fields onto cards saved before Phase 6 hydration upgrades.
     const h = rec.flow_card.hydrated
@@ -51,35 +60,45 @@ function toFlowCard(rec: V2CardRecord): FlowCard {
             ? rec.visual_proof.map((v) => ({ label: v.label, relPath: v.rel_path }))
             : undefined),
         diffFull: h.diffFull ?? (rec.diff_preview ? rec.diff_preview : undefined),
+        fullReportMd: h.fullReportMd ?? (backfilledReport || undefined),
       },
     }
   }
   const isDecision = rec.archetype === 'decision'
+  const isNote = rec.archetype === 'note' && (rec.changed_file_stats?.length ?? 0) === 0
   const impact = rec.summary.ten_second_box.done || rec.title
-  const capsule: FlowCard['capsule'] = isDecision && (rec.choices?.length ?? 0) > 0
-    ? {
-        kind: 'decision_fork',
-        anchor: rec.changed_files?.[0] ? `${rec.changed_files[0]}:1` : 'src/main.rs:1',
-        discovery: impact,
-        options: (rec.choices ?? []).slice(0, 4).map((c) => ({
-          title: c.label,
-          recommended: c.recommended,
-          gets: c.gets || c.summary,
-          trade_off: c.gives_up || 'trade-off pending',
-          risk: c.recommended ? 'low' : 'med',
-          scope: '1-repo',
-          reversible: 'yes',
-        })),
-      }
-    : {
-        kind: 'merge_lite',
-        impact,
-        silent_decision: rec.summary.ten_second_box.silent_decisions?.[0],
-        unchecked: rec.summary.ten_second_box.unproven?.[0] !== 'none'
-          ? rec.summary.ten_second_box.unproven?.[0]
-          : undefined,
-        after_merge: rec.obligations?.[0],
-      }
+  const capsule: FlowCard['capsule'] =
+    isDecision && (rec.choices?.length ?? 0) > 0
+      ? {
+          kind: 'decision_fork',
+          anchor: rec.changed_files?.[0] ? `${rec.changed_files[0]}:1` : 'src/main.rs:1',
+          discovery: impact,
+          options: (rec.choices ?? []).slice(0, 4).map((c) => ({
+            title: c.label,
+            recommended: c.recommended,
+            gets: c.gets || c.summary,
+            trade_off: c.gives_up || 'trade-off pending',
+            risk: c.recommended ? 'low' : 'med',
+            scope: '1-repo',
+            reversible: 'yes',
+          })),
+        }
+      : isNote
+        ? {
+            kind: 'briefing',
+            headline: impact,
+            highlights: rec.story?.what_changed?.slice(0, 6) ?? [],
+            suggested_next: rec.obligations?.slice(0, 4) ?? [],
+          }
+        : {
+            kind: 'merge_lite',
+            impact,
+            silent_decision: rec.summary.ten_second_box.silent_decisions?.[0],
+            unchecked: rec.summary.ten_second_box.unproven?.[0] !== 'none'
+              ? rec.summary.ten_second_box.unproven?.[0]
+              : undefined,
+            after_merge: rec.obligations?.[0],
+          }
 
   return {
     id: rec.id,
@@ -107,6 +126,7 @@ function toFlowCard(rec: V2CardRecord): FlowCard {
     hydrated: {
       touchedFiles: rec.changed_file_stats,
       diffPeek: rec.diff_preview ? rec.diff_preview.split('\n').slice(0, 6).join('\n') : undefined,
+      fullReportMd: backfilledReport || undefined,
       proofPills: rec.verification_rows?.map((v) => ({
         label: v.label,
         status: v.passed ? 'passed' : 'failed',
@@ -138,6 +158,8 @@ export function FlowDeckWorkspace() {
   const executeOutboxCard = useV2Store((s) => s.executeOutboxCard)
   const rerunBenchCard = useV2Store((s) => s.rerunBenchCard)
   const resynthesizeCard = useV2Store((s) => s.resynthesizeCard)
+  const verifyCard = useV2Store((s) => s.verifyCard)
+  const reclassifyCard = useV2Store((s) => s.reclassifyCard)
 
   const activeProjectId = useWorkspaceStore((s) => s.activeProjectId)
   const activeProject = useWorkspaceStore((s) => s.projects.find((p) => p.id === activeProjectId) ?? null)
@@ -462,6 +484,8 @@ export function FlowDeckWorkspace() {
             }
             onRerunBench={() => void rerunBenchCard(activeCard.id)}
             onResynthesize={() => void resynthesizeCard(activeCard.id)}
+            onVerifyCard={() => void verifyCard(activeCard.id)}
+            onReclassifyCard={(targetKind) => void reclassifyCard(activeCard.id, targetKind)}
             onReply={(text) => replyToCard(activeCard.id, text)}
             onOpenLiveChat={() => openLiveChatForCard(activeCard.id)}
             onInspectDag={() => setDagDrawerOpen(true)}

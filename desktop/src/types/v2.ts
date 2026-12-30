@@ -371,11 +371,30 @@ export type WorkerCardCapsule =
       edited_by_human?: boolean
     }
   | {
+      kind: 'briefing'
+      headline: string
+      highlights?: string[]
+      recommendation?: string
+      suggested_next?: string[]
+    }
+  | {
       kind: 'watchdog'
       severity: 'info' | 'warn' | 'critical' | string
       trigger: string
       recommended_action: string
     }
+
+export interface CardVerificationReview {
+  status: 'running' | 'done' | 'error' | string
+  verdict: 'aligned' | 'partial' | 'misaligned' | 'pending' | 'error' | string
+  answeredPrompt: boolean
+  reviewerModel: string
+  reviewerFamily: string
+  summary: string
+  gaps: string[]
+  suggestedKind?: 'briefing' | 'decision_fork' | 'merge_lite' | string
+  verifiedAt: string
+}
 
 export interface FlowCardResolution {
   action: 'merge' | 'discard' | 'revert' | 'execute_outbox' | 'answer_fork' | 'mark_done' | string
@@ -419,6 +438,8 @@ export interface FlowCardHydrated {
   visualProof?: Array<{ label: string; relPath: string }>
   diffPeek?: string
   diffFull?: string
+  fullReportMd?: string
+  verificationReview?: CardVerificationReview
   codeAnchorSnippet?: {
     path: string
     startLine: number

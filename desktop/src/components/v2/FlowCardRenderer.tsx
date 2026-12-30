@@ -14,12 +14,14 @@ import {
   RotateCcw,
   Send,
   ShieldAlert,
+  ShieldCheck,
   Sparkles,
   Trash2,
   X,
 } from 'lucide-react'
 import { v2MediaPreview } from '../../rpc'
 import type { FlowCard, PinnedAnnotation } from '../../types/v2'
+import { MarkdownView } from '../acp/MarkdownView'
 import { EdgeTickScrubber, type TickJumpItem } from './EdgeTickScrubber'
 import { FlowDrilldownDrawer, type DrilldownState } from './FlowDrilldownDrawer'
 import { VisualProofLightbox } from './VisualProofLightbox'
@@ -43,6 +45,8 @@ interface Props {
   onExecuteOutbox: (editedCommand?: string, editedMessageMd?: string, editedByHuman?: boolean) => void
   onRerunBench: () => void
   onResynthesize?: () => void
+  onVerifyCard?: () => void
+  onReclassifyCard?: (targetKind: 'briefing') => void
   onReply: (text: string) => void
   onOpenLiveChat: () => void
   onInspectDag: () => void
@@ -106,6 +110,7 @@ function formatDuration(sec: number): string {
 }
 
 const KIND_LABELS: Record<FlowCard['kind'], string> = {
+  briefing: 'Briefing',
   merge_lite: 'Merge',
   decision_fork: 'Fork',
   benchmark_perf: 'Perf',
@@ -126,6 +131,8 @@ export function FlowCardRenderer({
   onExecuteOutbox,
   onRerunBench,
   onResynthesize,
+  onVerifyCard,
+  onReclassifyCard,
   onReply,
   onOpenLiveChat,
   onInspectDag,
@@ -153,6 +160,7 @@ export function FlowCardRenderer({
   const [drilldown, setDrilldown] = useState<DrilldownState | null>(null)
   const [lightboxIdx, setLightboxIdx] = useState<number | null>(null)
   const [activeSectionId, setActiveSectionId] = useState<string>('impact')
+  const [viewMode, setViewMode] = useState<'card' | 'report'>('card')
   const scrollRef = useRef<HTMLDivElement | null>(null)
 
   useEffect(() => {
@@ -168,6 +176,7 @@ export function FlowCardRenderer({
     setDrilldown(null)
     setLightboxIdx(null)
     setActiveSectionId('impact')
+    setViewMode('card')
     if (scrollRef.current) scrollRef.current.scrollTop = 0
   }, [card.id])
 
@@ -249,6 +258,15 @@ export function FlowCardRenderer({
   const proofPills = card.hydrated.proofPills ?? []
   const visualProofItems = card.hydrated.visualProof ?? []
   const telemetry = card.hydrated.telemetry
+  const fullReportMd = card.hydrated.fullReportMd?.trim() ?? ''
+  const verifyReview = card.hydrated.verificationReview
+  const isVerifying = verifyReview?.status === 'running'
+  const showViewToggle = Boolean(fullReportMd) && capsule.kind !== 'briefing'
+  const isReadOnlyLowRisk =
+    Boolean(card.hydrated.riskRadar) &&
+    touched.length === 0 &&
+    !card.isolatedWorktree &&
+    card.hydrated.riskRadar?.level === 'low'
 
   const scrollToSection = (sectionId: string) => {
     setActiveSectionId(sectionId)
@@ -259,7 +277,12 @@ export function FlowCardRenderer({
   const tickItems: TickJumpItem[] = []
   tickItems.push({
     id: 'impact',
-    label: capsule.kind === 'merge_lite' ? 'Impact & Changes' : 'Summary',
+    label:
+      capsule.kind === 'merge_lite'
+        ? 'Impact & Changes'
+        : capsule.kind === 'briefing'
+          ? 'Briefing Report'
+          : 'Summary',
     group: 'section',
     onSelect: () => scrollToSection('impact'),
   })
@@ -346,7 +369,50 @@ export function FlowCardRenderer({
                     <span className="fd-proof-pill">Folder Workspace</span>
                   )}
                 </div>
-                <div style={{ display: 'flex', alignItems: 'center', gap: 'var(--space-1)' }}>
+                <div className="fd-card-head-actions">
+                  {showViewToggle && (
+                    <div className="fd-view-seg" role="tablist" aria-label="Card display mode">
+                      <button
+                        type="button"
+                        role="tab"
+                        aria-selected={viewMode === 'card'}
+                        className={`fd-view-seg-btn ${viewMode === 'card' ? 'active' : ''}`}
+                        onClick={() => setViewMode('card')}
+                      >
+                        Card
+                      </button>
+                      <button
+                        type="button"
+                        role="tab"
+                        aria-selected={viewMode === 'report'}
+                        className={`fd-view-seg-btn ${viewMode === 'report' ? 'active' : ''}`}
+                        onClick={() => setViewMode('report')}
+                      >
+                        Full Report
+                      </button>
+                    </div>
+                  )}
+                  {onVerifyCard && (
+                    <button
+                      type="button"
+                      className="fd-btn-ghost fd-verify-trigger"
+                      disabled={isVerifying}
+                      onClick={onVerifyCard}
+                      title="Ask an independent reviewer model to verify this card against your prompt"
+                    >
+                      {isVerifying ? (
+                        <>
+                          <RefreshCw size={12} className="acp-spin" />
+                          <span>Verifying…</span>
+                        </>
+                      ) : (
+                        <>
+                          <ShieldCheck size={13} />
+                          <span>Re-Verify</span>
+                        </>
+                      )}
+                    </button>
+                  )}
                   {onResynthesize && (
                     <button
                       type="button"
@@ -377,6 +443,46 @@ export function FlowCardRenderer({
               <h1 className="fd-card-title">{card.title}</h1>
               {card.subtitle && <div className="fd-card-subtitle">{card.subtitle}</div>}
             </div>
+
+            {/* Independent Reviewer Verdict Banner */}
+            {verifyReview && (
+              <div
+                className={`fd-verify-banner verdict-${isVerifying ? 'running' : verifyReview.verdict}`}
+                data-testid="flow-card-verify-banner"
+              >
+                <div className="fd-card-head-row">
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 'var(--space-2)', flexWrap: 'wrap', minWidth: 0 }}>
+                    <span className={`fd-verify-pill verdict-${isVerifying ? 'running' : verifyReview.verdict}`}>
+                      {isVerifying ? 'VERIFYING…' : verifyReview.verdict.toUpperCase()}
+                    </span>
+                    <span className="fd-card-subtitle">
+                      Verified by {verifyReview.reviewerModel}
+                    </span>
+                  </div>
+                  {!isVerifying &&
+                    verifyReview.suggestedKind === 'briefing' &&
+                    card.kind !== 'briefing' &&
+                    onReclassifyCard && (
+                      <button
+                        type="button"
+                        className="fd-chip-action"
+                        onClick={() => onReclassifyCard('briefing')}
+                      >
+                        <span>Switch to Briefing</span>
+                        <ArrowUpRight size={10} />
+                      </button>
+                    )}
+                </div>
+                <div className="fd-verify-summary">{verifyReview.summary}</div>
+                {verifyReview.gaps.length > 0 && (
+                  <ul className="fd-verify-gaps">
+                    {verifyReview.gaps.map((g, i) => (
+                      <li key={i}>{g}</li>
+                    ))}
+                  </ul>
+                )}
+              </div>
+            )}
 
             {/* Live status banner when Helm is actively resuming or revising */}
             {isRevising && (
@@ -437,7 +543,74 @@ export function FlowCardRenderer({
               </div>
             )}
 
-            {/* Polymorphic Template Body */}
+            {/* Universal Full Report Override OR Polymorphic Template Body */}
+            {viewMode === 'report' && fullReportMd ? (
+              <div className="lg-inset-card fd-report-body" data-testid="flow-card-full-report">
+                <div className="fd-card-head-row" style={{ marginBottom: 'var(--space-2)' }}>
+                  <span className="fd-eyebrow">Full Worker Report</span>
+                  <button
+                    type="button"
+                    className="fd-chip-action"
+                    onClick={() => setViewMode('card')}
+                  >
+                    Back to Card
+                  </button>
+                </div>
+                <MarkdownView content={fullReportMd} />
+              </div>
+            ) : (
+              <>
+            {capsule.kind === 'briefing' && (
+              <>
+                <div className="lg-inset-card" style={{ display: 'flex', flexDirection: 'column', gap: 'var(--space-2)' }}>
+                  <div className="fd-eyebrow">Key Takeaway</div>
+                  <div style={{ fontSize: 'var(--text-sm)', fontWeight: 500, lineHeight: 'var(--leading-normal)' }}>
+                    {renderInlineCode(capsule.headline)}
+                  </div>
+                  {capsule.recommendation && (
+                    <div style={{ fontSize: 'var(--text-xs)', color: 'var(--muted-foreground)', lineHeight: 'var(--leading-normal)' }}>
+                      <strong style={{ color: 'var(--foreground)' }}>Recommendation:</strong>{' '}
+                      {renderInlineCode(capsule.recommendation)}
+                    </div>
+                  )}
+                </div>
+
+                {fullReportMd ? (
+                  <div className="lg-inset-card fd-report-body" data-testid="flow-card-briefing-report">
+                    <div className="fd-eyebrow" style={{ marginBottom: 'var(--space-2)' }}>Full Briefing</div>
+                    <MarkdownView content={fullReportMd} />
+                  </div>
+                ) : (capsule.highlights?.length ?? 0) > 0 ? (
+                  <div className="lg-inset-card">
+                    <div className="fd-eyebrow">Highlights</div>
+                    <ul className="fd-what-changed-list">
+                      {capsule.highlights!.map((item, i) => (
+                        <li key={i}>{renderInlineCode(item)}</li>
+                      ))}
+                    </ul>
+                  </div>
+                ) : null}
+
+                {(capsule.suggested_next?.length ?? 0) > 0 && (
+                  <div className="lg-inset-card" style={{ display: 'flex', flexDirection: 'column', gap: 'var(--space-1-5)' }}>
+                    <div className="fd-eyebrow">Suggested Next Steps (Click to Draft Follow-Up)</div>
+                    <div className="fd-next-chips">
+                      {capsule.suggested_next!.map((step, i) => (
+                        <button
+                          key={i}
+                          type="button"
+                          className="fd-next-chip"
+                          onClick={() => setReplyDraft(step)}
+                        >
+                          {step}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                )}
+              </>
+            )}
+
             {capsule.kind === 'merge_lite' && (
               <>
                 <div className="lg-inset-card" style={{ display: 'flex', flexDirection: 'column', gap: 'var(--space-2)' }}>
@@ -581,7 +754,19 @@ export function FlowCardRenderer({
               <span className="fd-proof-pill mono">FOUND AT {capsule.anchor}</span>
             </div>
             <div className="lg-inset-card">
-              <div className="fd-eyebrow">Discovery</div>
+              <div className="fd-card-head-row">
+                <div className="fd-eyebrow">Discovery</div>
+                {fullReportMd && fullReportMd.length > capsule.discovery.length + 40 && (
+                  <button
+                    type="button"
+                    className="fd-chip-action"
+                    onClick={() => setViewMode('report')}
+                  >
+                    <span>Read full findings</span>
+                    <ArrowUpRight size={10} />
+                  </button>
+                )}
+              </div>
               <div style={{ fontSize: 'var(--text-sm)', marginTop: 'var(--space-1)' }}>{capsule.discovery}</div>
             </div>
             <div className="fd-fork-grid">
@@ -827,6 +1012,8 @@ export function FlowCardRenderer({
             <div style={{ fontSize: 'var(--text-xs)' }}>{capsule.recommended_action}</div>
           </div>
         )}
+              </>
+            )}
 
           </div>
 
@@ -871,7 +1058,12 @@ export function FlowCardRenderer({
             )}
 
             <div className="fd-action-bar">
-              {capsule.kind === 'merge_lite' || capsule.kind === 'visual_ui' ? (
+              {capsule.kind === 'briefing' ? (
+                <button type="button" className="fd-btn-emerald" disabled={isRevising} onClick={onApproveMerge}>
+                  <Check size={14} />
+                  <span>Got it · Mark Done</span>
+                </button>
+              ) : capsule.kind === 'merge_lite' || capsule.kind === 'visual_ui' ? (
                 <button type="button" className="fd-btn-emerald" disabled={isRevising} onClick={onApproveMerge}>
                   <Check size={14} />
                   <span>{card.isolatedWorktree ? 'Approve & Merge' : 'Mark Done'}</span>
@@ -1083,15 +1275,12 @@ export function FlowCardRenderer({
           </div>
         )}
 
-        {/* 7-Axis Risk Summary */}
+        {/* 7-Axis Risk Summary (compact single-row card for pure read-only briefings) */}
         {card.hydrated.riskRadar && (
-          <div className="lg-inset-card" style={{ display: 'flex', flexDirection: 'column', gap: 'var(--space-1-5)' }}>
-            <div className="fd-card-head-row">
-              <span className="fd-eyebrow">Risk Radar</span>
-              <div style={{ display: 'inline-flex', alignItems: 'center', gap: 'var(--space-1-5)' }}>
-                <span className="fd-proof-pill lg-tabular">
-                  {card.hydrated.riskRadar.level.toUpperCase()} · {card.hydrated.riskRadar.score}/{card.hydrated.riskRadar.axes.length * 3}
-                </span>
+          isReadOnlyLowRisk ? (
+            <div className="lg-inset-card" style={{ display: 'flex', flexDirection: 'column', gap: 'var(--space-1-5)' }}>
+              <div className="fd-card-head-row">
+                <span className="fd-eyebrow">Risk Radar</span>
                 <button
                   type="button"
                   className="fd-chip-action"
@@ -1102,21 +1291,47 @@ export function FlowCardRenderer({
                   <ArrowUpRight size={10} />
                 </button>
               </div>
-            </div>
-            {card.hydrated.riskRadar.axes.map((ax) => (
-              <div key={ax.axis} className="fd-risk-row" title={ax.reason}>
-                <div style={{ display: 'flex', justifyContent: 'space-between', gap: 'var(--space-2)', fontSize: 'var(--text-2xs)' }}>
-                  <span>{ax.axis}</span>
-                  <span className="lg-tabular" style={{ color: ax.score >= 2 ? 'var(--lg-accent-amber)' : 'var(--muted-foreground)' }}>
-                    {ax.score}/3
-                  </span>
-                </div>
-                {ax.score >= 2 && ax.reason && (
-                  <div className="fd-risk-reason">{ax.reason}</div>
-                )}
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 'var(--space-2)' }}>
+                <span className="fd-proof-pill passed">Read-Only · No Code Risk</span>
+                <span className="fd-card-subtitle lg-tabular">
+                  {card.hydrated.riskRadar.score}/{card.hydrated.riskRadar.axes.length * 3}
+                </span>
               </div>
-            ))}
-          </div>
+            </div>
+          ) : (
+            <div className="lg-inset-card" style={{ display: 'flex', flexDirection: 'column', gap: 'var(--space-1-5)' }}>
+              <div className="fd-card-head-row">
+                <span className="fd-eyebrow">Risk Radar</span>
+                <div style={{ display: 'inline-flex', alignItems: 'center', gap: 'var(--space-1-5)' }}>
+                  <span className="fd-proof-pill lg-tabular">
+                    {card.hydrated.riskRadar.level.toUpperCase()} · {card.hydrated.riskRadar.score}/{card.hydrated.riskRadar.axes.length * 3}
+                  </span>
+                  <button
+                    type="button"
+                    className="fd-chip-action"
+                    onClick={() => setDrilldown({ tab: 'risk' })}
+                    aria-label="Open Risk Audit drawer"
+                  >
+                    <span>Inspect</span>
+                    <ArrowUpRight size={10} />
+                  </button>
+                </div>
+              </div>
+              {card.hydrated.riskRadar.axes.map((ax) => (
+                <div key={ax.axis} className="fd-risk-row" title={ax.reason}>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', gap: 'var(--space-2)', fontSize: 'var(--text-2xs)' }}>
+                    <span>{ax.axis}</span>
+                    <span className="lg-tabular" style={{ color: ax.score >= 2 ? 'var(--lg-accent-amber)' : 'var(--muted-foreground)' }}>
+                      {ax.score}/3
+                    </span>
+                  </div>
+                  {ax.score >= 2 && ax.reason && (
+                    <div className="fd-risk-reason">{ax.reason}</div>
+                  )}
+                </div>
+              ))}
+            </div>
+          )
         )}
 
         {/* Clickable Touched Files & Syntax-Tinted Diff Peek */}

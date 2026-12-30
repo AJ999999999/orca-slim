@@ -649,6 +649,12 @@ async fn dispatch_inner(
     if method == "v2.cards.resynthesize" {
         return handle_v2_cards_resynthesize(state, &params).await;
     }
+    if method == "v2.cards.verify" {
+        return handle_v2_cards_verify(state, &params).await;
+    }
+    if method == "v2.cards.reclassify" {
+        return handle_v2_cards_reclassify(state, &params).await;
+    }
     if let Some(v2_res) = crate::v2_rpc::try_handle_v2_rpc(&state.v2, method, &params).await {
         return v2_res.map_err(internal);
     }
@@ -4835,6 +4841,11 @@ async fn resynthesize_card_in_place(
             .and_then(|fc| fc.get("pinnedAnnotations"))
             .and_then(|v| serde_json::from_value(v.clone()).ok())
             .unwrap_or_default();
+        let prev_verification_review: Option<orca_protocol::CardVerificationReview> = obj
+            .get("flow_card")
+            .and_then(|fc| fc.get("hydrated"))
+            .and_then(|h| h.get("verificationReview"))
+            .and_then(|v| serde_json::from_value(v.clone()).ok());
         let (mut flow_card, used_rescue) = crate::flow_hydration::build_flow_card_from_synthesis(
             crate::flow_hydration::FlowCardBuildCtx {
                 card_id: card.id.clone(),
@@ -4874,6 +4885,9 @@ async fn resynthesize_card_in_place(
             &synth,
         );
         flow_card.pinned_annotations = prev_pins;
+        if prev_verification_review.is_some() {
+            flow_card.hydrated.verification_review = prev_verification_review;
+        }
         obj.insert(
             "capsule_mode".into(),
             json!(if used_rescue { "prose_rescue" } else { "structured" }),
@@ -6852,6 +6866,541 @@ async fn handle_v2_cards_resynthesize(
     }
 
     Ok(json!({ "updated": updated }))
+}
+
+fn parse_verification_review_output(
+    raw: &str,
+    reviewer_model: &str,
+    reviewer_family: &str,
+) -> orca_protocol::CardVerificationReview {
+    let now = Utc::now().to_rfc3339();
+    let mut candidate_json: Option<&str> = None;
+    let normalized = raw.replace("\r\n", "\n");
+    let mut cursor = normalized.as_str();
+    while let Some(open) = cursor.find("```") {
+        let after = &cursor[open + 3..];
+        let Some(nl) = after.find('\n') else {
+            break;
+        };
+        let lang = after[..nl].trim().to_ascii_lowercase();
+        let body_start = &after[nl + 1..];
+        let Some(close) = body_start.find("```") else {
+            break;
+        };
+        let body = body_start[..close].trim();
+        if (lang == "json" || lang.is_empty()) && body.starts_with('{') && body.ends_with('}') {
+            candidate_json = Some(body);
+        }
+        cursor = &body_start[close + 3..];
+    }
+
+    if let Some(json_str) = candidate_json {
+        if let Ok(val) = serde_json::from_str::<Value>(json_str) {
+            let verdict = match val
+                .get("verdict")
+                .and_then(Value::as_str)
+                .unwrap_or("partial")
+                .trim()
+                .to_ascii_lowercase()
+                .as_str()
+            {
+                "aligned" => "aligned",
+                "misaligned" => "misaligned",
+                _ => "partial",
+            }
+            .to_string();
+            let answered_prompt = val
+                .get("answered_prompt")
+                .or_else(|| val.get("answeredPrompt"))
+                .and_then(Value::as_bool)
+                .unwrap_or(verdict == "aligned");
+            let summary = val
+                .get("summary")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| truncate_utf8_bytes(s, 600))
+                .unwrap_or_else(|| "Independent verification completed.".into());
+            let gaps = val
+                .get("gaps")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .take(4)
+                        .map(|s| truncate_utf8_bytes(s, 200))
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            let suggested_kind = val
+                .get("suggested_kind")
+                .or_else(|| val.get("suggestedKind"))
+                .and_then(Value::as_str)
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| matches!(s.as_str(), "briefing" | "decision_fork" | "merge_lite"));
+            return orca_protocol::CardVerificationReview {
+                status: "done".into(),
+                verdict,
+                answered_prompt,
+                reviewer_model: reviewer_model.to_string(),
+                reviewer_family: reviewer_family.to_string(),
+                summary,
+                gaps,
+                suggested_kind,
+                verified_at: now,
+            };
+        }
+    }
+
+    let cleaned = raw
+        .replace("```", "")
+        .trim()
+        .to_string();
+    let summary = if cleaned.is_empty() {
+        "Reviewer returned an empty response.".into()
+    } else {
+        truncate_utf8_bytes(&cleaned, 480)
+    };
+    orca_protocol::CardVerificationReview {
+        status: "done".into(),
+        verdict: "partial".into(),
+        answered_prompt: false,
+        reviewer_model: reviewer_model.to_string(),
+        reviewer_family: reviewer_family.to_string(),
+        summary,
+        gaps: vec![],
+        suggested_kind: None,
+        verified_at: now,
+    }
+}
+
+async fn resolve_orthogonal_reviewer(
+    state: &Arc<DaemonState>,
+    difficulty: crate::run::Difficulty,
+    executor_label: &str,
+    goal: &str,
+) -> (String, String, String) {
+    let routing_cfg = state.v2.routing.lock().await.clone();
+    let exec_family = crate::run::infer_model_family(executor_label);
+    if let Some(cat) = state.v2.live_catalog.lock().await.as_ref() {
+        if let Some(live) = cat.routes.get(difficulty.as_str()) {
+            if live.reviewer_family != exec_family && !live.reviewer_id.trim().is_empty() {
+                return (
+                    live.reviewer_id.clone(),
+                    live.reviewer_name.clone(),
+                    live.reviewer_family.as_str().to_string(),
+                );
+            }
+        }
+        if let Some(alt) = cat
+            .models
+            .iter()
+            .find(|m| !m.is_auto && m.family != exec_family)
+        {
+            return (
+                alt.id.clone(),
+                alt.name.clone(),
+                alt.family.as_str().to_string(),
+            );
+        }
+    }
+    let route = crate::run::resolve_execution_model(&routing_cfg, Some(difficulty), None, goal, 2);
+    (
+        route.reviewer_model.clone(),
+        route.reviewer_model,
+        route.reviewer_family.as_str().to_string(),
+    )
+}
+
+async fn handle_v2_cards_reclassify(
+    state: &Arc<DaemonState>,
+    params: &Value,
+) -> Result<Value, (i32, String)> {
+    let card_id = req_str(params, "card_id")?;
+    let target_kind = params
+        .get("target_kind")
+        .and_then(Value::as_str)
+        .unwrap_or("briefing")
+        .trim()
+        .to_ascii_lowercase();
+    if target_kind != "briefing" {
+        return Err((
+            -32602,
+            format!("unsupported target_kind '{target_kind}' (only 'briefing' is supported)"),
+        ));
+    }
+
+    let mut card = state
+        .v2
+        .store
+        .get_card(&card_id)
+        .map_err(internal)?
+        .ok_or_else(|| (-32004, format!("card '{card_id}' not found")))?;
+    let mut payload: Value =
+        serde_json::from_str(&card.payload_json).unwrap_or_else(|_| json!({}));
+
+    if let Some(fc_val) = payload.get("flow_card").cloned() {
+        let mut flow_card: orca_protocol::FlowCard =
+            serde_json::from_value(fc_val).map_err(|e| internal(e.to_string()))?;
+        crate::flow_hydration::reclassify_card_to_briefing(&mut flow_card, None);
+        if let Some(obj) = payload.as_object_mut() {
+            obj.insert(
+                "flow_card".into(),
+                serde_json::to_value(&flow_card).map_err(internal)?,
+            );
+            obj.insert("archetype".into(), json!("note"));
+        }
+        card.payload_json = serde_json::to_string(&payload).map_err(internal)?;
+        card.severity = "green".into();
+        card.updated_at = Utc::now().to_rfc3339();
+        state.v2.store.upsert_card(&card).map_err(internal)?;
+        return Ok(json!({ "ok": true, "card_id": card_id, "kind": flow_card.kind }));
+    }
+
+    Err((-32004, format!("card '{card_id}' has no flow_card payload")))
+}
+
+async fn write_card_verification_review(
+    state: &Arc<DaemonState>,
+    card_id: &str,
+    review: &orca_protocol::CardVerificationReview,
+    auto_reclassify: bool,
+) -> Result<(), String> {
+    let Some(mut card) = state.v2.store.get_card(card_id).map_err(|e| e.to_string())? else {
+        return Ok(());
+    };
+    let mut payload: Value =
+        serde_json::from_str(&card.payload_json).unwrap_or_else(|_| json!({}));
+    let changed_count = payload
+        .get("changed_file_stats")
+        .and_then(Value::as_array)
+        .map(|a| a.len())
+        .unwrap_or(0);
+
+    if let Some(fc_val) = payload.get("flow_card").cloned() {
+        if let Ok(mut flow_card) = serde_json::from_value::<orca_protocol::FlowCard>(fc_val) {
+            flow_card.hydrated.verification_review = Some(review.clone());
+            if auto_reclassify
+                && review.status == "done"
+                && review.suggested_kind.as_deref() == Some("briefing")
+                && flow_card.kind == "decision_fork"
+                && changed_count == 0
+            {
+                crate::flow_hydration::reclassify_card_to_briefing(&mut flow_card, None);
+                if let Some(obj) = payload.as_object_mut() {
+                    obj.insert("archetype".into(), json!("note"));
+                }
+                card.severity = "green".into();
+            }
+            if let Some(obj) = payload.as_object_mut() {
+                obj.insert(
+                    "flow_card".into(),
+                    serde_json::to_value(&flow_card).unwrap_or(Value::Null),
+                );
+            }
+        }
+    }
+
+    if let Ok(mut summary) = serde_json::from_str::<crate::store::CardSummary>(&card.summary_json) {
+        summary.attachments.second_opinion = Some(json!({
+            "reviewer_model": review.reviewer_model,
+            "reviewer_family": review.reviewer_family,
+            "verdict": review.verdict,
+            "note": review.summary,
+            "requested_at": review.verified_at,
+        }));
+        card.summary_json = serde_json::to_string(&summary).unwrap_or(card.summary_json);
+    }
+
+    card.payload_json = serde_json::to_string(&payload).map_err(|e| e.to_string())?;
+    card.updated_at = Utc::now().to_rfc3339();
+    state
+        .v2
+        .store
+        .upsert_card(&card)
+        .map_err(|e| e.to_string())
+}
+
+async fn handle_v2_cards_verify(
+    state: &Arc<DaemonState>,
+    params: &Value,
+) -> Result<Value, (i32, String)> {
+    let card_id = req_str(params, "card_id")?;
+    let auto_reclassify = params
+        .get("auto_reclassify")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+
+    let card = state
+        .v2
+        .store
+        .get_card(&card_id)
+        .map_err(internal)?
+        .ok_or_else(|| (-32004, format!("card '{card_id}' not found")))?;
+    let payload: Value = serde_json::from_str(&card.payload_json).unwrap_or_else(|_| json!({}));
+
+    if let Some(status) = payload
+        .get("flow_card")
+        .and_then(|fc| fc.get("hydrated"))
+        .and_then(|h| h.get("verificationReview"))
+        .and_then(|vr| vr.get("status"))
+        .and_then(Value::as_str)
+    {
+        if status == "running" {
+            return Ok(json!({ "ok": true, "status": "already_running" }));
+        }
+    }
+
+    let summary: crate::store::CardSummary =
+        serde_json::from_str(&card.summary_json).map_err(internal)?;
+    let difficulty = match summary.header.difficulty.as_str() {
+        "easy" => crate::run::Difficulty::Easy,
+        "difficult" => crate::run::Difficulty::Difficult,
+        _ => crate::run::Difficulty::Medium,
+    };
+    let (rev_id, rev_name, rev_family) = resolve_orthogonal_reviewer(
+        state,
+        difficulty,
+        &summary.header.executor_model,
+        &card.title,
+    )
+    .await;
+
+    let running_review = orca_protocol::CardVerificationReview {
+        status: "running".into(),
+        verdict: "pending".into(),
+        answered_prompt: false,
+        reviewer_model: rev_name.clone(),
+        reviewer_family: rev_family.clone(),
+        summary: "Independently checking worker output against your prompt…".into(),
+        gaps: vec![],
+        suggested_kind: None,
+        verified_at: Utc::now().to_rfc3339(),
+    };
+    write_card_verification_review(state, &card_id, &running_review, false)
+        .await
+        .map_err(internal)?;
+
+    let cwd = payload
+        .get("worktree_path")
+        .and_then(Value::as_str)
+        .map(PathBuf::from)
+        .filter(|p| p.is_dir())
+        .or_else(|| {
+            state
+                .core_db
+                .get_project(&card.project_id)
+                .ok()
+                .flatten()
+                .map(|p| PathBuf::from(p.root_path))
+                .filter(|p| p.is_dir())
+        })
+        .unwrap_or_else(|| PathBuf::from("."));
+
+    let current_kind = payload
+        .get("flow_card")
+        .and_then(|fc| fc.get("kind"))
+        .and_then(Value::as_str)
+        .unwrap_or("briefing")
+        .to_string();
+    let capsule_json = payload
+        .get("flow_card")
+        .and_then(|fc| fc.get("capsule"))
+        .map(|c| truncate_utf8_bytes(&c.to_string(), 1_600))
+        .unwrap_or_else(|| "{}".into());
+    let report_body = payload
+        .get("flow_card")
+        .and_then(|fc| fc.get("hydrated"))
+        .and_then(|h| h.get("fullReportMd"))
+        .and_then(Value::as_str)
+        .or_else(|| payload.get("assistant_summary").and_then(Value::as_str))
+        .unwrap_or("")
+        .to_string();
+    let report_excerpt = truncate_utf8_bytes(&report_body, 6_000);
+    let changed_count = payload
+        .get("changed_file_stats")
+        .and_then(Value::as_array)
+        .map(|a| a.len())
+        .unwrap_or(0);
+    let checks_summary = payload
+        .get("verification_rows")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            let passed = arr
+                .iter()
+                .filter(|r| r.get("passed").and_then(Value::as_bool).unwrap_or(false))
+                .count();
+            format!("{passed}/{} checks passed", arr.len())
+        })
+        .unwrap_or_else(|| "no automated checks recorded".into());
+    let prompt_title = card.title.clone();
+    let bg_state = Arc::clone(state);
+    let bg_card_id = card_id.clone();
+    let bg_rev_id = rev_id.clone();
+    let bg_rev_name = rev_name.clone();
+    let bg_rev_family = rev_family.clone();
+
+    tokio::spawn(async move {
+        let verify_prompt = format!(
+            "You are an independent read-only Reviewer verifying a Flow Deck card.\n\
+            Do NOT edit files. Make at most 2 quick read-only spot checks if something looks suspicious.\n\
+            Reply in the same language as the user/worker report.\n\n\
+            Original user prompt: {prompt_title}\n\
+            Current card kind: {current_kind}\n\
+            Changed files count: {changed_count} ({checks_summary})\n\
+            Current card capsule: {capsule_json}\n\n\
+            Worker report:\n{report_excerpt}\n\n\
+            Judge:\n\
+            1. Did the worker actually answer the user's prompt?\n\
+            2. Are conclusions and claims grounded (no fabricated gaps or missing context)?\n\
+            3. Was this card misclassified? For read-only status/analysis/Q&A with 0 changed files, suggested_kind should be \"briefing\" even if the worker asked a polite closing question.\n\n\
+            End with exactly one fenced ```json object:\n\
+            ```json\n\
+            {{\n\
+              \"verdict\": \"aligned\" | \"partial\" | \"misaligned\",\n\
+              \"answered_prompt\": true,\n\
+              \"summary\": \"2-3 concise sentences explaining whether the card answers the prompt and the real takeaway\",\n\
+              \"gaps\": [\"up to 3 concrete gaps if any\"],\n\
+              \"suggested_kind\": \"briefing\" | \"decision_fork\" | \"merge_lite\" | null\n\
+            }}\n\
+            ```"
+        );
+
+        let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<AcpEvent>();
+        let drain_task = tokio::spawn(async move {
+            let mut buf = String::new();
+            while let Some(ev) = ev_rx.recv().await {
+                if let AcpEvent::TextDelta { text } = ev {
+                    if buf.len() < 16 * 1024 {
+                        buf.push_str(&text);
+                    }
+                }
+            }
+            buf
+        });
+
+        let opts = AcpLaunchOptions {
+            session_id: format!("verify-{}", Uuid::new_v4().simple()),
+            agent: AgentKind::Copilot,
+            cwd,
+            additional_dirs: vec![],
+            skill_dirs: vec![],
+            permission_mode: PermissionMode::Ask,
+            model: Some(bg_rev_id),
+            effort: Some("low".into()),
+            context_window: None,
+            instructions_text: None,
+            resume_native_id: None,
+            project_env: std::collections::BTreeMap::new(),
+            mcp_servers: vec![],
+            require_pinned_model: false,
+            pool_role: Some("critic".into()),
+            bot_role: Some("critic".into()),
+            tool_profile: Some("readonly".into()),
+            available_tools: orca_acp::copilot_readonly_tools(false),
+            command_override: None,
+        };
+
+        let review = match AcpTransportSession::start(opts, ev_tx).await {
+            Ok(acp) => {
+                let prompt_res = tokio::time::timeout(
+                    std::time::Duration::from_secs(90),
+                    acp.prompt(&verify_prompt),
+                )
+                .await;
+                let _ = acp.close().await;
+                let raw_text = drain_task.await.unwrap_or_default();
+                match prompt_res {
+                    Ok(Ok(_)) => parse_verification_review_output(
+                        &raw_text,
+                        &bg_rev_name,
+                        &bg_rev_family,
+                    ),
+                    Ok(Err(e)) => orca_protocol::CardVerificationReview {
+                        status: "error".into(),
+                        verdict: "error".into(),
+                        answered_prompt: false,
+                        reviewer_model: bg_rev_name.clone(),
+                        reviewer_family: bg_rev_family.clone(),
+                        summary: format!("Verification failed: {}", truncate_utf8_bytes(&e.to_string(), 240)),
+                        gaps: vec![],
+                        suggested_kind: None,
+                        verified_at: Utc::now().to_rfc3339(),
+                    },
+                    Err(_) => orca_protocol::CardVerificationReview {
+                        status: "error".into(),
+                        verdict: "error".into(),
+                        answered_prompt: false,
+                        reviewer_model: bg_rev_name.clone(),
+                        reviewer_family: bg_rev_family.clone(),
+                        summary: "Verification timed out after 90s.".into(),
+                        gaps: vec![],
+                        suggested_kind: None,
+                        verified_at: Utc::now().to_rfc3339(),
+                    },
+                }
+            }
+            Err(e) => {
+                let _ = drain_task.await;
+                orca_protocol::CardVerificationReview {
+                    status: "error".into(),
+                    verdict: "error".into(),
+                    answered_prompt: false,
+                    reviewer_model: bg_rev_name.clone(),
+                    reviewer_family: bg_rev_family.clone(),
+                    summary: format!("Could not start reviewer session: {}", truncate_utf8_bytes(&e.to_string(), 240)),
+                    gaps: vec![],
+                    suggested_kind: None,
+                    verified_at: Utc::now().to_rfc3339(),
+                }
+            }
+        };
+
+        let _ = write_card_verification_review(&bg_state, &bg_card_id, &review, auto_reclassify)
+            .await;
+    });
+
+    Ok(json!({
+        "ok": true,
+        "status": "running",
+        "reviewer_model": rev_name,
+        "reviewer_family": rev_family,
+    }))
+}
+
+#[cfg(test)]
+mod card_verify_tests {
+    use super::*;
+
+    #[test]
+    fn parses_structured_verification_json_and_falls_back_on_prose() {
+        let structured = r#"已快速核查，原卡被误判为 decision_fork。
+```json
+{
+  "verdict": "misaligned",
+  "answered_prompt": true,
+  "summary": "Worker answered the status update cleanly, but emitted decision_fork instead of briefing.",
+  "gaps": ["Full 3-section briefing was hidden behind fork options"],
+  "suggested_kind": "briefing"
+}
+```"#;
+        let rev = parse_verification_review_output(structured, "DeepSeek V4.1 Flash", "deepseek");
+        assert_eq!(rev.status, "done");
+        assert_eq!(rev.verdict, "misaligned");
+        assert!(rev.answered_prompt);
+        assert_eq!(rev.suggested_kind.as_deref(), Some("briefing"));
+        assert_eq!(rev.gaps.len(), 1);
+
+        let prose = "This report looks mostly reasonable but lacked one line citation.";
+        let fallback = parse_verification_review_output(prose, "MiniMax-M4", "minimax");
+        assert_eq!(fallback.status, "done");
+        assert_eq!(fallback.verdict, "partial");
+        assert!(!fallback.answered_prompt);
+        assert!(fallback.summary.contains("lacked one line citation"));
+        assert!(fallback.suggested_kind.is_none());
+    }
 }
 
 #[cfg(test)]

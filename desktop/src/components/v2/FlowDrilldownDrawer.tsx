@@ -1,6 +1,7 @@
 import { useEffect, useState, type ReactNode } from 'react'
 import { AlertTriangle, Check, Copy, GitBranch, MessageSquare, X } from 'lucide-react'
 import type { FlowCard } from '../../types/v2'
+import { MarkdownView } from '../acp/MarkdownView'
 
 export type DrilldownTab = 'proof' | 'diff' | 'risk' | 'raw'
 
@@ -342,6 +343,13 @@ export function FlowDrilldownDrawer({
 
           {state.tab === 'raw' && (
             <div className="fd-drawer-risk-stack">
+              {card.hydrated.fullReportMd && (
+                <div className="lg-inset-card fd-report-body">
+                  <div className="fd-eyebrow" style={{ marginBottom: 'var(--space-2)' }}>Full Worker Report</div>
+                  <MarkdownView content={card.hydrated.fullReportMd} />
+                </div>
+              )}
+
               <div className="lg-inset-card" style={{ display: 'flex', flexDirection: 'column', gap: 'var(--space-2)' }}>
                 <div className="fd-eyebrow">Session &amp; Worktree Reference</div>
                 {card.branch && (
