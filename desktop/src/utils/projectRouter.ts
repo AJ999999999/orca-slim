@@ -14,7 +14,11 @@ export interface ProjectTargetMatch {
   source: 'slash' | 'at' | 'natural' | 'default' | 'all' | 'none'
   scope: 'project' | 'all'
   readOnlyHint: boolean
+  jiraKey: string | null
+  isJiraIntake: boolean
 }
+
+const JIRA_KEY_RE = /\b([A-Z][A-Z0-9]{1,9}-\d+)\b/
 
 function normalizeToken(raw: string): string {
   return raw
@@ -127,15 +131,26 @@ export function detectProjectTarget(
 ): ProjectTargetMatch {
   let trimmed = input.trim()
   let readOnlyHint = false
+  let isJiraIntake = false
 
-  // 0. Leading `/ask` flips read-only briefing mode without skipping project routing.
+  // 0a. Leading `/jira` support intake preset (implies read-only triage + UntrustedExternal framing).
+  const jiraMatch = /^\/jira(?:\s+([\s\S]*))?$/i.exec(trimmed)
+  if (jiraMatch) {
+    readOnlyHint = true
+    isJiraIntake = true
+    trimmed = (jiraMatch[1] ?? '').trim()
+  }
+
+  // 0b. Leading `/ask` flips read-only briefing mode without skipping project routing.
   const askMatch = /^\/ask(?:\s+([\s\S]*))?$/i.exec(trimmed)
   if (askMatch) {
     readOnlyHint = true
     trimmed = (askMatch[1] ?? '').trim()
   }
 
-  // 0b. Leading `/all` selects cross-project scope.
+  const jiraKey = JIRA_KEY_RE.exec(trimmed)?.[1] ?? null
+
+  // 0c. Leading `/all` selects cross-project scope.
   const allMatch = /^\/all(?:\s+([\s\S]*))?$/i.exec(trimmed)
   if (allMatch) {
     return {
@@ -145,6 +160,8 @@ export function detectProjectTarget(
       source: 'all',
       scope: 'all',
       readOnlyHint,
+      jiraKey,
+      isJiraIntake,
     }
   }
 
@@ -156,6 +173,8 @@ export function detectProjectTarget(
       source: fallbackProject ? 'default' : 'none',
       scope: 'project',
       readOnlyHint,
+      jiraKey,
+      isJiraIntake,
     }
   }
 
@@ -176,6 +195,8 @@ export function detectProjectTarget(
         source: prefix === '/' ? 'slash' : 'at',
         scope: 'project',
         readOnlyHint,
+        jiraKey: JIRA_KEY_RE.exec(rest)?.[1] ?? jiraKey,
+        isJiraIntake,
       }
     }
   }
@@ -194,6 +215,8 @@ export function detectProjectTarget(
         source: 'natural',
         scope: 'project',
         readOnlyHint,
+        jiraKey,
+        isJiraIntake,
       }
     }
   }
@@ -213,6 +236,8 @@ export function detectProjectTarget(
           source: 'natural',
           scope: 'project',
           readOnlyHint,
+          jiraKey,
+          isJiraIntake,
         }
       }
     }
@@ -225,5 +250,7 @@ export function detectProjectTarget(
     source: fallbackProject ? 'default' : 'none',
     scope: 'project',
     readOnlyHint,
+    jiraKey,
+    isJiraIntake,
   }
 }

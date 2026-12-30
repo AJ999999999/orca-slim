@@ -11,7 +11,17 @@ use uuid::Uuid;
 
 pub const ORCA_SOUL_START: &str = "<!-- orca-soul:start -->";
 pub const ORCA_SOUL_END: &str = "<!-- orca-soul:end -->";
+pub const ORCA_REPO_MEM_START: &str = "<!-- orca-repo-memory:start -->";
+pub const ORCA_REPO_MEM_END: &str = "<!-- orca-repo-memory:end -->";
 const MAX_SOUL_RULES: usize = 12;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RepoMemoryPromotionReceipt {
+    pub target_path: String,
+    pub target_kind: String,
+    pub rule_text: String,
+    pub added: bool,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SoulSyncReceipt {
@@ -72,6 +82,115 @@ fn sha256_hex(bytes: &[u8]) -> String {
 
 fn sanitize_rule_line(raw: &str) -> String {
     raw.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Promotes a concise repo-scoped convention into either `<project_root>/AGENTS.md`
+/// (bounded by `<!-- orca-repo-memory:start/end -->` markers, preserving all surrounding text)
+/// or `<project_root>/.copilot/skills/<slug>/SKILL.md`.
+pub fn promote_rule_to_repo(
+    project_root: &Path,
+    rule_text: &str,
+    target_kind: &str,
+    skill_slug: Option<&str>,
+) -> Result<RepoMemoryPromotionReceipt, String> {
+    let clean_rule = sanitize_rule_line(rule_text);
+    if clean_rule.is_empty() {
+        return Err("rule text cannot be empty".into());
+    }
+    let kind_norm = target_kind.trim().to_ascii_lowercase();
+    if kind_norm == "skill" {
+        let raw_slug = skill_slug
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&clean_rule);
+        if raw_slug.contains("..") || raw_slug.contains('/') || raw_slug.contains('\\') {
+            return Err(format!("invalid skill slug '{raw_slug}'"));
+        }
+        let slug = project_slug(raw_slug);
+        if slug.is_empty() {
+            return Err("could not derive a valid skill slug".into());
+        }
+        let skill_path = project_root
+            .join(".copilot")
+            .join("skills")
+            .join(&slug)
+            .join("SKILL.md");
+        let content = format!(
+            "---\nname: {slug}\ndescription: {}\ntraits: [project-convention]\nstatus: active\n---\n\n# Skill: `{slug}`\n\n## Rule\n- {clean_rule}\n",
+            clean_rule.chars().take(120).collect::<String>()
+        );
+        write_atomic_file(&skill_path, &content)?;
+        return Ok(RepoMemoryPromotionReceipt {
+            target_path: skill_path.to_string_lossy().into_owned(),
+            target_kind: "skill".into(),
+            rule_text: clean_rule,
+            added: true,
+        });
+    }
+
+    let agents_path = project_root.join("AGENTS.md");
+    let existing = std::fs::read_to_string(&agents_path).unwrap_or_default();
+    let bullet = format!("- {clean_rule}");
+    let (next_content, added) = if let (Some(s_idx), Some(e_idx)) = (
+        existing.find(ORCA_REPO_MEM_START),
+        existing.find(ORCA_REPO_MEM_END),
+    ) {
+        if e_idx >= s_idx {
+            let inner_start = s_idx + ORCA_REPO_MEM_START.len();
+            let inner = &existing[inner_start..e_idx];
+            if inner.lines().any(|l| l.trim() == bullet) {
+                (existing, false)
+            } else {
+                let mut lines: Vec<String> = inner
+                    .lines()
+                    .map(str::trim_end)
+                    .filter(|l| !l.trim().is_empty())
+                    .map(ToOwned::to_owned)
+                    .collect();
+                lines.push(bullet.clone());
+                let rebuilt = format!(
+                    "{}{ORCA_REPO_MEM_START}\n{}\n{ORCA_REPO_MEM_END}{}",
+                    &existing[..s_idx],
+                    lines.join("\n"),
+                    &existing[e_idx + ORCA_REPO_MEM_END.len()..]
+                );
+                (rebuilt, true)
+            }
+        } else {
+            (
+                format!(
+                    "{}\n\n## Orca Repo Memory\n{ORCA_REPO_MEM_START}\n{bullet}\n{ORCA_REPO_MEM_END}\n",
+                    existing.trim_end()
+                ),
+                true,
+            )
+        }
+    } else if existing.trim().is_empty() {
+        (
+            format!(
+                "# Project Agent Rules\n\n## Orca Repo Memory\n{ORCA_REPO_MEM_START}\n{bullet}\n{ORCA_REPO_MEM_END}\n"
+            ),
+            true,
+        )
+    } else {
+        (
+            format!(
+                "{}\n\n## Orca Repo Memory\n{ORCA_REPO_MEM_START}\n{bullet}\n{ORCA_REPO_MEM_END}\n",
+                existing.trim_end()
+            ),
+            true,
+        )
+    };
+
+    if added {
+        write_atomic_file(&agents_path, &next_content)?;
+    }
+    Ok(RepoMemoryPromotionReceipt {
+        target_path: agents_path.to_string_lossy().into_owned(),
+        target_kind: "agents_md".into(),
+        rule_text: clean_rule,
+        added,
+    })
 }
 
 /// Atomically appends/updates a human-approved Soul rule strictly inside the bounded
@@ -527,5 +646,49 @@ mod tests {
         assert!(Path::new(&act.copilot_skill_path).is_file());
         let saved = core_db.get_skill("novel-world-pipeline").unwrap().unwrap();
         assert_eq!(saved.status, "active");
+    }
+
+    #[test]
+    fn promote_rule_to_repo_is_idempotent_and_guards_skill_slug() {
+        let dir = tempdir().unwrap();
+        let agents = dir.path().join("AGENTS.md");
+        std::fs::write(&agents, "# My Repo\n\nKeep this header intact.\n").unwrap();
+
+        let r1 = promote_rule_to_repo(
+            dir.path(),
+            "Always guard non-git worktrees in DiffPanel.",
+            "agents_md",
+            None,
+        )
+        .unwrap();
+        assert!(r1.added);
+        let body1 = std::fs::read_to_string(&agents).unwrap();
+        assert!(body1.contains("Keep this header intact."));
+        assert!(body1.contains(ORCA_REPO_MEM_START));
+        assert!(body1.contains("- Always guard non-git worktrees in DiffPanel."));
+
+        let r2 = promote_rule_to_repo(
+            dir.path(),
+            "Always guard non-git worktrees in DiffPanel.",
+            "agents_md",
+            None,
+        )
+        .unwrap();
+        assert!(!r2.added, "second identical promotion must be a no-op");
+
+        assert!(promote_rule_to_repo(dir.path(), "Bad slug", "skill", Some("../evil")).is_err());
+
+        let sk = promote_rule_to_repo(
+            dir.path(),
+            "Check billing tax rounding before deploy.",
+            "skill",
+            Some("billing-tax"),
+        )
+        .unwrap();
+        assert!(sk.added);
+        assert!(Path::new(&sk.target_path).is_file());
+        let sk_body = std::fs::read_to_string(&sk.target_path).unwrap();
+        assert!(sk_body.contains("name: billing-tax"));
+        assert!(sk_body.contains("Check billing tax rounding before deploy."));
     }
 }

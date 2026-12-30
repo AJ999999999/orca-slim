@@ -10,13 +10,11 @@ import {
   Settings,
   Sun,
   TerminalSquare,
-  Users,
 } from 'lucide-react'
 import { useLayoutStore } from '../../stores/layoutStore'
 import { useV2Store } from '../../stores/v2Store'
 import { useWorkspaceStore } from '../../stores/workspaceStore'
 import {
-  loadBotHomeChatPanel,
   loadDiffPanel,
   loadFileEditorPanel,
   loadVisibleTerminalPanel,
@@ -181,16 +179,6 @@ export function Topbar() {
             >
               <FileCode2 size={13} />
               <span>Editor</span>
-            </button>
-            <button
-              type="button"
-              className={`topbar-toggle ${buildInspectorOpen && buildInspectorTab === 'war-room' ? 'active' : ''}`}
-              onMouseEnter={() => prefetchChunk('war-room', loadBotHomeChatPanel)}
-              onClick={() => toggleBuildInspector('war-room')}
-              title="Toggle Build + War Room Split Pane"
-            >
-              <Users size={13} />
-              <span>War Room</span>
             </button>
             <button
               type="button"

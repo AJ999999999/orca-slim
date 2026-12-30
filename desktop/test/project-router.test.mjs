@@ -99,4 +99,23 @@ describe('projectRouter multi-project slash & natural-language routing', () => {
     assert.equal(askFallback.project?.id, 'p-llm')
     assert.equal(askFallback.cleanedPrompt, 'analyze codebase status')
   })
+
+  it('supports /jira support intake preset and extracts ticket keys', () => {
+    const j1 = detectProjectTarget('/jira BILL-1420 why did invoice fail?', PROJECTS, PROJECTS[0])
+    assert.equal(j1.isJiraIntake, true)
+    assert.equal(j1.readOnlyHint, true)
+    assert.equal(j1.jiraKey, 'BILL-1420')
+    assert.equal(j1.cleanedPrompt, 'BILL-1420 why did invoice fail?')
+
+    const j2 = detectProjectTarget('/jira /trademind TM-99 stale bars', PROJECTS, PROJECTS[0])
+    assert.equal(j2.isJiraIntake, true)
+    assert.equal(j2.readOnlyHint, true)
+    assert.equal(j2.project?.id, 'p-tm')
+    assert.equal(j2.jiraKey, 'TM-99')
+    assert.equal(j2.cleanedPrompt, 'TM-99 stale bars')
+
+    const autoKey = detectProjectTarget('Investigate ORCA-42 crash', PROJECTS, PROJECTS[0])
+    assert.equal(autoKey.isJiraIntake, false)
+    assert.equal(autoKey.jiraKey, 'ORCA-42')
+  })
 })

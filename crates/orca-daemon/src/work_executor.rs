@@ -1316,6 +1316,15 @@ fn escalate_circuit_breaker(
         .core_db
         .upsert_decision_gate(&gate)
         .map_err(|e| e.to_string())?;
+    mirror_work_item_to_flow_deck(
+        state,
+        item,
+        &format!("Circuit breaker `{}` tripped: {}", trip.breaker, trip.detail),
+        &[],
+        true,
+        Some(&format!("{} breaker: {}", trip.breaker, trip.detail)),
+        now_ms,
+    );
     let _ = state.core_db.record_governance_event(
         "circuit_breaker_tripped",
         None,
@@ -2914,6 +2923,22 @@ async fn run_claimed_work_item_inner(
                 }),
                 done_ts,
             );
+            mirror_work_item_to_flow_deck(
+                state,
+                &ready,
+                &format!(
+                    "{}\n\n---\n**Critic:** {} (wrong: {}, doubtful: {}) · {}",
+                    writer_out.text.trim(),
+                    critic_report.summary,
+                    critic_report.wrong_count,
+                    critic_report.doubtful_count,
+                    files_note
+                ),
+                &changed_files,
+                false,
+                None,
+                done_ts,
+            );
             if let Some(sig) = item
                 .payload
                 .get("workflow_signature")
@@ -3109,6 +3134,219 @@ pub fn spawn_work_executor_loop(state: Arc<DaemonState>) {
             }
         }
     });
+}
+
+fn mirror_work_item_to_flow_deck(
+    state: &Arc<DaemonState>,
+    item: &WorkItem,
+    summary_text: &str,
+    changed_files: &[String],
+    is_watchdog: bool,
+    trigger_reason: Option<&str>,
+    now_ms: i64,
+) {
+    let matched_proj = state.core_db.list_projects().ok().and_then(|projs| {
+        projs
+            .into_iter()
+            .find(|p| p.id == item.app_id || p.name.eq_ignore_ascii_case(&item.app_id))
+    });
+    let project_id = matched_proj
+        .as_ref()
+        .map(|p| p.id.clone())
+        .unwrap_or_else(|| item.app_id.clone());
+    let project_name = matched_proj
+        .as_ref()
+        .map(|p| p.name.clone())
+        .unwrap_or_else(|| item.app_id.clone());
+
+    let card_id = format!("card-wi-{}", item.id);
+    let short_key: String = item
+        .id
+        .chars()
+        .rev()
+        .take(4)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect::<String>()
+        .to_ascii_uppercase();
+    let proj_prefix: String = project_name
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .take(4)
+        .collect::<String>()
+        .to_ascii_uppercase();
+    let task_key = format!(
+        "{}-{}",
+        if proj_prefix.is_empty() { "BOT" } else { &proj_prefix },
+        short_key
+    );
+
+    let first_line = summary_text
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty() && !l.starts_with('#') && !l.starts_with("---"))
+        .unwrap_or(&item.title)
+        .chars()
+        .take(180)
+        .collect::<String>();
+
+    let (capsule, kind, priority, severity, archetype) = if is_watchdog {
+        (
+            orca_protocol::WorkerCardCapsule::Watchdog {
+                severity: "warn".into(),
+                trigger: trigger_reason.unwrap_or(&item.title).to_string(),
+                recommended_action: "Review in Flow Deck or open Live Chat".into(),
+            }
+            .sanitize_word_caps(),
+            "watchdog",
+            "urgent",
+            "yellow",
+            "note",
+        )
+    } else if changed_files.is_empty() {
+        (
+            orca_protocol::WorkerCardCapsule::Briefing {
+                headline: first_line.clone(),
+                highlights: Vec::new(),
+                recommendation: None,
+                suggested_next: Vec::new(),
+            }
+            .sanitize_word_caps(),
+            "briefing",
+            "normal",
+            "green",
+            "note",
+        )
+    } else {
+        (
+            orca_protocol::WorkerCardCapsule::MergeLite {
+                impact: first_line.clone(),
+                silent_decision: None,
+                unchecked: None,
+                after_merge: None,
+            }
+            .sanitize_word_caps(),
+            "merge_lite",
+            "normal",
+            "blue",
+            "merge",
+        )
+    };
+
+    let full_report: String = summary_text.chars().take(12_000).collect();
+    let flow_card = orca_protocol::FlowCard {
+        id: card_id.clone(),
+        task_key,
+        project_id: project_id.clone(),
+        project_name: project_name.clone(),
+        branch: None,
+        isolated_worktree: false,
+        kind: kind.into(),
+        priority: priority.into(),
+        status: "needs_you".into(),
+        title: item.title.clone(),
+        subtitle: format!("@{} · {}", item.owner_bot.as_str(), project_name),
+        created_at: now_ms,
+        session_id: None,
+        worktree_id: None,
+        capsule,
+        resolution: None,
+        put_aside: None,
+        obligations: vec![],
+        pinned_annotations: vec![],
+        thread: vec![],
+        hydrated: orca_protocol::FlowCardHydrated {
+            what_changed: if changed_files.is_empty() {
+                None
+            } else {
+                Some(changed_files.to_vec())
+            },
+            full_report_md: if full_report.trim().is_empty() {
+                None
+            } else {
+                Some(full_report.clone())
+            },
+            ..orca_protocol::FlowCardHydrated::default()
+        },
+    };
+
+    let summary = crate::store::CardSummary {
+        mailbox_folder: "inbox".into(),
+        card_type: if is_watchdog { "guard_ask" } else { "review_verdict" }.into(),
+        severity: severity.into(),
+        header: crate::store::CardHeader {
+            title: item.title.clone(),
+            breadcrumb: format!("{project_name} > @{} > {kind}", item.owner_bot.as_str()),
+            executor_model: item.owner_bot.as_str().into(),
+            reviewer_model: Some("critic".into()),
+            difficulty: "medium".into(),
+        },
+        ten_second_box: crate::store::TenSecondBox {
+            done: first_line,
+            proof: if is_watchdog {
+                "Circuit breaker halted bot execution.".into()
+            } else {
+                format!("{} file(s) changed.", changed_files.len())
+            },
+            unproven: vec![],
+            silent_decisions: vec![],
+        },
+        gates: crate::store::CardGates {
+            kripke: "true".into(),
+            danger_flags: vec![],
+            unchecked_paths: vec![],
+            can_quick_approve: !is_watchdog,
+        },
+        compressed_milestones: vec![],
+        attachments: crate::store::CardAttachments {
+            review_html_path: None,
+            diff_ref: None,
+            tournament_gems: vec![],
+            second_opinion: None,
+        },
+        actions: if is_watchdog {
+            vec!["reject".into()]
+        } else {
+            vec!["approve".into(), "reject".into()]
+        },
+    };
+
+    let now_rfc = chrono::DateTime::from_timestamp_millis(now_ms)
+        .unwrap_or_else(chrono::Utc::now)
+        .to_rfc3339();
+    let card_row = crate::store::CardRow {
+        id: card_id,
+        campaign_id: None,
+        project_id,
+        run_id: None,
+        mailbox_folder: "inbox".into(),
+        card_type: summary.card_type.clone(),
+        severity: severity.into(),
+        title: item.title.clone(),
+        summary_json: serde_json::to_string(&summary).unwrap_or_else(|_| "{}".into()),
+        payload_json: json!({
+            "project_name": project_name,
+            "work_item_id": item.id,
+            "owner_bot": item.owner_bot.as_str(),
+            "assistant_summary": full_report,
+            "changed_files": changed_files,
+            "archetype": archetype,
+            "flow_card": flow_card,
+            "replies": []
+        })
+        .to_string(),
+        kripke: "true".into(),
+        danger_flags_json: "[]".into(),
+        action_hash: None,
+        is_read: 0,
+        is_flagged: 0,
+        remind_at: None,
+        status: "inbox".into(),
+        created_at: now_rfc.clone(),
+        updated_at: now_rfc,
+    };
+    let _ = state.v2.store.upsert_card(&card_row);
 }
 
 #[cfg(test)]
@@ -5231,5 +5469,60 @@ review_pipeline:
             4,
             "mutable PermissionMode::Auto turns must NEVER skip execution via result_cache"
         );
+    }
+
+    #[test]
+    fn mirrors_readonly_bot_outcome_and_watchdog_into_flow_deck() {
+        let dir = tempdir().unwrap();
+        let state = setup_state(dir.path());
+        let item = state
+            .core_db
+            .enqueue_work_item(&EnqueueWorkItemInput {
+                id: "wi-mirror-1".into(),
+                app_id: "demo-app".into(),
+                app_kind: AppKind::Web,
+                owner_bot: BotId::Ea,
+                dedupe_key: "k-mirror-1".into(),
+                title: "Check stale worktrees".into(),
+                priority: 1,
+                payload: json!({}),
+                now_ms: 1_000,
+                lane: WorkLane::Ops,
+                campaign_id: None,
+                wave_id: None,
+                track: None,
+            })
+            .unwrap();
+
+        mirror_work_item_to_flow_deck(
+            &state,
+            &item,
+            "All worktrees are clean and merged.",
+            &[],
+            false,
+            None,
+            1_000,
+        );
+        let row = state.v2.store.get_card("card-wi-wi-mirror-1").unwrap().unwrap();
+        let payload: serde_json::Value = serde_json::from_str(&row.payload_json).unwrap();
+        assert_eq!(payload["flow_card"]["kind"], "briefing");
+        assert!(payload["flow_card"]["hydrated"]["fullReportMd"]
+            .as_str()
+            .unwrap()
+            .contains("clean and merged"));
+
+        mirror_work_item_to_flow_deck(
+            &state,
+            &item,
+            "Tripped blast radius breaker",
+            &[],
+            true,
+            Some("too many files touched"),
+            2_000,
+        );
+        let wd = state.v2.store.get_card("card-wi-wi-mirror-1").unwrap().unwrap();
+        let wd_payload: serde_json::Value = serde_json::from_str(&wd.payload_json).unwrap();
+        assert_eq!(wd_payload["flow_card"]["kind"], "watchdog");
+        assert_eq!(wd_payload["flow_card"]["priority"], "urgent");
     }
 }

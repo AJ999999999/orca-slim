@@ -18,6 +18,7 @@ import { HooksTab } from './HooksTab'
 import { McpServersTab } from './McpServersTab'
 import { ModelRoutingTab } from './ModelRoutingTab'
 import { ProjectConfigTab } from './ProjectConfigTab'
+import { SchedulesTab } from './SchedulesTab'
 import { SkillsTab } from './SkillsTab'
 
 export function SettingsModal() {
@@ -33,7 +34,7 @@ export function SettingsModal() {
   const activeProject = projects.find((p) => p.id === activeProjectId) ?? null
 
   const [mcpExpanded, setMcpExpanded] = useState(false)
-  const [skillsSubTab, setSkillsSubTab] = useState<'skills' | 'bots'>('skills')
+  const [skillsSubTab, setSkillsSubTab] = useState<'skills' | 'bots' | 'schedules'>('skills')
 
   useEffect(() => {
     if (!open) return
@@ -203,12 +204,23 @@ export function SettingsModal() {
                     >
                       Bot Studio
                     </button>
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={skillsSubTab === 'schedules'}
+                      className={`fd-mode-btn ${skillsSubTab === 'schedules' ? 'active' : ''}`}
+                      onClick={() => setSkillsSubTab('schedules')}
+                    >
+                      Schedules
+                    </button>
                   </div>
 
                   {skillsSubTab === 'skills' ? (
                     <SkillsTab project={activeProject} />
-                  ) : (
+                  ) : skillsSubTab === 'bots' ? (
                     <BotStudioPanel />
+                  ) : (
+                    <SchedulesTab />
                   )}
                 </div>
               )}

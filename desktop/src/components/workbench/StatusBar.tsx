@@ -18,8 +18,7 @@ export function StatusBar() {
   const bridgeStatus = useLayoutStore((s) => s.bridgeStatus)
   const openBuildInspector = useLayoutStore((s) => s.openBuildInspector)
   const toggleTerminalDock = useLayoutStore((s) => s.toggleTerminalDock)
-  const openTriage = useLayoutStore((s) => s.openTriage)
-  const openFleet = useLayoutStore((s) => s.openFleet)
+  const setActiveWorkspace = useLayoutStore((s) => s.setActiveWorkspace)
   const openMemory = useLayoutStore((s) => s.openMemory)
 
   const pendingPromptsCount = useAcpModalStore((s) => s.promptQueue.length)
@@ -98,7 +97,7 @@ export function StatusBar() {
           <button
             type="button"
             className="statusbar-item statusbar-amber"
-            onClick={() => openTriage('queue')}
+            onClick={() => setActiveWorkspace('flow')}
             title={`Dispatch paused: ${pausedReason}`}
           >
             <AlertTriangle size={11} />
@@ -110,14 +109,11 @@ export function StatusBar() {
           <button
             type="button"
             className="statusbar-item"
-            onClick={() =>
-              openTriage(
-                pendingGatesCount > 0 ? 'gates' : pendingOutboxCount > 0 ? 'outbox' : 'queue',
-              )
-            }
+            onClick={() => setActiveWorkspace('flow')}
+            title="Review pending bot & decision items in Flow Deck"
           >
             <Inbox size={11} />
-            <span>{totalTriage} in Triage</span>
+            <span>{totalTriage} in Flow Deck</span>
           </button>
         )}
 
@@ -125,7 +121,8 @@ export function StatusBar() {
           <button
             type="button"
             className="statusbar-item"
-            onClick={() => openFleet('overview', 'bots')}
+            onClick={() => setActiveWorkspace('flow')}
+            title="View active bot outcomes in Flow Deck"
           >
             <Bot size={11} />
             <span>

@@ -1335,6 +1335,70 @@ export const v2OpsWorktreeAudit = (params: { project_id?: string } = {}) =>
     scanned_projects: number
   }>('v2.ops.worktree_audit', params)
 
+export interface WeeklyDigestCardItem {
+  id: string
+  task_key: string
+  project_id: string
+  project_name: string
+  title: string
+  kind: string
+  status: string
+  resolution_action?: string | null
+  resolution_summary: string
+  changed_files_count: number
+  jira_keys: string[]
+  updated_at: string
+}
+
+export interface WeeklyDigestCandidate {
+  id: string
+  scope: string
+  scope_id?: string | null
+  status: string
+  title: string
+  quote: string
+  helped_count: number
+  distinct_projects: string[]
+  is_soul_candidate: boolean
+  is_graduation_ready: boolean
+}
+
+export interface WeeklyDigestResponse {
+  days: number
+  generated_at: string
+  counts: {
+    total_cards: number
+    merged: number
+    briefings: number
+    outbox: number
+    discarded: number
+    open: number
+    candidates: number
+    soul_candidates: number
+    graduation_ready: number
+  }
+  projects: Array<{ id: string; name: string }>
+  cards: WeeklyDigestCardItem[]
+  candidates: WeeklyDigestCandidate[]
+}
+
+export const memoryWeeklyDigest = (params: { days?: number; project_id?: string } = {}) =>
+  daemonRpc<WeeklyDigestResponse>('memory.weekly_digest', params)
+
+export const memoryPromoteToRepo = (params: {
+  project_id: string
+  rule_text: string
+  target_kind?: 'agents_md' | 'skill'
+  skill_slug?: string
+  knowledge_id?: string
+}) =>
+  daemonRpc<{
+    target_path: string
+    target_kind: string
+    rule_text: string
+    added: boolean
+  }>('memory.promote_to_repo', params)
+
 export const v2RoutingGet = () =>
   daemonRpc<{
     config: import('./types/v2').V2RoutingConfig

@@ -634,11 +634,11 @@ export function AgentChatPanel({ projectId, worktreeId }: Props) {
               type="button"
               className="acp-btn acp-btn-ghost acp-btn-xs"
               onClick={() => {
-                useLayoutStore.setState({ activeBotChatId: GROUP_CHAT_ID })
-                openBuildInspector('war-room')
+                useLayoutStore.getState().setActiveWorkspace('flow')
+                setDelegationToast(null)
               }}
             >
-              Split War Room
+              Open Flow Deck
             </button>
             <button
               type="button"

@@ -3098,6 +3098,264 @@ async fn dispatch_inner(
                 "rule_path": rule_path,
             }))
         }
+        "memory.promote_to_repo" => {
+            let project_id = req_str(&params, "project_id")?;
+            let rule_text = req_str(&params, "rule_text")?;
+            let target_kind = params
+                .get("target_kind")
+                .and_then(Value::as_str)
+                .unwrap_or("agents_md");
+            let skill_slug = params
+                .get("skill_slug")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty());
+            let knowledge_id = params
+                .get("knowledge_id")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty());
+
+            let project = match state.core_db.get_project(&project_id).map_err(internal)? {
+                Some(p) => p,
+                None => state
+                    .core_db
+                    .list_projects()
+                    .map_err(internal)?
+                    .into_iter()
+                    .find(|p| p.name.eq_ignore_ascii_case(&project_id))
+                    .ok_or_else(|| (-32004, format!("project not found: {project_id}")))?,
+            };
+            let receipt = crate::copilot_brain::promote_rule_to_repo(
+                Path::new(&project.root_path),
+                &rule_text,
+                target_kind,
+                skill_slug,
+            )
+            .map_err(|e| (-32000, e))?;
+
+            if let Some(kid) = knowledge_id {
+                let now_ms = Utc::now().timestamp_millis();
+                if let Ok(entry) = state.core_db.promote_knowledge_entry(
+                    kid,
+                    "project",
+                    Some(&project.id),
+                    "advisory",
+                    Some("human"),
+                    true,
+                    now_ms,
+                ) {
+                    let _ = state.index_db.upsert_knowledge_fts(
+                        &entry.id,
+                        &entry.scope,
+                        entry.scope_id.as_deref(),
+                        &entry.kind,
+                        &entry.status,
+                        &entry.trust_tier,
+                        &entry.title,
+                        &entry.body,
+                        now_ms,
+                    );
+                }
+            }
+            Ok(serde_json::to_value(receipt).map_err(internal)?)
+        }
+        "memory.weekly_digest" => {
+            let days = params
+                .get("days")
+                .and_then(Value::as_u64)
+                .unwrap_or(7)
+                .clamp(1, 90);
+            let filter_pid = params
+                .get("project_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let cutoff = Utc::now() - chrono::Duration::days(days as i64);
+
+            fn extract_jira_keys(text: &str) -> Vec<String> {
+                let mut keys = Vec::new();
+                for raw in text.split(|c: char| !c.is_ascii_alphanumeric() && c != '-') {
+                    let tok = raw.trim_matches('-');
+                    let Some((prefix, num)) = tok.split_once('-') else {
+                        continue;
+                    };
+                    if prefix.len() >= 2
+                        && prefix.len() <= 10
+                        && prefix.chars().next().is_some_and(|c| c.is_ascii_uppercase())
+                        && prefix
+                            .chars()
+                            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
+                        && !num.is_empty()
+                        && num.chars().all(|c| c.is_ascii_digit())
+                    {
+                        let s = tok.to_string();
+                        if !keys.contains(&s) {
+                            keys.push(s);
+                        }
+                    }
+                }
+                keys
+            }
+
+            let all_cards = state.v2.store.list_cards(None, false).map_err(internal)?;
+            let mut merged = 0usize;
+            let mut briefings = 0usize;
+            let mut outbox = 0usize;
+            let mut discarded = 0usize;
+            let mut open = 0usize;
+            let mut project_names: std::collections::BTreeMap<String, String> =
+                std::collections::BTreeMap::new();
+            let mut card_items = Vec::new();
+
+            for c in all_cards {
+                if let Some(pid) = filter_pid {
+                    if c.project_id != pid {
+                        continue;
+                    }
+                }
+                let updated_ok = chrono::DateTime::parse_from_rfc3339(&c.updated_at)
+                    .map(|dt| dt.with_timezone(&Utc) >= cutoff)
+                    .unwrap_or(true);
+                if !updated_ok {
+                    continue;
+                }
+                let payload: Value =
+                    serde_json::from_str(&c.payload_json).unwrap_or_else(|_| json!({}));
+                let proj_name = payload
+                    .get("project_name")
+                    .and_then(Value::as_str)
+                    .unwrap_or(&c.project_id)
+                    .to_string();
+                project_names.insert(c.project_id.clone(), proj_name.clone());
+
+                let kind = payload
+                    .pointer("/flow_card/kind")
+                    .and_then(Value::as_str)
+                    .unwrap_or(
+                        payload
+                            .get("archetype")
+                            .and_then(Value::as_str)
+                            .unwrap_or("merge_lite"),
+                    )
+                    .to_string();
+                let task_key = payload
+                    .pointer("/flow_card/taskKey")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+                    .unwrap_or_else(|| c.id[c.id.len().saturating_sub(6)..].to_ascii_uppercase());
+                let res_action = payload
+                    .pointer("/resolution/action")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                let res_summary = payload
+                    .pointer("/resolution/summary")
+                    .and_then(Value::as_str)
+                    .or_else(|| payload.get("assistant_summary").and_then(Value::as_str))
+                    .map(|s| truncate_utf8_bytes(s, 280))
+                    .unwrap_or_default();
+                let changed_files_count = payload
+                    .get("changed_file_stats")
+                    .and_then(Value::as_array)
+                    .map(|a| a.len())
+                    .or_else(|| {
+                        payload
+                            .get("changed_files")
+                            .and_then(Value::as_array)
+                            .map(|a| a.len())
+                    })
+                    .unwrap_or(0);
+                let jira_keys = extract_jira_keys(&format!("{} {}", c.title, res_summary));
+
+                if c.status == "rejected" || c.status == "archived" || c.mailbox_folder == "archive"
+                {
+                    discarded += 1;
+                } else if kind == "outbox_action" {
+                    outbox += 1;
+                } else if kind == "briefing" || kind == "note" {
+                    briefings += 1;
+                } else if c.status == "approved" {
+                    merged += 1;
+                } else {
+                    open += 1;
+                }
+
+                card_items.push(json!({
+                    "id": c.id,
+                    "task_key": task_key,
+                    "project_id": c.project_id,
+                    "project_name": proj_name,
+                    "title": c.title,
+                    "kind": kind,
+                    "status": c.status,
+                    "resolution_action": res_action,
+                    "resolution_summary": res_summary,
+                    "changed_files_count": changed_files_count,
+                    "jira_keys": jira_keys,
+                    "updated_at": c.updated_at,
+                }));
+            }
+
+            let raw_entries = state
+                .core_db
+                .list_knowledge_entries(None, None, None, 200)
+                .unwrap_or_default();
+            let mut soul_candidates = 0usize;
+            let mut graduation_ready = 0usize;
+            let mut candidate_items = Vec::new();
+            for e in raw_entries {
+                if e.status == "retired" {
+                    continue;
+                }
+                if let Some(pid) = filter_pid {
+                    if e.scope == "project" && e.scope_id.as_deref() != Some(pid) {
+                        continue;
+                    }
+                }
+                let is_soul = e.scope == "global" || e.distinct_projects.len() >= 2;
+                let is_grad = e.helped_count >= crate::memory_lifecycle::GRADUATE_MIN_HELPED;
+                if is_soul {
+                    soul_candidates += 1;
+                }
+                if is_grad {
+                    graduation_ready += 1;
+                }
+                candidate_items.push(json!({
+                    "id": e.id,
+                    "scope": e.scope,
+                    "scope_id": e.scope_id,
+                    "status": e.status,
+                    "title": e.title,
+                    "quote": e.body,
+                    "helped_count": e.helped_count,
+                    "distinct_projects": e.distinct_projects,
+                    "is_soul_candidate": is_soul,
+                    "is_graduation_ready": is_grad,
+                }));
+            }
+
+            let projects_list: Vec<Value> = project_names
+                .into_iter()
+                .map(|(id, name)| json!({ "id": id, "name": name }))
+                .collect();
+
+            Ok(json!({
+                "days": days,
+                "generated_at": Utc::now().to_rfc3339(),
+                "counts": {
+                    "total_cards": card_items.len(),
+                    "merged": merged,
+                    "briefings": briefings,
+                    "outbox": outbox,
+                    "discarded": discarded,
+                    "open": open,
+                    "candidates": candidate_items.len(),
+                    "soul_candidates": soul_candidates,
+                    "graduation_ready": graduation_ready,
+                },
+                "projects": projects_list,
+                "cards": card_items,
+                "candidates": candidate_items,
+            }))
+        }
         "memory.pulse" => {
             let project_id = params.get("project_id").and_then(Value::as_str);
             let project_name = params.get("project_name").and_then(Value::as_str);

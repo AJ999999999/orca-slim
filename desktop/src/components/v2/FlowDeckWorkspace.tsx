@@ -6,8 +6,9 @@ import { useWorkspaceStore } from '../../stores/workspaceStore'
 import type { FlowCard, PinnedAnnotation, V2CardRecord } from '../../types/v2'
 import { ExperiencePulseBar, useExperiencePulse } from '../acp/ExperiencePulseBar'
 import { FlowCardRenderer } from './FlowCardRenderer'
+import { WeeklyReviewPanel } from './WeeklyReviewPanel'
 
-type QueueFilter = 'needs_you' | 'put_aside' | 'all' | 'done'
+type QueueFilter = 'needs_you' | 'put_aside' | 'all' | 'done' | 'weekly'
 
 function deriveFlowCardStatus(rec: V2CardRecord): FlowCard['status'] {
   if (rec.status === 'approved') return 'merged'
@@ -237,10 +238,15 @@ export function FlowDeckWorkspace() {
     prevNeedsYouCountRef.current = needsYouCount
   }, [needsYouCount, activeWorkspace, filter, setActiveWorkspace])
 
-  // Support reproducible `?card=<kind>` URL query used by scripts/visual-check.mjs
+  // Support reproducible `?card=<kind>` and `?view=weekly` URL queries used by scripts/visual-check.mjs
   useEffect(() => {
     if (typeof window === 'undefined') return
-    const targetKind = new URLSearchParams(window.location.search).get('card')
+    const qs = new URLSearchParams(window.location.search)
+    if (qs.get('view') === 'weekly') {
+      setFilter('weekly')
+      return
+    }
+    const targetKind = qs.get('card')
     if (!targetKind) return
     const match = allFlowCards.find((c) => c.kind === targetKind)
     if (match) {
@@ -335,11 +341,13 @@ export function FlowDeckWorkspace() {
         </button>
       </div>
 
-      {/* Main 3-Column Split */}
-      <div className={`fd-grid mobile-pane-${mobilePane}`}>
+      {/* Main 3-Column Split (or full-width Weekly Review ledger) */}
+      <div className={`fd-grid mobile-pane-${mobilePane} ${filter === 'weekly' ? 'is-weekly' : ''}`}>
         <aside className="fd-queue lg-inset-pane" data-testid="flow-queue-rail" aria-label="Priority queue">
           <div className="fd-queue-header">
-            <div className="fd-eyebrow lg-tabular">Priority Queue ({filtered.length})</div>
+            <div className="fd-eyebrow lg-tabular">
+              {filter === 'weekly' ? 'Weekly Review' : `Priority Queue (${filtered.length})`}
+            </div>
             <div className="fd-queue-filters">
               {(
                 [
@@ -347,6 +355,7 @@ export function FlowDeckWorkspace() {
                   ['put_aside', 'Put Aside'],
                   ['all', 'All'],
                   ['done', 'Done'],
+                  ['weekly', 'Weekly'],
                 ] as Array<[QueueFilter, string]>
               ).map(([id, label]) => (
                 <button
@@ -468,7 +477,16 @@ export function FlowDeckWorkspace() {
           </div>
         </aside>
 
-        {activeCard ? (
+        {filter === 'weekly' ? (
+          <WeeklyReviewPanel
+            onOpenCard={(cardId) => {
+              setFilter('all')
+              setSelectedId(cardId)
+              setSelectedOptionIndex(1)
+              setMobilePane('card')
+            }}
+          />
+        ) : activeCard ? (
           <FlowCardRenderer
             card={activeCard}
             forensicOpen={forensicOpen}
