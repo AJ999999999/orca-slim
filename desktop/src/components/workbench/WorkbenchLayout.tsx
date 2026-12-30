@@ -1,6 +1,6 @@
 import { Suspense, lazy, useEffect, useState, type ReactNode } from 'react'
 import { Group, Panel, Separator, useDefaultLayout } from 'react-resizable-panels'
-import { ArrowLeft, Compass, FileCode2, GitCompare, Layers, MessagesSquare, TerminalSquare, Users, X } from 'lucide-react'
+import { ArrowLeft, Compass, FileCode2, GitCompare, Layers, MessagesSquare, TerminalSquare, X } from 'lucide-react'
 import { useLayoutStore } from '../../stores/layoutStore'
 import { useV2Store } from '../../stores/v2Store'
 import { ConfirmDialog } from '../ui/ConfirmDialog'
@@ -8,12 +8,10 @@ import { PanelSkeleton } from '../ui/PanelSkeleton'
 import { FlowDeckWorkspace } from '../v2/FlowDeckWorkspace'
 import { HelmCommandWorkspace } from '../v2/HelmCommandWorkspace'
 import {
-  LazyBotHomeChatPanel,
   LazyDiffPanel,
   LazyFileEditorPanel,
   LazyVisibleTerminalPanel,
   LazyWorktreeCreateDialog,
-  loadBotHomeChatPanel,
   loadDiffPanel,
   loadFileEditorPanel,
   prefetchChunk,
@@ -232,16 +230,6 @@ export function WorkbenchLayout({
                             <FileCode2 size={12} />
                             <span>Editor</span>
                           </button>
-                          <button
-                            type="button"
-                            role="tab"
-                            aria-selected={buildInspectorTab === 'war-room'}
-                            className={`pane-tab ${buildInspectorTab === 'war-room' ? 'active' : ''}`}
-                            onClick={() => openBuildInspector('war-room')}
-                          >
-                            <Users size={12} />
-                            <span>War Room</span>
-                          </button>
                         </div>
                         <button
                           type="button"
@@ -259,7 +247,6 @@ export function WorkbenchLayout({
                             <Suspense fallback={<PanelSkeleton variant="inspector" label={`Loading ${buildInspectorTab}`} />}>
                               {buildInspectorTab === 'diff' && <LazyDiffPanel worktreeId={activeWorktreeId} />}
                               {buildInspectorTab === 'editor' && <LazyFileEditorPanel worktreeId={activeWorktreeId} />}
-                              {buildInspectorTab === 'war-room' && <LazyBotHomeChatPanel />}
                             </Suspense>
                           </PanelErrorBoundary>
                         )}
@@ -393,17 +380,6 @@ export function WorkbenchLayout({
                                       <FileCode2 size={12} />
                                       <span>Editor</span>
                                     </button>
-                                    <button
-                                      type="button"
-                                      role="tab"
-                                      aria-selected={buildInspectorTab === 'war-room'}
-                                      className={`pane-tab ${buildInspectorTab === 'war-room' ? 'active' : ''}`}
-                                      onMouseEnter={() => prefetchChunk('war-room', loadBotHomeChatPanel)}
-                                      onClick={() => openBuildInspector('war-room')}
-                                    >
-                                      <Users size={12} />
-                                      <span>War Room</span>
-                                    </button>
                                   </div>
 
                                   <button
@@ -430,8 +406,6 @@ export function WorkbenchLayout({
                                       >
                                         {buildInspectorTab === 'editor' ? (
                                           <LazyFileEditorPanel worktreeId={activeWorktreeId} />
-                                        ) : buildInspectorTab === 'war-room' ? (
-                                          <LazyBotHomeChatPanel />
                                         ) : (
                                           <LazyDiffPanel worktreeId={activeWorktreeId} />
                                         )}

@@ -4,7 +4,7 @@ import { installTsImportHooks } from './_ts-loader.mjs'
 
 installTsImportHooks()
 
-const { buildProjectAliases, detectProjectTarget, getSlashCandidates } = await import(
+const { buildProjectAliases, detectProjectTarget, getBotMentionCandidates, getSlashCandidates } = await import(
   '../src/utils/projectRouter.ts'
 )
 
@@ -117,5 +117,44 @@ describe('projectRouter multi-project slash & natural-language routing', () => {
     const autoKey = detectProjectTarget('Investigate ORCA-42 crash', PROJECTS, PROJECTS[0])
     assert.equal(autoKey.isJiraIntake, false)
     assert.equal(autoKey.jiraKey, 'ORCA-42')
+  })
+
+  it('routes @ea, @lead, and @worker personas natively in Helm', () => {
+    const eaAll = detectProjectTarget('@ea /all clean unused worktrees', PROJECTS, PROJECTS[0])
+    assert.equal(eaAll.botId, 'ea')
+    assert.equal(eaAll.botToken, '@ea')
+    assert.equal(eaAll.scope, 'all')
+    assert.equal(eaAll.readOnlyHint, true)
+    assert.equal(eaAll.cleanedPrompt, 'clean unused worktrees')
+
+    const eaProj = detectProjectTarget('@ea /orca summarize status', PROJECTS, PROJECTS[3])
+    assert.equal(eaProj.botId, 'ea')
+    assert.equal(eaProj.readOnlyHint, true)
+    assert.equal(eaProj.project?.id, 'p-orca')
+    assert.equal(eaProj.cleanedPrompt, 'summarize status')
+
+    const lead = detectProjectTarget('@lead /orca review architecture', PROJECTS, PROJECTS[3])
+    assert.equal(lead.botId, 'lead')
+    assert.equal(lead.readOnlyHint, false)
+    assert.equal(lead.project?.id, 'p-orca')
+    assert.equal(lead.cleanedPrompt, 'review architecture')
+
+    const workerAfterProj = detectProjectTarget('/orca @worker fix login', PROJECTS, PROJECTS[3])
+    assert.equal(workerAfterProj.botId, 'worker')
+    assert.equal(workerAfterProj.readOnlyHint, false)
+    assert.equal(workerAfterProj.project?.id, 'p-orca')
+    assert.equal(workerAfterProj.cleanedPrompt, 'fix login')
+
+    assert.equal(getBotMentionCandidates('@').length, 3)
+    assert.deepEqual(
+      getBotMentionCandidates('@ea').map((b) => b.id),
+      ['ea'],
+    )
+    assert.deepEqual(
+      getBotMentionCandidates('@wo').map((b) => b.id),
+      ['worker'],
+    )
+    assert.equal(getBotMentionCandidates('@ea done').length, 0)
+    assert.equal(getBotMentionCandidates('/orca').length, 0)
   })
 })

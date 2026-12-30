@@ -1,9 +1,8 @@
 use anyhow::{anyhow, Context, Result};
 use chrono::Utc;
-use rusqlite::{params, Connection, OpenFlags};
+use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
@@ -101,19 +100,12 @@ pub enum KripkeState {
 }
 
 impl KripkeState {
+    #[cfg(test)]
     pub fn as_str(&self) -> &'static str {
         match self {
             Self::True => "true",
             Self::False => "false",
             Self::Ungrounded => "ungrounded",
-        }
-    }
-
-    pub fn from_str_lossy(s: &str) -> Self {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "true" => Self::True,
-            "false" => Self::False,
-            _ => Self::Ungrounded,
         }
     }
 }
@@ -344,7 +336,6 @@ pub struct RebuildReport {
 
 pub struct V2Store {
     data_dir: PathBuf,
-    db_path: PathBuf,
     conn: Mutex<Connection>,
 }
 
@@ -356,17 +347,12 @@ impl V2Store {
         migrate_legacy_orca_db_if_needed(&conn, data_dir)?;
         Ok(Self {
             data_dir: data_dir.to_path_buf(),
-            db_path,
             conn: Mutex::new(conn),
         })
     }
 
     pub fn data_dir(&self) -> &Path {
         &self.data_dir
-    }
-
-    pub fn db_path(&self) -> &Path {
-        &self.db_path
     }
 
     pub fn events_path_for_project(&self, project_id: &str) -> PathBuf {
@@ -430,35 +416,6 @@ impl V2Store {
 
     pub fn create_precedent(&self, project_id: &str, note: &NoteRow) -> Result<()> {
         let env = self.append_event(project_id, V2Event::PrecedentCreated { note: note.clone() })?;
-        let conn = self.conn.lock().map_err(|_| anyhow!("orca.db lock poisoned"))?;
-        apply_event(&conn, &env.event)?;
-        Ok(())
-    }
-
-    pub fn revoke_precedent(&self, project_id: &str, id: &str) -> Result<()> {
-        let valid_to = Utc::now().to_rfc3339();
-        let env = self.append_event(
-            project_id,
-            V2Event::PrecedentRevoked {
-                id: id.to_string(),
-                valid_to,
-            },
-        )?;
-        let conn = self.conn.lock().map_err(|_| anyhow!("orca.db lock poisoned"))?;
-        apply_event(&conn, &env.event)?;
-        Ok(())
-    }
-
-    pub fn supersede_note(&self, project_id: &str, id: &str, superseded_by: &str) -> Result<()> {
-        let valid_to = Utc::now().to_rfc3339();
-        let env = self.append_event(
-            project_id,
-            V2Event::NoteSuperseded {
-                id: id.to_string(),
-                valid_to,
-                superseded_by: superseded_by.to_string(),
-            },
-        )?;
         let conn = self.conn.lock().map_err(|_| anyhow!("orca.db lock poisoned"))?;
         apply_event(&conn, &env.event)?;
         Ok(())
@@ -584,6 +541,7 @@ impl V2Store {
         rows.collect::<rusqlite::Result<Vec<_>>>().map_err(Into::into)
     }
 
+    #[cfg(test)]
     pub fn search_notes_fts(&self, query: &str, limit: usize) -> Result<Vec<NoteRow>> {
         let conn = self.conn.lock().map_err(|_| anyhow!("orca.db lock poisoned"))?;
         let mut stmt = conn.prepare(
@@ -1079,81 +1037,6 @@ fn map_card_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<CardRow> {
         created_at: row.get(17)?,
         updated_at: row.get(18)?,
     })
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct SessionTelemetry {
-    pub session_id: String,
-    pub primary_model: Option<String>,
-    pub model_family: Option<String>,
-    pub total_nano_aiu: i64,
-    pub model_counts: BTreeMap<String, usize>,
-}
-
-/// Read-only connector to Copilot's native `~/.copilot/session-store.db`.
-pub struct SessionStoreReader {
-    db_path: PathBuf,
-}
-
-impl SessionStoreReader {
-    pub fn new(db_path: PathBuf) -> Self {
-        Self { db_path }
-    }
-
-    pub fn default_path() -> Option<PathBuf> {
-        std::env::var("USERPROFILE")
-            .or_else(|_| std::env::var("HOME"))
-            .ok()
-            .map(|h| PathBuf::from(h).join(".copilot").join("session-store.db"))
-    }
-
-    pub fn read_session_telemetry(&self, session_id: &str) -> Result<Option<SessionTelemetry>> {
-        if !self.db_path.is_file() {
-            return Ok(None);
-        }
-        let conn = Connection::open_with_flags(
-            &self.db_path,
-            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        )?;
-        let has_turns: bool = conn
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='turns')",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap_or(false);
-        if !has_turns {
-            return Ok(None);
-        }
-        let mut model_counts = BTreeMap::new();
-        let mut total_nano_aiu: i64 = 0;
-
-        let mut stmt = conn.prepare("SELECT model, total_nano_aiu FROM turns WHERE session_id = ?1")?;
-        if let Ok(rows) = stmt.query_map([session_id], |row| {
-            let model: Option<String> = row.get(0)?;
-            let aiu: Option<i64> = row.get(1)?;
-            Ok((model, aiu.unwrap_or(0)))
-        }) {
-            for row in rows.flatten() {
-                total_nano_aiu += row.1;
-                if let Some(m) = row.0.filter(|s| !s.trim().is_empty()) {
-                    *model_counts.entry(m).or_insert(0) += 1;
-                }
-            }
-        }
-        let primary_model = model_counts
-            .iter()
-            .max_by_key(|(_, c)| *c)
-            .map(|(m, _)| m.clone());
-        let model_family = primary_model.as_deref().map(infer_family_str).map(str::to_string);
-        Ok(Some(SessionTelemetry {
-            session_id: session_id.to_string(),
-            primary_model,
-            model_family,
-            total_nano_aiu,
-            model_counts,
-        }))
-    }
 }
 
 pub fn infer_family_str(model: &str) -> &'static str {

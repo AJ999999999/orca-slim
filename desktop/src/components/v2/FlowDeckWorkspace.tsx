@@ -516,6 +516,9 @@ export function FlowDeckWorkspace() {
               taskKey: c.taskKey,
               title: c.title,
               kind: c.kind,
+              createdAt: c.createdAt,
+              subtitle: c.subtitle,
+              status: c.status,
             }))}
             onSelectDeckCard={(id) => {
               setSelectedId(id)

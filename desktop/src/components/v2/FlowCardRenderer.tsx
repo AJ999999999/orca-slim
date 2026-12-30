@@ -22,7 +22,8 @@ import {
 import { v2MediaPreview } from '../../rpc'
 import type { FlowCard, PinnedAnnotation } from '../../types/v2'
 import { MarkdownView } from '../acp/MarkdownView'
-import { EdgeTickScrubber, type TickJumpItem } from './EdgeTickScrubber'
+import { HistoryTickRail, type TickSectionItem } from './HistoryTickRail'
+import type { HistoryTickEntry } from '../../utils/tickRailBuckets'
 import { FlowDrilldownDrawer, type DrilldownState } from './FlowDrilldownDrawer'
 import { VisualProofLightbox } from './VisualProofLightbox'
 
@@ -31,6 +32,9 @@ interface DeckCardRef {
   taskKey: string
   title: string
   kind: FlowCard['kind']
+  createdAt?: number
+  subtitle?: string
+  status?: FlowCard['status']
 }
 
 interface Props {
@@ -274,8 +278,8 @@ export function FlowCardRenderer({
     if (target) target.scrollIntoView({ behavior: 'smooth', block: 'start' })
   }
 
-  const tickItems: TickJumpItem[] = []
-  tickItems.push({
+  const sectionItems: TickSectionItem[] = []
+  sectionItems.push({
     id: 'impact',
     label:
       capsule.kind === 'merge_lite'
@@ -283,23 +287,20 @@ export function FlowCardRenderer({
         : capsule.kind === 'briefing'
           ? 'Briefing Report'
           : 'Summary',
-    group: 'section',
     onSelect: () => scrollToSection('impact'),
   })
   if (capsule.kind === 'merge_lite' && proofPills.length > 0) {
-    tickItems.push({
+    sectionItems.push({
       id: 'proof',
       label: 'Verification Proof',
-      group: 'section',
       meta: `${proofPills.length}`,
       onSelect: () => scrollToSection('proof'),
     })
   }
   if (capsule.kind === 'merge_lite' && visualProofItems.length > 0) {
-    tickItems.push({
+    sectionItems.push({
       id: 'visual',
       label: 'Visual Proof',
-      group: 'section',
       meta: `${visualProofItems.length}`,
       onSelect: () => scrollToSection('visual'),
     })
@@ -308,44 +309,56 @@ export function FlowCardRenderer({
     capsule.kind === 'merge_lite' &&
     (capsule.silent_decision || capsule.unchecked || capsule.after_merge)
   ) {
-    tickItems.push({
+    sectionItems.push({
       id: 'gaps',
       label: 'Gaps & Next Steps',
-      group: 'section',
       onSelect: () => scrollToSection('gaps'),
     })
   }
   if (touched.length > 0 || card.hydrated.diffPeek) {
-    tickItems.push({
+    sectionItems.push({
       id: 'drawer-diff',
       label: 'Full Diff Drawer',
-      group: 'section',
       meta: `${touched.length}`,
       onSelect: () =>
         setDrilldown({ tab: 'diff', filePath: selectedDiffFile ?? touched[0]?.path }),
     })
   }
   if (card.hydrated.riskRadar) {
-    tickItems.push({
+    sectionItems.push({
       id: 'drawer-risk',
       label: 'Risk Audit Drawer',
-      group: 'section',
       meta: `${card.hydrated.riskRadar.score}/${card.hydrated.riskRadar.axes.length * 3}`,
       onSelect: () => setDrilldown({ tab: 'risk' }),
     })
   }
-  if (deckCards.length > 1 && onSelectDeckCard) {
-    for (const dc of deckCards) {
-      tickItems.push({
-        id: `deck-${dc.id}`,
-        label: dc.title,
-        group: 'deck',
-        meta: dc.taskKey,
-        active: dc.id === card.id,
-        onSelect: () => onSelectDeckCard(dc.id),
-      })
-    }
-  }
+
+  const historyItems: HistoryTickEntry[] =
+    deckCards.length > 1 && onSelectDeckCard
+      ? [...deckCards]
+          .sort((a, b) => (a.createdAt ?? 0) - (b.createdAt ?? 0))
+          .map((dc) => {
+            const tone: HistoryTickEntry['tone'] =
+              dc.status === 'revising'
+                ? 'running'
+                : dc.status === 'needs_you'
+                  ? 'needs_you'
+                  : dc.status === 'merged'
+                    ? 'merged'
+                    : dc.status === 'discarded' || dc.status === 'reverted'
+                      ? 'discarded'
+                      : 'default'
+            return {
+              id: dc.id,
+              title: dc.title,
+              summary: dc.subtitle,
+              timestamp: dc.createdAt,
+              meta: dc.taskKey,
+              tone,
+              onSelect: () => onSelectDeckCard(dc.id),
+            }
+          })
+      : []
 
   return (
     <div className="fd-stage-split" data-testid={`flow-card-${card.kind}`}>
@@ -1165,8 +1178,14 @@ export function FlowCardRenderer({
           </div>
         </article>
 
-        {/* Minimalist Edge Tick Rail blooming into a Liquid Glass jump popover */}
-        <EdgeTickScrubber items={tickItems} activeId={activeSectionId} />
+        {/* Adaptive AGY-style Tick Rail (sections + bucketed card history) */}
+        <HistoryTickRail
+          sectionItems={sectionItems}
+          activeSectionId={activeSectionId}
+          historyItems={historyItems}
+          activeHistoryId={card.id}
+          ariaLabel="Card section and deck history jump"
+        />
       </div>
 
       {/* Forensic 38% Rail (matte single-layer inset) */}

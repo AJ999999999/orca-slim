@@ -77,6 +77,7 @@ function mapDaemonRun(raw: Record<string, unknown>): V2RunRecord | null {
       project_name: String(handoff?.project_name ?? raw.project_id ?? 'project'),
       worktree_id: typeof handoff?.worktree_id === 'string' ? handoff.worktree_id : null,
       session_id: typeof raw.copilot_session_id === 'string' ? raw.copilot_session_id : (typeof handoff?.session_id === 'string' ? handoff.session_id : null),
+      bot_id: typeof raw.bot_id === 'string' ? raw.bot_id : (typeof handoff?.bot_id === 'string' ? handoff.bot_id : null),
       goal: String(handoff?.goal ?? id),
       dispatch_mode: String(raw.mode ?? 'linear'),
       difficulty: String(raw.difficulty ?? 'medium') as V2Difficulty,
@@ -1167,6 +1168,7 @@ interface V2State {
           worktreeId?: string | null
           readOnly?: boolean
           pinnedSkills?: string[]
+          botId?: 'ea' | 'lead' | 'worker'
           images?: Array<{ data: string; mime_type: string }>
         },
   ) => Promise<V2RunRecord | V2CardRecord | null>
@@ -1424,6 +1426,7 @@ export const useV2Store = create<V2State>((set, get) => ({
           read_only: opts?.readOnly || undefined,
           pinned_skills:
             opts?.pinnedSkills && opts.pinnedSkills.length > 0 ? opts.pinnedSkills : undefined,
+          bot_id: opts?.botId || undefined,
           images: images.length > 0 ? images : undefined,
         })
         const mappedRun = mapDaemonRun(res.run) ?? {
@@ -1432,6 +1435,7 @@ export const useV2Store = create<V2State>((set, get) => ({
           project_name: res.project_name ?? opts?.projectName ?? targetProjectId,
           worktree_id: res.worktree_id ?? opts?.worktreeId ?? null,
           session_id: res.session_id ?? null,
+          bot_id: opts?.botId ?? null,
           goal: prompt || '(image attachment)',
           dispatch_mode: dispatchMode,
           difficulty: dispatchDifficulty,

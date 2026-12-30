@@ -3,8 +3,8 @@ import { useShallow } from 'zustand/react/shallow'
 import { useAcpModalStore } from '../../stores/acpModalStore'
 import { useAmbientStore } from '../../stores/ambientStore'
 import { useLayoutStore } from '../../stores/layoutStore'
-import { useReviewInboxStore } from '../../stores/reviewInboxStore'
 import { useSchedulerStore } from '../../stores/schedulerStore'
+import { useV2Store } from '../../stores/v2Store'
 import { useWorkspaceStore } from '../../stores/workspaceStore'
 
 export function StatusBar() {
@@ -19,10 +19,24 @@ export function StatusBar() {
   const openBuildInspector = useLayoutStore((s) => s.openBuildInspector)
   const toggleTerminalDock = useLayoutStore((s) => s.toggleTerminalDock)
   const setActiveWorkspace = useLayoutStore((s) => s.setActiveWorkspace)
-  const openMemory = useLayoutStore((s) => s.openMemory)
+  const openSettings = useLayoutStore((s) => s.openSettings)
 
   const pendingPromptsCount = useAcpModalStore((s) => s.promptQueue.length)
-  const pendingGatesCount = useReviewInboxStore((s) => s.gates.length)
+  const needsYouCardsCount = useV2Store((s) =>
+    s.cards.filter((c) => {
+      if (
+        c.status === 'approved' ||
+        c.status === 'rejected' ||
+        c.status === 'archived' ||
+        c.mailbox_folder === 'archive'
+      ) {
+        return false
+      }
+      const fcStatus = c.flow_card?.status
+      if (fcStatus) return fcStatus === 'needs_you' || fcStatus === 'revising'
+      return c.status === 'inbox'
+    }).length,
+  )
   const reviewWip = useSchedulerStore(
     (s) => s.liveState?.review_wip ?? s.blockingPrompts.length + s.deliverables.length,
   )
@@ -37,7 +51,7 @@ export function StatusBar() {
     ? activeWorktree.branch || activeWorktree.path.split(/[\\/]/).pop() || activeWorktree.id
     : null
 
-  const totalTriage = pendingGatesCount + pendingOutboxCount + reviewWip
+  const totalTriage = needsYouCardsCount + pendingOutboxCount + reviewWip
   const activePtys = health?.active_ptys ?? 0
   const hasAttention =
     pendingPromptsCount > 0 ||
@@ -135,7 +149,7 @@ export function StatusBar() {
           <button
             type="button"
             className={`statusbar-item ${watchdogStatus === 'alert' ? 'statusbar-red' : 'statusbar-amber'}`}
-            onClick={() => openMemory('health')}
+            onClick={() => openSettings('hooks')}
           >
             <AlertTriangle size={11} />
             <span>Watchdog: {watchdogStatus}</span>

@@ -793,6 +793,7 @@ fn line_is_non_url_comment(line: &str) -> bool {
 }
 
 /// Opt-in URL-only comment check for Tier-A repos containing `.orca-url-only-comments`.
+#[cfg(test)]
 pub fn run_url_only_comment_check(cwd: &Path, app_tier: &str) -> Option<EvalCheck> {
     run_url_only_comment_check_inner(cwd, app_tier, None)
 }

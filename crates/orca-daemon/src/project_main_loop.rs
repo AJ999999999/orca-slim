@@ -179,6 +179,7 @@ fn collect_skill_files(skill_roots: &[PathBuf]) -> Vec<(String, PathBuf)> {
 
 /// Scans `.copilot/skills`, `skills`, and `extra_roots` for task-relevant `SKILL.md` files,
 /// returning at most `max_skills` matches whose combined body fits within `max_total_bytes`.
+#[cfg(test)]
 pub fn select_dynamic_task_skills(
     project_root: &Path,
     worktree_root: &Path,

@@ -82,7 +82,7 @@ function isFleetOverviewTab(v: unknown): v is FleetOverviewTab {
 }
 
 function isBuildInspectorTab(v: unknown): v is BuildInspectorTab {
-  return v === 'diff' || v === 'editor' || v === 'war-room'
+  return v === 'diff' || v === 'editor'
 }
 
 function isThemeMode(v: unknown): v is ThemeMode {
@@ -176,7 +176,6 @@ const STAGE_ORDER: WorkspaceMode[] = ['helm', 'flow', 'build']
 
 interface LayoutState extends PersistedLayoutV2 {
   fleetSelection: string
-  activeBotChatId: string | null
   commandPaletteOpen: boolean
   sessionsModalOpen: boolean
   dagDrawerOpen: boolean
@@ -202,15 +201,10 @@ interface LayoutState extends PersistedLayoutV2 {
   toggleStageRibbon: () => void
   setReturnContext: (ctx: ReturnContext | null) => void
   focusHelmComposer: () => void
-  openTriage: (tab?: TriageTab) => void
   setTriageTab: (tab: TriageTab) => void
-  openFleet: (selection?: string, overviewTab?: FleetOverviewTab) => void
   setFleetSelection: (selection: string) => void
   setFleetOverviewTab: (tab: FleetOverviewTab) => void
-  openMemory: (tab?: MemoryTab) => void
   setMemoryTab: (tab: MemoryTab) => void
-  openBotChat: (chatId: string) => void
-  closeBotChat: () => void
 
   setSidebarOpen: (open: boolean) => void
   toggleSidebar: () => void
@@ -278,7 +272,6 @@ function derivedCompat(partial: {
     rightPaneTab: partial.buildInspectorTab as RightPaneTab,
     bottomPaneOpen: partial.terminalDockOpen,
     inboxExpanded: false,
-    activeBotChatId: null,
   }
 }
 
@@ -329,32 +322,9 @@ export const useLayoutStore = create<LayoutState>((set, get) => ({
     persistFromState(get())
   },
 
-  // Legacy routes converge cleanly into the 4-screen Flow Deck & Settings architecture.
-  openTriage: (tab) => {
-    set((s) => ({
-      activeWorkspace: 'flow',
-      triageTab: tab ?? s.triageTab,
-      ...derivedCompat({ ...s, activeWorkspace: 'flow' }),
-    }))
-    persistFromState(get())
-  },
-
   setTriageTab: (triageTab) => {
     set({ triageTab })
     persistFromState(get())
-  },
-
-  openFleet: (selection, overviewTab) => {
-    if (overviewTab === 'campaigns') {
-      set({ dagDrawerOpen: true })
-      return
-    }
-    set({
-      fleetSelection: selection ?? get().fleetSelection,
-      fleetOverviewTab: overviewTab ?? get().fleetOverviewTab,
-      settingsOpen: true,
-      settingsTab: 'skills',
-    })
   },
 
   setFleetSelection: (fleetSelection) => set({ fleetSelection }),
@@ -363,32 +333,8 @@ export const useLayoutStore = create<LayoutState>((set, get) => ({
     persistFromState(get())
   },
 
-  openMemory: (tab) => {
-    set({
-      memoryTab: tab ?? get().memoryTab,
-      settingsOpen: true,
-      settingsTab: tab === 'skills' ? 'skills' : 'hooks',
-    })
-  },
-
   setMemoryTab: (memoryTab) => {
     set({ memoryTab })
-    persistFromState(get())
-  },
-
-  openBotChat: () => {
-    set((s) => ({
-      activeWorkspace: 'build',
-      ...derivedCompat({ ...s, activeWorkspace: 'build' }),
-    }))
-    persistFromState(get())
-  },
-
-  closeBotChat: () => {
-    set((s) => ({
-      activeWorkspace: 'flow',
-      ...derivedCompat({ ...s, activeWorkspace: 'flow' }),
-    }))
     persistFromState(get())
   },
 

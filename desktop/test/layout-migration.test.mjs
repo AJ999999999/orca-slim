@@ -49,11 +49,13 @@ describe('layoutStore v1 -> v2.2 persistence migration', () => {
     const parsed = parsePersistedLayoutV2({
       activeWorkspace: 'invalid',
       triageTab: 123,
+      buildInspectorTab: 'war-room',
       theme: 'sanguo',
       sidebarOpen: 'yes',
     })
     assert.deepEqual(parsed, DEFAULT_LAYOUT_V2)
     assert.equal(DEFAULT_LAYOUT_V2.activeWorkspace, 'flow')
+    assert.equal(DEFAULT_LAYOUT_V2.buildInspectorTab, 'diff')
     assert.equal(DEFAULT_LAYOUT_V2.theme, 'dark')
   })
 

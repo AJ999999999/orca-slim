@@ -1262,6 +1262,7 @@ export const v2HelmDispatch = (params: {
   campaign_id?: string
   read_only?: boolean
   pinned_skills?: string[]
+  bot_id?: 'ea' | 'lead' | 'worker'
   images?: Array<{ data: string; mime_type: string }>
 }) =>
   daemonRpc<{

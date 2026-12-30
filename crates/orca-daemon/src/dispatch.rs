@@ -4175,6 +4175,65 @@ fn extract_shared_junctions(payload: &Value) -> Vec<String> {
         })
 }
 
+const MAX_HELM_BOT_PERSONA_BYTES: usize = 3500;
+
+fn parse_helm_bot_and_prompt(
+    params: &Value,
+    raw_prompt: &str,
+) -> (Option<String>, bool, String) {
+    let mut bot_id: Option<String> = params
+        .get("bot_id")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().trim_start_matches('@').to_ascii_lowercase())
+        .filter(|s| matches!(s.as_str(), "ea" | "lead" | "worker"));
+
+    let mut trimmed = raw_prompt.trim().to_string();
+    let lower = trimmed.to_ascii_lowercase();
+    for candidate in ["ea", "lead", "worker"] {
+        let prefix = format!("@{candidate}");
+        if lower == prefix {
+            bot_id = Some(candidate.to_string());
+            trimmed.clear();
+            break;
+        }
+        if lower.starts_with(&format!("{prefix} ")) {
+            bot_id = Some(candidate.to_string());
+            trimmed = trimmed[prefix.len()..].trim().to_string();
+            break;
+        }
+    }
+
+    let (read_only, prompt) = if let Some(rest) = trimmed.strip_prefix("/ask ") {
+        (true, rest.trim().to_string())
+    } else if trimmed.eq_ignore_ascii_case("/ask") {
+        (true, String::new())
+    } else {
+        (
+            params
+                .get("read_only")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            trimmed,
+        )
+    };
+    let read_only = read_only || bot_id.as_deref() == Some("ea");
+    (bot_id, read_only, prompt)
+}
+
+fn load_helm_bot_persona_block(config_root: &Path, bot_id: &str) -> Option<String> {
+    if !matches!(bot_id, "ea" | "lead" | "worker") {
+        return None;
+    }
+    let soul_path = config_root.join("bots").join(bot_id).join("SOUL.md");
+    let raw = std::fs::read_to_string(soul_path).ok()?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let capped = truncate_utf8_bytes(trimmed, MAX_HELM_BOT_PERSONA_BYTES);
+    Some(format!("\n\n[Bot Persona: @{bot_id}]\n{capped}"))
+}
+
 async fn handle_v2_helm_dispatch_live(
     state: &Arc<DaemonState>,
     params: &Value,
@@ -4185,19 +4244,7 @@ async fn handle_v2_helm_dispatch_live(
         .unwrap_or("")
         .trim()
         .to_string();
-    let (read_only, prompt) = if let Some(rest) = raw_prompt.strip_prefix("/ask ") {
-        (true, rest.trim().to_string())
-    } else if raw_prompt.eq_ignore_ascii_case("/ask") {
-        (true, String::new())
-    } else {
-        (
-            params
-                .get("read_only")
-                .and_then(Value::as_bool)
-                .unwrap_or(false),
-            raw_prompt,
-        )
-    };
+    let (requested_bot_id, read_only, prompt) = parse_helm_bot_and_prompt(params, &raw_prompt);
     let mut pinned_skills: Vec<String> = Vec::new();
     if let Some(arr) = params.get("pinned_skills").and_then(Value::as_array) {
         for item in arr {
@@ -4571,6 +4618,7 @@ async fn handle_v2_helm_dispatch_live(
         "isolated_worktree": isolated_worktree,
         "task_branch": task_branch,
         "base_branch": base_branch,
+        "bot_id": requested_bot_id,
         "goal": prompt,
         "completed": [],
         "in_progress": ["Running Copilot worker…"],
@@ -4582,7 +4630,7 @@ async fn handle_v2_helm_dispatch_live(
         id: run_id.clone(),
         campaign_id: campaign_id.clone(),
         project_id: project.id.clone(),
-        bot_id: Some("lead".into()),
+        bot_id: requested_bot_id.clone().or_else(|| Some("lead".into())),
         parent_id: None,
         group_id,
         workstream_id: format!("ws:chat:{run_id}"),
@@ -4630,6 +4678,7 @@ async fn handle_v2_helm_dispatch_live(
     let bg_use_project_main = use_project_main_session;
     let bg_read_only = read_only;
     let bg_pinned_skills = pinned_skills.clone();
+    let bg_bot_id = requested_bot_id.clone();
 
     tokio::spawn(async move {
         let main_lock_handle = if bg_use_project_main {
@@ -4703,6 +4752,15 @@ async fn handle_v2_helm_dispatch_live(
             } else {
                 String::new()
             };
+            let persona_part = bg_bot_id
+                .as_deref()
+                .and_then(|bid| {
+                    load_helm_bot_persona_block(&bg_state.v2.config_root, bid).or_else(|| {
+                        let fallback = crate::work_engine::resolve_config_root();
+                        load_helm_bot_persona_block(&fallback, bid)
+                    })
+                })
+                .unwrap_or_default();
             let skill_part = dynamic_skill_block.unwrap_or_default();
             let mem_part = build_interactive_turn_memory_suffix(
                 &bg_state,
@@ -4713,7 +4771,7 @@ async fn handle_v2_helm_dispatch_live(
             )
             .unwrap_or_default();
             format!(
-                "{bg_prompt}{wt_directive}{skill_part}{mem_part}{}",
+                "{bg_prompt}{persona_part}{wt_directive}{skill_part}{mem_part}{}",
                 crate::card_synthesis::summary_contract_footer()
             )
         };
@@ -8649,5 +8707,34 @@ mod v2_helm_worktree_tests {
         assert_eq!(exec["ok"], json!(true));
         assert!(!clean_wt.exists(), "clean merged worktree should be removed");
         assert!(dirty_wt.exists(), "dirty worktree must remain untouched");
+    }
+
+    #[test]
+    fn parses_helm_bot_mentions_and_loads_ea_persona() {
+        let (bot, ro, prompt) = parse_helm_bot_and_prompt(&json!({}), "@ea summarize open risks");
+        assert_eq!(bot.as_deref(), Some("ea"));
+        assert!(ro, "@ea must force read_only=true");
+        assert_eq!(prompt, "summarize open risks");
+
+        let (bot2, ro2, prompt2) = parse_helm_bot_and_prompt(&json!({}), "@lead design migration");
+        assert_eq!(bot2.as_deref(), Some("lead"));
+        assert!(!ro2);
+        assert_eq!(prompt2, "design migration");
+
+        let (bot3, ro3, prompt3) =
+            parse_helm_bot_and_prompt(&json!({ "bot_id": "ea" }), "audit branches");
+        assert_eq!(bot3.as_deref(), Some("ea"));
+        assert!(ro3);
+        assert_eq!(prompt3, "audit branches");
+
+        let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let persona = load_helm_bot_persona_block(&repo_root, "ea");
+        assert!(
+            persona
+                .as_deref()
+                .map(|p| p.contains("[Bot Persona: @ea]") && p.len() > 40)
+                .unwrap_or(false),
+            "expected non-empty ea SOUL.md persona block"
+        );
     }
 }

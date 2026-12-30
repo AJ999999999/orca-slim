@@ -718,29 +718,6 @@ pub fn select_orthogonal_reviewer(
     (model, rev_family)
 }
 
-/// Zero-history, read-only `/critic` prompt containing only task goal, diff, receipt, and rules ref.
-pub fn build_critic_prompt(
-    task_goal: &str,
-    git_diff: &str,
-    verify_receipt_json: &str,
-    unchecked_paths: &[String],
-) -> String {
-    format!(
-        "ROLE: Independent cross-family Critic (ORCA_BOT_ROLE=critic, zero history, read-only).\n\
-         RULES: Apply copilot-instructions.md. Do NOT rewrite code or assume unverified premises.\n\
-         TASK GOAL:\n{task_goal}\n\n\
-         GIT DIFF:\n{git_diff}\n\n\
-         VERIFICATION RECEIPT:\n{verify_receipt_json}\n\
-         UNCHECKED PATHS: {unchecked}\n\n\
-         OUTPUT STRICT JSON: {{\"verdict\":\"holds|doubtful|wrong\",\"defects\":[{{\"file\":\"...\",\"line\":0,\"reason\":\"...\"}}],\"missed_by_primary\":false}}",
-        unchecked = if unchecked_paths.is_empty() {
-            "none".to_string()
-        } else {
-            unchecked_paths.join(", ")
-        }
-    )
-}
-
 // ---------------------------------------------------------------------------
 // Two-Tier Milestone Compressor (0-LLM deterministic state machine)
 // ---------------------------------------------------------------------------
@@ -1024,10 +1001,6 @@ pub struct BotManifest {
 }
 
 impl BotManifest {
-    pub fn permission_tier(&self) -> crate::gate::BotPermissionTier {
-        crate::gate::BotPermissionTier::from_str_lossy(&self.permission)
-    }
-
     pub fn to_toml(&self) -> String {
         let skills = self
             .allowed_skills
@@ -1100,6 +1073,7 @@ impl BotRegistry {
     }
 
     /// Returns false when bot does not exist or is switched OFF (0 invocations guaranteed).
+    #[cfg(test)]
     pub fn should_dispatch(&self, bot_id: &str) -> bool {
         self.bots.get(bot_id).map(|b| b.enabled).unwrap_or(false)
     }
@@ -1361,6 +1335,7 @@ impl DagScheduler {
         newly_ready
     }
 
+    #[cfg(test)]
     pub fn mark_sealed_true(&mut self, id: &str) -> Result<Vec<String>> {
         let node = self
             .nodes
@@ -1373,6 +1348,7 @@ impl DagScheduler {
     }
 
     /// Record a node failure; after 2 failures (or ungrounded), pause ONLY this node and its transitive downstream.
+    #[cfg(test)]
     pub fn record_failure(&mut self, id: &str, ungrounded: bool) -> Result<Vec<String>> {
         let should_trip = {
             let node = self
@@ -1443,105 +1419,6 @@ impl DagScheduler {
             .ok_or_else(|| anyhow!("DAG node '{id}' not found"))?;
         node.steering_notes.push(instruction.to_string());
         Ok(())
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Windows Job Object wrapper for Run-scoped child process cleanup
-// ---------------------------------------------------------------------------
-
-#[cfg(windows)]
-pub struct RunJobObject {
-    handle: isize,
-}
-
-#[cfg(windows)]
-impl RunJobObject {
-    pub fn create() -> Option<Self> {
-        use std::ffi::c_void;
-        use std::mem::size_of;
-
-        const JOB_OBJECT_EXTENDED_LIMIT_INFO_CLASS: u32 = 9;
-        const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
-
-        #[repr(C)]
-        #[derive(Default)]
-        struct BasicLimits {
-            per_process_user_time: i64,
-            per_job_user_time: i64,
-            limit_flags: u32,
-            min_working_set: usize,
-            max_working_set: usize,
-            active_process_limit: u32,
-            affinity: usize,
-            priority_class: u32,
-            scheduling_class: u32,
-        }
-        #[repr(C)]
-        #[derive(Default)]
-        struct IoCounters {
-            values: [u64; 6],
-        }
-        #[repr(C)]
-        #[derive(Default)]
-        struct ExtendedLimits {
-            basic: BasicLimits,
-            io: IoCounters,
-            memory_limits: [usize; 4],
-        }
-
-        #[link(name = "kernel32")]
-        extern "system" {
-            fn CreateJobObjectW(attr: *mut c_void, name: *const u16) -> *mut c_void;
-            fn SetInformationJobObject(
-                job: *mut c_void,
-                info_class: u32,
-                info: *const c_void,
-                info_len: u32,
-            ) -> i32;
-            fn CloseHandle(h: *mut c_void) -> i32;
-        }
-
-        unsafe {
-            let job = CreateJobObjectW(std::ptr::null_mut(), std::ptr::null());
-            if job.is_null() {
-                return None;
-            }
-            let mut ext = ExtendedLimits::default();
-            ext.basic.limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-            if SetInformationJobObject(
-                job,
-                JOB_OBJECT_EXTENDED_LIMIT_INFO_CLASS,
-                &ext as *const _ as *const c_void,
-                size_of::<ExtendedLimits>() as u32,
-            ) == 0
-            {
-                let _ = CloseHandle(job);
-                return None;
-            }
-            Some(Self {
-                handle: job as isize,
-            })
-        }
-    }
-}
-
-#[cfg(windows)]
-impl Drop for RunJobObject {
-    fn drop(&mut self) {
-        use std::ffi::c_void;
-        #[link(name = "kernel32")]
-        extern "system" {
-            fn TerminateJobObject(job: *mut c_void, exit_code: u32) -> i32;
-            fn CloseHandle(h: *mut c_void) -> i32;
-        }
-        unsafe {
-            if self.handle != 0 {
-                let h = self.handle as *mut c_void;
-                let _ = TerminateJobObject(h, 1);
-                let _ = CloseHandle(h);
-            }
-        }
     }
 }
 

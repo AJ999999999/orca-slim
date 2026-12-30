@@ -27,7 +27,7 @@ import {
   Trash2,
   X,
 } from 'lucide-react'
-import type { AcpImageAttachment, QueuedMessage } from '../../stores/botChatStore'
+import type { AcpImageAttachment, QueuedMessage } from '../../types/acp'
 import {
   MAX_TEXT_FILE_BYTES,
   filesFromDataTransfer,

@@ -7,6 +7,42 @@ export interface ProjectAliasEntry {
   aliases: string[]
 }
 
+export type HelmBotId = 'ea' | 'lead' | 'worker'
+
+export interface HelmBotPersona {
+  id: HelmBotId
+  label: string
+  role: string
+  readOnlyDefault: boolean
+  description: string
+}
+
+export const HELM_BOT_PERSONAS: HelmBotPersona[] = [
+  {
+    id: 'ea',
+    label: '@ea',
+    role: 'Executive Assistant',
+    readOnlyDefault: true,
+    description: 'Read-only hygiene, worktree audits & JIRA triage briefings',
+  },
+  {
+    id: 'lead',
+    label: '@lead',
+    role: 'Team Lead',
+    readOnlyDefault: false,
+    description: 'Architecture, decomposition, review & cross-task decisions',
+  },
+  {
+    id: 'worker',
+    label: '@worker',
+    role: 'Universal Worker',
+    readOnlyDefault: false,
+    description: 'Isolated worktree implementation, bugfixes & verification',
+  },
+]
+
+const BOT_MENTION_RE = /(?:^|\s)(@(ea|lead|worker))(?=\s|$)/i
+
 export interface ProjectTargetMatch {
   project: ProjectRecord | null
   cleanedPrompt: string
@@ -16,6 +52,8 @@ export interface ProjectTargetMatch {
   readOnlyHint: boolean
   jiraKey: string | null
   isJiraIntake: boolean
+  botId: HelmBotId | null
+  botToken: string | null
 }
 
 const JIRA_KEY_RE = /\b([A-Z][A-Z0-9]{1,9}-\d+)\b/
@@ -97,6 +135,19 @@ function findBestAliasMatch(
   return prefixMatches.length === 1 ? prefixMatches[0] : null
 }
 
+export function getBotMentionCandidates(input: string): HelmBotPersona[] {
+  const trimmedStart = input.trimStart()
+  if (!trimmedStart.startsWith('@')) return []
+  if (/\s/.test(trimmedStart)) return []
+  const query = trimmedStart.slice(1).toLowerCase()
+  if (!query) return HELM_BOT_PERSONAS
+  return HELM_BOT_PERSONAS.filter(
+    (b) =>
+      b.id.startsWith(query) ||
+      b.role.toLowerCase().split(/\s+/).some((w) => w.startsWith(query)),
+  )
+}
+
 /**
  * Returns slash/at autocomplete candidates while the user is typing a leading
  * `/token` or `@token` (before the first whitespace).
@@ -110,6 +161,9 @@ export function getSlashCandidates(
   if (/\s/.test(trimmedStart)) return []
   const query = trimmedStart.slice(1).toLowerCase()
   const entries = buildProjectAliases(projects)
+  if (trimmedStart.startsWith('@') && getBotMentionCandidates(input).length > 0 && !query) {
+    return entries
+  }
   if (!query) return entries
   return entries.filter(
     (e) =>
@@ -121,8 +175,8 @@ export function getSlashCandidates(
 }
 
 /**
- * Detects target project from leading `/alias`, `@alias`, or natural phrasing
- * ("in orca-slim", "for trademind", or exact project name mention).
+ * Detects target project and optional `@ea`/`@lead`/`@worker` bot persona from
+ * leading `/alias`, `@alias`, or natural phrasing ("in orca-slim", "for trademind").
  */
 export function detectProjectTarget(
   input: string,
@@ -132,6 +186,21 @@ export function detectProjectTarget(
   let trimmed = input.trim()
   let readOnlyHint = false
   let isJiraIntake = false
+  let botId: HelmBotId | null = null
+  let botToken: string | null = null
+
+  // Extract explicit `@ea` / `@lead` / `@worker` anywhere as a standalone token.
+  const botMatch = BOT_MENTION_RE.exec(trimmed)
+  if (botMatch) {
+    botToken = botMatch[1]
+    botId = botMatch[2].toLowerCase() as HelmBotId
+    if (botId === 'ea') {
+      readOnlyHint = true
+    }
+    const before = trimmed.slice(0, botMatch.index).trimEnd()
+    const after = trimmed.slice(botMatch.index + botMatch[0].length).trimStart()
+    trimmed = [before, after].filter(Boolean).join(' ').trim()
+  }
 
   // 0a. Leading `/jira` support intake preset (implies read-only triage + UntrustedExternal framing).
   const jiraMatch = /^\/jira(?:\s+([\s\S]*))?$/i.exec(trimmed)
@@ -162,6 +231,8 @@ export function detectProjectTarget(
       readOnlyHint,
       jiraKey,
       isJiraIntake,
+      botId,
+      botToken,
     }
   }
 
@@ -175,18 +246,22 @@ export function detectProjectTarget(
       readOnlyHint,
       jiraKey,
       isJiraIntake,
+      botId,
+      botToken,
     }
   }
 
   const entries = buildProjectAliases(projects)
 
-  // 1. Explicit leading `/project` or `@project` command
+  // 1. Explicit leading `/project` or `@project` command (skip bot persona ids)
   const leadCmd = /^([/@])([a-zA-Z0-9._-]+)(?:\s+([\s\S]*))?$/.exec(trimmed)
   if (leadCmd) {
     const prefix = leadCmd[1]
     const rawTok = leadCmd[2]
     const rest = (leadCmd[3] ?? '').trim()
-    const hit = findBestAliasMatch(rawTok, entries)
+    const isBotToken =
+      prefix === '@' && (rawTok.toLowerCase() === 'ea' || rawTok.toLowerCase() === 'lead' || rawTok.toLowerCase() === 'worker')
+    const hit = isBotToken ? null : findBestAliasMatch(rawTok, entries)
     if (hit) {
       return {
         project: hit.project,
@@ -197,6 +272,8 @@ export function detectProjectTarget(
         readOnlyHint,
         jiraKey: JIRA_KEY_RE.exec(rest)?.[1] ?? jiraKey,
         isJiraIntake,
+        botId,
+        botToken,
       }
     }
   }
@@ -217,6 +294,8 @@ export function detectProjectTarget(
         readOnlyHint,
         jiraKey,
         isJiraIntake,
+        botId,
+        botToken,
       }
     }
   }
@@ -238,6 +317,8 @@ export function detectProjectTarget(
           readOnlyHint,
           jiraKey,
           isJiraIntake,
+          botId,
+          botToken,
         }
       }
     }
@@ -252,5 +333,7 @@ export function detectProjectTarget(
     readOnlyHint,
     jiraKey,
     isJiraIntake,
+    botId,
+    botToken,
   }
 }

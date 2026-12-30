@@ -1,20 +1,16 @@
-use crate::clerk::{
-    approve_sleep_proposal, generate_zpd_digest_card, run_sleep_cycle, ClerkQueue,
-    DeterministicClerkBackend,
-};
+use crate::clerk::{approve_sleep_proposal, generate_zpd_digest_card, run_sleep_cycle};
 use crate::run::{
     resolve_execution_model, resolve_live_catalog, BotManifest, BotRegistry, DagNode,
     DagNodeStatus, DagScheduler, Difficulty, LiveModelCatalog, RoutingConfig,
 };
 use crate::store::{
-    rebuild_db, CardAttachments, CardGates, CardHeader, CardRow, CardSummary, KripkeState,
-    NoteRow, RunRow, TenSecondBox, V2Store,
+    rebuild_db, CardAttachments, CardGates, CardHeader, CardRow, CardSummary, NoteRow, RunRow,
+    TenSecondBox, V2Store,
 };
 use anyhow::{anyhow, Result};
 use chrono::{Duration, Utc};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use tokio::sync::Mutex;
 
 pub struct V2Runtime {
@@ -23,7 +19,6 @@ pub struct V2Runtime {
     pub config_root: PathBuf,
     pub bots: Mutex<BotRegistry>,
     pub dag: Mutex<DagScheduler>,
-    pub clerk: ClerkQueue,
     pub ledger_lessons_path: PathBuf,
     pub live_catalog: Mutex<Option<LiveModelCatalog>>,
 }
@@ -40,10 +35,6 @@ impl V2Runtime {
         let routing = RoutingConfig::load_from_path(&cfg_path);
         let bots = BotRegistry::load_from_dir(&config_root.join("bots"));
         let dag = DagScheduler::new(routing.max_concurrent_worktrees, vec![])?;
-        let clerk = ClerkQueue::new(
-            Arc::new(DeterministicClerkBackend::default()),
-            routing.clerk_concurrency,
-        );
         let ledger_lessons_path = ledger_dir.join("lessons.md");
         Ok(Self {
             store,
@@ -51,7 +42,6 @@ impl V2Runtime {
             config_root: config_root.to_path_buf(),
             bots: Mutex::new(bots),
             dag: Mutex::new(dag),
-            clerk,
             ledger_lessons_path,
             live_catalog: Mutex::new(None),
         })
@@ -580,6 +570,7 @@ fn handle_verify_morning(v2: &V2Runtime) -> Result<Value> {
 mod tests {
     use super::*;
     use crate::gate::{analyze_matzinger_diff, evaluate_precedent, PrecedentMeta, VerifyReceipt};
+    use crate::store::KripkeState;
 
     #[tokio::test]
     async fn full_pilot_to_batch_and_ungrounded_lock_end_to_end() {

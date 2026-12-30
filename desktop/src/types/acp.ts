@@ -119,6 +119,19 @@ export interface ParallelWorkerStatus {
   error: string | null
 }
 
+export interface AcpImageAttachment {
+  mime_type: string
+  data: string
+  name?: string
+}
+
+export interface QueuedMessage {
+  id: string
+  text: string
+  images?: AcpImageAttachment[]
+  createdAt: number
+}
+
 export interface ContextMetrics {
   usage: ContextUsage | null
   occupancyPct: number

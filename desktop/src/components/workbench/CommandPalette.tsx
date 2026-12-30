@@ -1,9 +1,9 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { Command, Search } from 'lucide-react'
-import { useBotScorecardStore } from '../../stores/botScorecardStore'
 import { useCommandRegistry, type CommandItem } from '../../stores/commandRegistry'
 import { useLayoutStore } from '../../stores/layoutStore'
 import { useWorkspaceStore } from '../../stores/workspaceStore'
+import { HELM_BOT_PERSONAS } from '../../utils/projectRouter'
 
 function fuzzyScore(query: string, target: string): number {
   const q = query.trim().toLowerCase()
@@ -29,7 +29,6 @@ export function CommandPalette() {
   const execute = useCommandRegistry((s) => s.execute)
   const projects = useWorkspaceStore((s) => s.projects)
   const worktrees = useWorkspaceStore((s) => s.worktrees)
-  const bots = useBotScorecardStore((s) => s.bots)
 
   const [query, setQuery] = useState('')
   const [selectedIndex, setSelectedIndex] = useState(0)
@@ -60,13 +59,13 @@ export function CommandPalette() {
           useWorkspaceStore.getState().selectWorktree(w.id)
         },
       })),
-      ...bots.map((b) => ({
-        id: `jump.bot.${b.bot_id}`,
-        title: `Chat with ${b.display_name} (@${b.bot_id})`,
-        subtitle: `${b.active_items} active · ${b.review_ready_count} ready`,
-        category: 'Fleet',
-        keywords: ['bot', b.bot_id, b.display_name],
-        run: () => useLayoutStore.getState().openBotChat(`bot:${b.bot_id}`),
+      ...HELM_BOT_PERSONAS.map((b) => ({
+        id: `jump.bot.${b.id}`,
+        title: `Ask ${b.role} (${b.label}) in Helm`,
+        subtitle: b.description,
+        category: 'Bots',
+        keywords: ['bot', b.id, b.role, 'helm'],
+        run: () => useLayoutStore.getState().focusHelmComposer(),
       })),
     ]
     const available = [...base, ...dynamic]
@@ -83,7 +82,7 @@ export function CommandPalette() {
       .filter((entry) => entry.score > 0)
       .sort((a, b) => b.score - a.score || a.cmd.title.localeCompare(b.cmd.title))
       .map((entry) => entry.cmd)
-  }, [commandsMap, projects, worktrees, bots, query, open])
+  }, [commandsMap, projects, worktrees, query, open])
 
   useEffect(() => {
     if (open) {

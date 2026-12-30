@@ -24,11 +24,12 @@ import {
 } from 'lucide-react'
 import type { AgentKind, PermissionMode } from '../rpc'
 import { useAcpModalStore } from '../stores/acpModalStore'
-import { extractMentions, GROUP_CHAT_ID, isBotId, useBotChatStore } from '../stores/botChatStore'
+import { useChatQueueStore } from '../stores/chatQueueStore'
 import { useEditorStore } from '../stores/editorStore'
 import { useLayoutStore } from '../stores/layoutStore'
 import { useSessionStore } from '../stores/sessionStore'
 import { useTerminalStore } from '../stores/terminalStore'
+import { useV2Store } from '../stores/v2Store'
 import { useWorkspaceStore } from '../stores/workspaceStore'
 import { EmptyState } from './ui/EmptyState'
 import { Popover } from './ui/Popover'
@@ -40,7 +41,6 @@ import {
 } from './acp/ExperiencePulseBar'
 import { PromptComposer, type AcpImageAttachment } from './acp/PromptComposer'
 import { SessionProgressTray } from './acp/SessionProgressTray'
-import { BuildWorkerStrip } from './bots/BuildWorkerStrip'
 
 const PERMISSION_MODES: { value: PermissionMode; label: string }[] = [
   { value: 'ask', label: 'Ask' },
@@ -165,21 +165,18 @@ export function AgentChatPanel({ projectId, worktreeId }: Props) {
 
   const terminalDockOpen = useLayoutStore((s) => s.terminalDockOpen)
   const setTerminalDockOpen = useLayoutStore((s) => s.setTerminalDockOpen)
-  const openBotChat = useLayoutStore((s) => s.openBotChat)
+  const setActiveWorkspace = useLayoutStore((s) => s.setActiveWorkspace)
+  const focusHelmComposer = useLayoutStore((s) => s.focusHelmComposer)
   const openBuildInspector = useLayoutStore((s) => s.openBuildInspector)
-  const openTriage = useLayoutStore((s) => s.openTriage)
-  const openFleet = useLayoutStore((s) => s.openFleet)
   const setSessionsModalOpen = useLayoutStore((s) => s.setSessionsModalOpen)
   const requestConfirm = useLayoutStore((s) => s.requestConfirm)
 
-  const queues = useBotChatStore((s) => s.queues)
-  const enqueueMessage = useBotChatStore((s) => s.enqueueMessage)
-  const updateQueuedMessage = useBotChatStore((s) => s.updateQueuedMessage)
-  const moveQueuedMessage = useBotChatStore((s) => s.moveQueuedMessage)
-  const removeQueuedMessage = useBotChatStore((s) => s.removeQueuedMessage)
-  const popNextQueuedMessage = useBotChatStore((s) => s.popNextQueuedMessage)
-  const dispatchToBot = useBotChatStore((s) => s.dispatchToBot)
-  const appendBotMessage = useBotChatStore((s) => s.appendMessage)
+  const queues = useChatQueueStore((s) => s.queues)
+  const enqueueMessage = useChatQueueStore((s) => s.enqueueMessage)
+  const updateQueuedMessage = useChatQueueStore((s) => s.updateQueuedMessage)
+  const moveQueuedMessage = useChatQueueStore((s) => s.moveQueuedMessage)
+  const removeQueuedMessage = useChatQueueStore((s) => s.removeQueuedMessage)
+  const popNextQueuedMessage = useChatQueueStore((s) => s.popNextQueuedMessage)
 
   const queueKey = activeSessionId ? `session:${activeSessionId}` : `draft:${worktreeId ?? 'none'}`
   const sessionQueue = queues[queueKey] ?? []
@@ -382,16 +379,7 @@ export function AgentChatPanel({ projectId, worktreeId }: Props) {
       return true
     }
     if (cmdId === 'fork' && turns.length > 0) {
-      const forkId = `fork:session:${Date.now().toString(36)}`
-      for (const t of turns) {
-        appendBotMessage(forkId, {
-          role: t.role,
-          authorBot: t.role === 'user' ? 'user' : 'lead',
-          text: t.text,
-          createdAt: t.createdAt,
-        })
-      }
-      openBotChat(forkId)
+      focusHelmComposer()
       return true
     }
     if (cmdId === 'review') {
@@ -399,20 +387,11 @@ export function AgentChatPanel({ projectId, worktreeId }: Props) {
       return true
     }
     if (cmdId === 'inbox') {
-      openTriage('gates')
+      setActiveWorkspace('flow')
       return true
     }
-    if (cmdId === 'bots') {
-      openFleet('overview', 'bots')
-      return true
-    }
-    if (cmdId === 'warroom') {
-      openBotChat(GROUP_CHAT_ID)
-      return true
-    }
-    if (cmdId === 'split') {
-      useLayoutStore.setState({ activeBotChatId: GROUP_CHAT_ID })
-      openBuildInspector('war-room')
+    if (cmdId === 'bots' || cmdId === 'warroom' || cmdId === 'split') {
+      focusHelmComposer()
       return true
     }
     return false
@@ -427,25 +406,24 @@ export function AgentChatPanel({ projectId, worktreeId }: Props) {
     })
   }
 
-  // Zero-friction type-to-start + mid-session `@bot` side-delegation without leaving Build!
+  // Zero-friction type-to-start + mid-session `@ea`/`@lead`/`@worker` side-delegation into Helm -> Flow Deck
   const sendWithBotMentions = async (text: string, images?: AcpImageAttachment[]) => {
     const hasImages = Boolean(images && images.length > 0)
-    const leadingBot = !hasImages ? /^@(cos|sre|cicd|triage|app|etl)\b/i.exec(text.trim()) : null
+    const leadingBot = !hasImages ? /^@(ea|lead|worker)\b(?:\s+([\s\S]*))?$/i.exec(text.trim()) : null
     if (leadingBot) {
-      const mentioned = extractMentions(text).filter(isBotId)
-      const targets = mentioned.length > 0 ? mentioned : [leadingBot[1].toLowerCase() as ReturnType<typeof extractMentions>[number]].filter(isBotId)
-      if (targets.length > 0) {
-        const targetChat = targets.length > 1 ? GROUP_CHAT_ID : `bot:${targets[0]}`
-        appendBotMessage(targetChat, { role: 'user', authorBot: 'user', text })
-        for (const t of targets) {
-          void dispatchToBot(targetChat, t, text, null, { isolateWorktree: true })
-        }
-        setDelegationToast(
-          `Delegated in background to ${targets.map((t) => `@${t}`).join(', ')} (Build session untouched)`,
-        )
-        window.setTimeout(() => setDelegationToast(null), 4500)
-        return
-      }
+      const botId = leadingBot[1].toLowerCase() as 'ea' | 'lead' | 'worker'
+      const body = (leadingBot[2] ?? '').trim() || text.trim()
+      void useV2Store.getState().dispatchHelm(body, {
+        projectId,
+        worktreeId,
+        botId,
+        readOnly: botId === 'ea',
+      })
+      setDelegationToast(
+        `Dispatched @${botId} via Helm — review outcome in Flow Deck (Build session untouched)`,
+      )
+      window.setTimeout(() => setDelegationToast(null), 4500)
+      return
     }
 
     if (!activeSessionId || activeSession?.status === 'closed') {
@@ -617,7 +595,7 @@ export function AgentChatPanel({ projectId, worktreeId }: Props) {
       )}
 
       {/* Docked Build Worker Strip: live background bots, 1-click Take Over & Hand Back */}
-      <BuildWorkerStrip projectId={projectId} worktreeId={worktreeId} />
+      {/* Background workers strip removed — all bot outcomes stream into Flow Deck */}
 
       {delegationToast && (
         <div
@@ -1101,17 +1079,13 @@ export function AgentChatPanel({ projectId, worktreeId }: Props) {
           if (exact) void restoreCheckpoint(exact.id)
         }}
         onForkFrom={(turn) => {
-          const idx = turns.findIndex((t) => t.id === turn.id)
-          const forkId = `fork:session:${Date.now().toString(36)}`
-          for (const t of idx >= 0 ? turns.slice(0, idx + 1) : turns) {
-            appendBotMessage(forkId, {
-              role: t.role,
-              authorBot: t.role === 'user' ? 'user' : 'lead',
-              text: t.text,
-              createdAt: t.createdAt,
-            })
-          }
-          openBotChat(forkId)
+          void useV2Store.getState().dispatchHelm(turn.text, {
+            projectId,
+            worktreeId,
+            botId: 'lead',
+          })
+          setDelegationToast('Forked turn to Helm — review outcome in Flow Deck.')
+          window.setTimeout(() => setDelegationToast(null), 4500)
         }}
         onQuote={handleQuote}
         onOpenFileLine={handleOpenFileLine}

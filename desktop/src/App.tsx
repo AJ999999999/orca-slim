@@ -10,13 +10,10 @@ import { WorkbenchLayout } from './components/workbench/WorkbenchLayout'
 import { eventBus } from './events/eventBus'
 import { revealInExplorer } from './rpc'
 import { initAmbientSync, useAmbientStore } from './stores/ambientStore'
-import { initBotChatEventSync } from './stores/botChatStore'
-import { initBotScorecardSync } from './stores/botScorecardStore'
 import { registerCommands, useCommandRegistry } from './stores/commandRegistry'
 import { useEditorStore } from './stores/editorStore'
 import { useGitStore } from './stores/gitStore'
 import { initLayoutBridgeSync, useLayoutStore } from './stores/layoutStore'
-import { initReviewInboxSync, useReviewInboxStore } from './stores/reviewInboxStore'
 import { initSchedulerEventSync, useSchedulerStore } from './stores/schedulerStore'
 import { useTerminalStore } from './stores/terminalStore'
 import { useV2Store } from './stores/v2Store'
@@ -67,9 +64,6 @@ export function App() {
     void refresh()
     const stopBridgeSync = initLayoutBridgeSync()
     const stopWorkspaceSync = initWorkspaceEventSync()
-    const stopInboxSync = initReviewInboxSync()
-    const stopBotSync = initBotScorecardSync()
-    const stopBotChatSync = initBotChatEventSync()
     const stopSchedulerSync = initSchedulerEventSync()
     const stopAmbientSync = initAmbientSync()
     const stopMenuSync = eventBus.subscribe('menu.command', ({ id }) => {
@@ -78,7 +72,6 @@ export function App() {
 
     // Wave 2 (Deferred Ambient Badges + Idle Chunk Prefetch): runs after first paint
     const runWave2 = () => {
-      void useReviewInboxStore.getState().refreshListOnly()
       void useSchedulerStore.getState().refreshMetrics()
       void useAmbientStore.getState().refreshLightCounts()
       void useV2Store.getState().refreshFromDaemon().then(() => {
@@ -126,9 +119,6 @@ export function App() {
       cancelPrefetch()
       stopBridgeSync()
       stopWorkspaceSync()
-      stopInboxSync()
-      stopBotSync()
-      stopBotChatSync()
       stopSchedulerSync()
       stopAmbientSync()
       stopMenuSync()
@@ -158,7 +148,7 @@ export function App() {
       {
         id: 'workspace.build',
         title: 'Switch to Focus Workbench',
-        subtitle: 'Agent chat, diffs, file editor, War Room & terminal dock',
+        subtitle: 'Agent chat, diffs, file editor & terminal dock',
         category: 'Workspace',
         shortcut: 'Ctrl+3',
         keywords: ['build', 'focus', 'workbench', 'chat', 'code', 'terminal'],

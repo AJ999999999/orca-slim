@@ -2,12 +2,17 @@ import { lazy, Suspense, useEffect, useMemo, useState } from 'react'
 import { Bot, Columns2, GitCompare, Layers, List, Loader2, RefreshCw } from 'lucide-react'
 import { useShallow } from 'zustand/react/shallow'
 import { copyToClipboard } from '../../rpc'
-import { isBotId, useBotChatStore } from '../../stores/botChatStore'
 import { useEditorStore } from '../../stores/editorStore'
 import { useGitStore } from '../../stores/gitStore'
 import { useLayoutStore } from '../../stores/layoutStore'
 import { useSessionStore } from '../../stores/sessionStore'
+import { useV2Store } from '../../stores/v2Store'
 import { useWorkspaceStore } from '../../stores/workspaceStore'
+
+const CANONICAL_BOT_IDS: BotId[] = ['lead', 'worker', 'ea']
+function isCanonicalBotId(v: string): v is BotId {
+  return CANONICAL_BOT_IDS.includes(v as BotId)
+}
 import type { BotId } from '../../types/workbench'
 import { ChangedFilesList } from './ChangedFilesList'
 import { SendNotesButton, buildReviewNotesPrompt } from './SendNotesButton'
@@ -83,8 +88,7 @@ export function DiffPanel({ worktreeId }: Props) {
   const openFile = useEditorStore((s) => s.openFile)
   const setRightPaneTab = useLayoutStore((s) => s.setRightPaneTab)
   const worktrees = useWorkspaceStore((s) => s.worktrees)
-  const dispatchToBot = useBotChatStore((s) => s.dispatchToBot)
-  const appendBotMessage = useBotChatStore((s) => s.appendMessage)
+  const activeProjectId = useWorkspaceStore((s) => s.activeProjectId)
 
   const activeWorktree = useMemo(
     () => worktrees.find((w) => w.id === worktreeId) ?? null,
@@ -96,7 +100,7 @@ export function DiffPanel({ worktreeId }: Props) {
     const branch = activeWorktree?.branch
     if (branch && branch.startsWith('bot/')) {
       const slug = branch.split('/')[1]
-      if (slug && isBotId(slug)) return slug
+      if (slug && isCanonicalBotId(slug)) return slug
     }
     return 'worker'
   }, [activeWorktree?.branch])
@@ -156,13 +160,13 @@ export function DiffPanel({ worktreeId }: Props) {
     if (!prompt) return
     setSendingNotes(true)
     try {
-      const chatId = `bot:${reviseBot}`
-      appendBotMessage(chatId, { role: 'user', authorBot: 'user', text: prompt })
-      await dispatchToBot(chatId, reviseBot, prompt, null, {
-        isolateWorktree: false,
+      await useV2Store.getState().dispatchHelm(prompt, {
+        projectId: activeProjectId,
         worktreeId,
+        botId: reviseBot,
+        readOnly: reviseBot === 'ea',
       })
-      setNotesToast(`Sent ${unresolvedComments.length} diff-anchored note(s) to @${reviseBot}.`)
+      setNotesToast(`Dispatched ${unresolvedComments.length} diff-anchored note(s) to @${reviseBot} via Helm.`)
       setTimeout(() => setNotesToast(null), 2800)
     } finally {
       setSendingNotes(false)

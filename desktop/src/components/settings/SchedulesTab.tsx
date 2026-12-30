@@ -1,26 +1,61 @@
-import { useEffect, useState } from 'react'
+import { useCallback, useEffect, useState } from 'react'
 import { CalendarClock, Play, Plus } from 'lucide-react'
-import { useShallow } from 'zustand/react/shallow'
-import { useBotChatStore } from '../../stores/botChatStore'
+import {
+  botScheduleList,
+  botScheduleRun,
+  botScheduleUpsert,
+  type BotScheduleEntry,
+} from '../../rpc'
 import type { BotId } from '../../types/workbench'
 
 const SCHEDULE_BOTS: BotId[] = ['ea', 'lead', 'worker']
 
 export function SchedulesTab() {
-  const { schedules, loadSchedules, upsertSchedule, runScheduleNow } = useBotChatStore(
-    useShallow((s) => ({
-      schedules: s.schedules,
-      loadSchedules: s.loadSchedules,
-      upsertSchedule: s.upsertSchedule,
-      runScheduleNow: s.runScheduleNow,
-    })),
-  )
-
+  const [schedules, setSchedules] = useState<BotScheduleEntry[]>([])
   const [botId, setBotId] = useState<BotId>('ea')
   const [label, setLabel] = useState('')
   const [intervalMins, setIntervalMins] = useState(60)
   const [action, setAction] = useState('poll_queue')
   const [notice, setNotice] = useState<string | null>(null)
+
+  const loadSchedules = useCallback(async () => {
+    try {
+      const rows = await botScheduleList()
+      if (Array.isArray(rows)) setSchedules(rows)
+    } catch {
+      // daemon may be disconnected in headless preview
+    }
+  }, [])
+
+  const upsertSchedule = useCallback(
+    async (entry: {
+      bot_id: BotId
+      label: string
+      interval_mins: number
+      action: string
+      enabled: boolean
+    }) => {
+      try {
+        await botScheduleUpsert(entry)
+        await loadSchedules()
+      } catch (err) {
+        setNotice(String(err))
+      }
+    },
+    [loadSchedules],
+  )
+
+  const runScheduleNow = useCallback(
+    async (id: string) => {
+      try {
+        await botScheduleRun(id)
+        await loadSchedules()
+      } catch (err) {
+        setNotice(String(err))
+      }
+    },
+    [loadSchedules],
+  )
 
   useEffect(() => {
     void loadSchedules()

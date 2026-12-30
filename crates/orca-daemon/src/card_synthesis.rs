@@ -89,8 +89,6 @@ pub struct SynthesizedCard {
     pub milestones: Vec<CompressedMilestone>,
 }
 
-pub const SUMMARY_CONTRACT_FOOTER: &str = "\n\n---\nWhen finished, end your final response concisely with:\n- Why: <one sentence rationale>\n- Changed: <comma-separated file paths, or 'none'>\n- Proof: <exact verification command(s) + result>\n- Unproven: <gaps not checked, or 'none'>\n- Silent decisions: <assumptions made, or 'none'>\n- Needs you: <manual steps or numbered decision options with (default), or 'none'>\nOptionally append a compact ```orca-card JSON micro-capsule matching briefing | merge_lite | decision_fork | benchmark_perf | visual_ui | outbox_action.";
-
 /// Harmony-style canonical footer embedding the compact TypeScript `namespace orca_card` contract
 /// from `orca-protocol` (~140 tokens vs. verbose JSON Schema).
 pub fn summary_contract_footer() -> String {

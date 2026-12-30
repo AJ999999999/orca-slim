@@ -14,20 +14,16 @@ import {
   FolderOpen,
   FolderPlus,
   GitBranch,
-  HelpCircle,
   MessagesSquare,
   Pencil,
   Plus,
   RefreshCw,
   Repeat,
-  Send,
-  Star,
   Trash2,
   X,
 } from 'lucide-react'
 import { copyToClipboard, pathBasename, revealInExplorer } from '../../rpc'
 import { useAmbientStore } from '../../stores/ambientStore'
-import { useBotChatStore } from '../../stores/botChatStore'
 import { useLayoutStore } from '../../stores/layoutStore'
 import { useSessionStore } from '../../stores/sessionStore'
 import { useWorkspaceStore } from '../../stores/workspaceStore'
@@ -67,7 +63,7 @@ export function Sidebar() {
 
   const setWorktreeDialogMode = useLayoutStore((s) => s.setWorktreeDialogMode)
   const openBuildInspector = useLayoutStore((s) => s.openBuildInspector)
-  const openFleet = useLayoutStore((s) => s.openFleet)
+  const setActiveWorkspace = useLayoutStore((s) => s.setActiveWorkspace)
   const setSessionsModalOpen = useLayoutStore((s) => s.setSessionsModalOpen)
   const requestConfirm = useLayoutStore((s) => s.requestConfirm)
 
@@ -81,9 +77,6 @@ export function Sidebar() {
 
   const activeBotsCount = useAmbientStore((s) => s.activeBotsCount)
   const readyBotGatesCount = useAmbientStore((s) => s.readyBotGatesCount)
-  const pendingQuestions = useBotChatStore((s) => s.pendingQuestions)
-  const answeringQuestionIds = useBotChatStore((s) => s.answeringQuestionIds)
-  const answerQuestion = useBotChatStore((s) => s.answerQuestion)
 
   const [projectsOpen, setProjectsOpen] = useState(true)
   const [worktreesOpen, setWorktreesOpen] = useState(true)
@@ -92,8 +85,6 @@ export function Sidebar() {
   const [showHiddenSessions, setShowHiddenSessions] = useState(false)
   const [renamingSessionId, setRenamingSessionId] = useState<string | null>(null)
   const [renameDraft, setRenameDraft] = useState('')
-  const [quickAnswerOpen, setQuickAnswerOpen] = useState(false)
-  const [quickDraft, setQuickDraft] = useState('')
 
   const activeProject = projects.find((p) => p.id === activeProjectId) ?? null
   const activeWorktrees = worktrees.filter((w) => !w.archived_at)
@@ -607,147 +598,27 @@ export function Sidebar() {
         )}
       </div>
 
-      {/* Minimal quiet Fleet Pulse footer + 1-click Quick-Answer popover */}
-      {(activeBotsCount > 0 || readyBotGatesCount > 0 || pendingQuestions.length > 0) && (
-        <div className="sidebar-fleet-pulse" style={{ position: 'relative' }}>
-          {quickAnswerOpen && pendingQuestions.length > 0 && (() => {
-            const q = pendingQuestions[0]
-            const submitting = Boolean(answeringQuestionIds[q.id])
-            return (
-              <div
-                data-testid="sidebar-quick-answer-popover"
-                style={{
-                  position: 'absolute',
-                  bottom: '100%',
-                  left: 8,
-                  right: 8,
-                  marginBottom: 6,
-                  padding: 'var(--space-2-5)',
-                  borderRadius: 'var(--radius-lg)',
-                  border: '1px solid var(--amber, #f59e0b)',
-                  background: 'var(--card)',
-                  boxShadow: '0 8px 24px rgba(0,0,0,0.35)',
-                  display: 'flex',
-                  flexDirection: 'column',
-                  gap: 'var(--space-1-5)',
-                  zIndex: 30,
-                }}
-              >
-                <div className="row-tight" style={{ justifyContent: 'space-between', gap: 'var(--space-1-5)' }}>
-                  <div className="row-tight" style={{ gap: 'var(--space-1-5)' }}>
-                    <HelpCircle size={12} style={{ color: 'var(--amber, #f59e0b)' }} />
-                    <span className="badge badge-amber mono">@{q.owner_bot}</span>
-                    {pendingQuestions.length > 1 && (
-                      <span className="muted-xs mono">1/{pendingQuestions.length}</span>
-                    )}
-                  </div>
-                  <button
-                    type="button"
-                    className="icon-btn"
-                    title="Close quick-answer"
-                    onClick={() => setQuickAnswerOpen(false)}
-                  >
-                    <X size={11} />
-                  </button>
-                </div>
-                <div style={{ fontSize: 'var(--text-xs)', lineHeight: 1.4 }}>{q.question}</div>
-                {q.options.length > 0 && (
-                  <div style={{ display: 'flex', gap: 'var(--space-1)', flexWrap: 'wrap' }}>
-                    {q.options.map((opt) => {
-                      const isRec = opt.recommended || q.recommended_option === opt.id
-                      return (
-                        <button
-                          key={opt.id}
-                          type="button"
-                          className={`acp-btn acp-btn-xs ${isRec ? 'acp-btn-primary' : 'acp-btn-ghost'}`}
-                          disabled={submitting}
-                          onClick={() =>
-                            void answerQuestion(q.id, `${opt.label} (${opt.id})`).then((ok) => {
-                              if (ok) {
-                                setQuickDraft('')
-                                if (pendingQuestions.length <= 1) setQuickAnswerOpen(false)
-                              }
-                            })
-                          }
-                        >
-                          {isRec && <Star size={10} />}
-                          <span>{opt.label}</span>
-                        </button>
-                      )
-                    })}
-                  </div>
-                )}
-                <div className="row-tight" style={{ gap: 'var(--space-1)' }}>
-                  <input
-                    className="acp-select"
-                    style={{ flex: 1, fontSize: 'var(--text-2xs)' }}
-                    placeholder="Quick reply…"
-                    value={quickDraft}
-                    disabled={submitting}
-                    onChange={(e) => setQuickDraft(e.target.value)}
-                    onKeyDown={(e) => {
-                      if (e.key === 'Enter' && quickDraft.trim() && !submitting) {
-                        e.preventDefault()
-                        void answerQuestion(q.id, quickDraft).then((ok) => {
-                          if (ok) {
-                            setQuickDraft('')
-                            if (pendingQuestions.length <= 1) setQuickAnswerOpen(false)
-                          }
-                        })
-                      }
-                    }}
-                  />
-                  <button
-                    type="button"
-                    className="acp-btn acp-btn-primary acp-btn-xs"
-                    disabled={submitting || !quickDraft.trim()}
-                    onClick={() =>
-                      void answerQuestion(q.id, quickDraft).then((ok) => {
-                        if (ok) {
-                          setQuickDraft('')
-                          if (pendingQuestions.length <= 1) setQuickAnswerOpen(false)
-                        }
-                      })
-                    }
-                  >
-                    <Send size={10} />
-                  </button>
-                </div>
-              </div>
-            )
-          })()}
-          <div className="row-tight" style={{ gap: 'var(--space-1)' }}>
-            <button
-              type="button"
-              className="sidebar-pulse-btn"
-              style={{ flex: 1 }}
-              onClick={() => openFleet('overview', 'bots')}
-              title="Open Fleet Workspace (Ctrl+3)"
-            >
-              <span className="bot-status-dot busy" />
-              <Bot size={12} className="muted-icon" />
-              <span className="truncate" style={{ flex: 1 }}>
-                {activeBotsCount > 0
-                  ? `${activeBotsCount} bot${activeBotsCount === 1 ? '' : 's'} active`
-                  : 'Standing Fleet'}
-              </span>
-              {readyBotGatesCount > 0 && (
-                <span className="badge badge-amber mono">{readyBotGatesCount} ready</span>
-              )}
-            </button>
-            {pendingQuestions.length > 0 && (
-              <button
-                type="button"
-                className="badge badge-amber mono"
-                style={{ border: 'none', cursor: 'pointer', display: 'inline-flex', alignItems: 'center', gap: 'var(--space-1)', padding: 'var(--space-1) var(--space-1-5)' }}
-                title="Answer waiting bot question"
-                onClick={() => setQuickAnswerOpen((v) => !v)}
-              >
-                <HelpCircle size={11} />
-                <span>{pendingQuestions.length}</span>
-              </button>
+      {/* Minimal quiet Fleet Pulse footer routing directly to Flow Deck */}
+      {(activeBotsCount > 0 || readyBotGatesCount > 0) && (
+        <div className="sidebar-fleet-pulse">
+          <button
+            type="button"
+            className="sidebar-pulse-btn"
+            style={{ width: '100%' }}
+            onClick={() => setActiveWorkspace('flow')}
+            title="Review active bot outcomes in Flow Deck"
+          >
+            <span className="bot-status-dot busy" />
+            <Bot size={12} className="muted-icon" />
+            <span className="truncate" style={{ flex: 1 }}>
+              {activeBotsCount > 0
+                ? `${activeBotsCount} bot${activeBotsCount === 1 ? '' : 's'} active`
+                : 'Flow Deck'}
+            </span>
+            {readyBotGatesCount > 0 && (
+              <span className="badge badge-amber mono">{readyBotGatesCount} ready</span>
             )}
-          </div>
+          </button>
         </div>
       )}
     </aside>

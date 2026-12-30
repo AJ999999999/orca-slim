@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import {
   ArrowRight,
+  Bot,
   Check,
   ChevronDown,
   Compass,
@@ -22,12 +23,17 @@ import { useWorkspaceStore } from '../../stores/workspaceStore'
 import type { V2CardRecord, V2RunRecord } from '../../types/v2'
 import { filesFromDataTransfer, usePendingAttachments } from '../../utils/attachments'
 import {
+  HELM_BOT_PERSONAS,
   buildProjectAliases,
   detectProjectTarget,
+  getBotMentionCandidates,
   getSlashCandidates,
+  type HelmBotId,
 } from '../../utils/projectRouter'
+import type { HistoryTickEntry } from '../../utils/tickRailBuckets'
 import { ExperiencePulseBar, useExperiencePulse } from '../acp/ExperiencePulseBar'
 import { Popover } from '../ui/Popover'
+import { HistoryTickRail } from './HistoryTickRail'
 
 interface StreamEntry {
   key: string
@@ -40,6 +46,7 @@ interface StreamEntry {
   kindTone: 'running' | 'revising' | 'needs_you' | 'merged' | 'discarded'
   cardKind?: string
   taskKey?: string
+  botId?: string | null
   branch?: string | null
   modelLabel?: string | null
   sessionId?: string | null
@@ -88,6 +95,8 @@ export function HelmCommandWorkspace() {
 
   const [draft, setDraft] = useState('')
   const [pinnedProjectId, setPinnedProjectId] = useState<string | null>(null)
+  const [pinnedBotId, setPinnedBotId] = useState<HelmBotId | null>(null)
+  const [botPickerOpen, setBotPickerOpen] = useState(false)
   const [allScopePinned, setAllScopePinned] = useState(false)
   const [projectPickerOpen, setProjectPickerOpen] = useState(false)
   const [readOnlyMode, setReadOnlyMode] = useState(false)
@@ -106,9 +115,14 @@ export function HelmCommandWorkspace() {
   const [localHint, setLocalHint] = useState<string | null>(null)
   const [slashIndex, setSlashIndex] = useState(0)
   const [dragActive, setDragActive] = useState(false)
+  const [activeStreamKey, setActiveStreamKey] = useState<string | null>(null)
+  const [highlightedKey, setHighlightedKey] = useState<string | null>(null)
   const textareaRef = useRef<HTMLTextAreaElement>(null)
   const fileRef = useRef<HTMLInputElement>(null)
   const streamEndRef = useRef<HTMLDivElement>(null)
+  const streamScrollRef = useRef<HTMLDivElement>(null)
+  const capsuleRefs = useRef<Map<string, HTMLElement>>(new Map())
+  const highlightTimerRef = useRef<number | null>(null)
   const pending = usePendingAttachments()
 
   const activeProject = useMemo(
@@ -120,7 +134,32 @@ export function HelmCommandWorkspace() {
     [projects, pinnedProjectId],
   )
   const aliases = useMemo(() => buildProjectAliases(projects), [projects])
+  const botCandidates = useMemo(() => getBotMentionCandidates(draft), [draft])
   const slashCandidates = useMemo(() => getSlashCandidates(draft, projects), [draft, projects])
+  const autocompleteItems = useMemo<
+    Array<
+      | { kind: 'bot'; id: HelmBotId; label: string; name: string; detail: string; insert: string }
+      | { kind: 'project'; id: string; label: string; name: string; detail: string; insert: string }
+    >
+  >(() => {
+    const bots = botCandidates.map((b) => ({
+      kind: 'bot' as const,
+      id: b.id,
+      label: b.label,
+      name: b.role,
+      detail: b.description,
+      insert: `${b.label} `,
+    }))
+    const projs = slashCandidates.map((c) => ({
+      kind: 'project' as const,
+      id: c.project.id,
+      label: `/${c.shortSlug}`,
+      name: c.project.name,
+      detail: c.project.root_path,
+      insert: `/${c.shortSlug} `,
+    }))
+    return draft.trimStart().startsWith('@') ? [...bots, ...projs] : projs
+  }, [botCandidates, slashCandidates, draft])
   const routeMatch = useMemo(
     () => detectProjectTarget(draft, projects, pinnedProject ?? activeProject),
     [draft, projects, pinnedProject, activeProject],
@@ -141,8 +180,11 @@ export function HelmCommandWorkspace() {
   const streamEntries = useMemo<StreamEntry[]>(() => {
     const out: StreamEntry[] = []
     const cardRunIds = new Set<string>()
+    const runsById = new Map<string, V2RunRecord>()
+    for (const r of runs) runsById.set(r.id, r)
     for (const c of cards) {
       if (c.run_id) cardRunIds.add(c.run_id)
+      const matchedRun = c.run_id ? runsById.get(c.run_id) : undefined
       const isRevising =
         c.resolution?.status === 'revising' || c.flow_card?.status === 'revising'
       const isNeedsYou = cardNeedsAttention(c)
@@ -179,6 +221,7 @@ export function HelmCommandWorkspace() {
         kindTone,
         cardKind: rawKind,
         taskKey: c.flow_card?.taskKey ?? c.id.slice(0, 8).toUpperCase(),
+        botId: matchedRun?.bot_id ?? null,
         branch: c.task_branch ?? null,
         modelLabel: c.summary.header.executor_model,
         sessionId: c.session_id ?? null,
@@ -198,6 +241,7 @@ export function HelmCommandWorkspace() {
         kindLabel: r.lifecycle === 'staged' ? 'Running…' : r.lifecycle,
         kindTone: r.lifecycle === 'staged' ? 'running' : 'discarded',
         taskKey: r.id.slice(-4).toUpperCase(),
+        botId: r.bot_id ?? null,
         modelLabel: r.model,
         sessionId: r.session_id ?? null,
         worktreeId: r.worktree_id ?? null,
@@ -235,8 +279,9 @@ export function HelmCommandWorkspace() {
     }
   }, [])
 
+  const effectiveBotId: HelmBotId | null = routeMatch.botId ?? pinnedBotId
   const effectiveAllScope = routeMatch.scope === 'all' || (allScopePinned && routeMatch.source === 'default')
-  const effectiveReadOnly = readOnlyMode || routeMatch.readOnlyHint
+  const effectiveReadOnly = readOnlyMode || routeMatch.readOnlyHint || effectiveBotId === 'ea'
 
   const togglePinnedSkill = (skillId: string) => {
     setPinnedSkills((prev) => {
@@ -250,10 +295,96 @@ export function HelmCommandWorkspace() {
     streamEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' })
   }, [streamEntries.length])
 
+  useEffect(() => {
+    if (streamEntries.length === 0) {
+      setActiveStreamKey(null)
+      return
+    }
+    setActiveStreamKey((cur) =>
+      cur && streamEntries.some((e) => e.key === cur)
+        ? cur
+        : streamEntries[streamEntries.length - 1].key,
+    )
+    const root = streamScrollRef.current
+    if (!root || typeof IntersectionObserver === 'undefined') return
+    const visibleRatios = new Map<string, number>()
+    const observer = new IntersectionObserver(
+      (entries) => {
+        for (const ev of entries) {
+          const key = (ev.target as HTMLElement).dataset.streamKey
+          if (!key) continue
+          if (ev.isIntersecting) visibleRatios.set(key, ev.intersectionRatio)
+          else visibleRatios.delete(key)
+        }
+        let bestKey: string | null = null
+        let bestRatio = -1
+        for (const [k, r] of visibleRatios.entries()) {
+          if (r >= bestRatio) {
+            bestRatio = r
+            bestKey = k
+          }
+        }
+        if (bestKey) setActiveStreamKey(bestKey)
+      },
+      { root, threshold: [0.25, 0.6, 0.9] },
+    )
+    for (const el of capsuleRefs.current.values()) {
+      observer.observe(el)
+    }
+    return () => observer.disconnect()
+  }, [streamEntries])
+
+  useEffect(() => {
+    return () => {
+      if (highlightTimerRef.current !== null) {
+        window.clearTimeout(highlightTimerRef.current)
+      }
+    }
+  }, [])
+
+  const scrollToStreamEntry = (key: string) => {
+    const el = capsuleRefs.current.get(key)
+    if (el) {
+      el.scrollIntoView({ behavior: 'smooth', block: 'center' })
+    }
+    setActiveStreamKey(key)
+    setHighlightedKey(key)
+    if (highlightTimerRef.current !== null) window.clearTimeout(highlightTimerRef.current)
+    highlightTimerRef.current = window.setTimeout(() => {
+      setHighlightedKey((cur) => (cur === key ? null : cur))
+    }, 1200)
+  }
+
+  const historyTickItems = useMemo<HistoryTickEntry[]>(
+    () =>
+      streamEntries.map((entry) => ({
+        id: entry.key,
+        title: entry.title,
+        summary: entry.subtitle,
+        timestamp: entry.timestamp || undefined,
+        meta: entry.taskKey || entry.projectName,
+        tone:
+          entry.kindTone === 'running' || entry.kindTone === 'revising'
+            ? 'running'
+            : entry.kindTone === 'needs_you'
+              ? 'needs_you'
+              : entry.kindTone === 'merged'
+                ? 'merged'
+                : 'discarded',
+        onSelect: () => scrollToStreamEntry(entry.key),
+      })),
+    [streamEntries],
+  )
+
   const liveRoute = modelCatalog?.routes?.[dispatchDifficulty]
   const routeBadgeLabel = liveRoute
     ? `${liveRoute.executor_name.split(/\s+/)[0]} → ${liveRoute.reviewer_name.split(/\s+/)[0]}`
     : 'Auto Routing'
+
+  const applyAutocomplete = (insertText: string) => {
+    setDraft(insertText)
+    textareaRef.current?.focus()
+  }
 
   const applySlashCandidate = (shortSlug: string) => {
     setDraft(`/${shortSlug} `)
@@ -302,11 +433,13 @@ export function HelmCommandWorkspace() {
       projectName: targetProject?.name,
       readOnly: effectiveReadOnly,
       pinnedSkills: finalSkills,
+      botId: effectiveBotId ?? undefined,
       images,
     })
     setDraft('')
     pending.clear()
     setPinnedSkills([])
+    setPinnedBotId(null)
   }
 
   const targetChipSource = effectiveAllScope
@@ -335,7 +468,11 @@ export function HelmCommandWorkspace() {
     <div className="hc-shell" data-testid="helm-command-workspace">
       <div className="hc-main-area">
         <div className="hc-stage lg-inset-pane">
-          <div className="hc-stream" aria-label="Helm command stream">
+          <div
+            ref={streamScrollRef}
+            className={`hc-stream ${streamEntries.length > 0 ? 'has-tick-rail' : ''}`}
+            aria-label="Helm command stream"
+          >
             {streamEntries.length === 0 ? (
               <div className="hc-empty">
                 <div className="hc-empty-icon">
@@ -374,13 +511,27 @@ export function HelmCommandWorkspace() {
             ) : (
               <div className="hc-stream-list">
                 {streamEntries.map((entry) => (
-                  <article key={entry.key} className="hc-task-capsule lg-inset-card">
+                  <article
+                    key={entry.key}
+                    data-stream-key={entry.key}
+                    ref={(el) => {
+                      if (el) capsuleRefs.current.set(entry.key, el)
+                      else capsuleRefs.current.delete(entry.key)
+                    }}
+                    className={`hc-task-capsule lg-inset-card ${highlightedKey === entry.key ? 'tick-highlight' : ''}`}
+                  >
                     <div className="hc-capsule-top">
                       <div className="hc-capsule-meta">
                         <span className="fd-proof-pill">
                           <FolderGit2 size={11} />
                           <span>{entry.projectName}</span>
                         </span>
+                        {entry.botId && (
+                          <span className="fd-proof-pill mono">
+                            <Bot size={10} />
+                            <span>@{entry.botId}</span>
+                          </span>
+                        )}
                         {entry.taskKey && (
                           <span className="fd-card-subtitle lg-tabular">{entry.taskKey}</span>
                         )}
@@ -456,6 +607,12 @@ export function HelmCommandWorkspace() {
             )}
           </div>
 
+          <HistoryTickRail
+            historyItems={historyTickItems}
+            activeHistoryId={activeStreamKey}
+            ariaLabel="Helm history quick jump"
+          />
+
           <div className="hc-composer-zone">
             {needsYouCards.length > 0 && topNeedsYou && (
               <div className="hc-arrival-pill lg-glass-overlay" data-testid="helm-arrival-pill">
@@ -481,23 +638,23 @@ export function HelmCommandWorkspace() {
               </div>
             )}
 
-            {slashCandidates.length > 0 && (
-              <div className="hc-slash-menu lg-inset-card" role="listbox" aria-label="Project commands">
-                {slashCandidates.map((cand, idx) => (
+            {autocompleteItems.length > 0 && (
+              <div className="hc-slash-menu lg-inset-card" role="listbox" aria-label="Bot and project commands">
+                {autocompleteItems.map((cand, idx) => (
                   <button
-                    key={cand.project.id}
+                    key={`${cand.kind}:${cand.id}`}
                     type="button"
                     role="option"
                     aria-selected={idx === slashIndex}
                     className={`hc-slash-row ${idx === slashIndex ? 'active' : ''}`}
                     onMouseDown={(e) => {
                       e.preventDefault()
-                      applySlashCandidate(cand.shortSlug)
+                      applyAutocomplete(cand.insert)
                     }}
                   >
-                    <span className="mono hc-slash-cmd">/{cand.shortSlug}</span>
-                    <span className="hc-slash-name">{cand.project.name}</span>
-                    <span className="hc-slash-path truncate">{cand.project.root_path}</span>
+                    <span className="mono hc-slash-cmd">{cand.label}</span>
+                    <span className="hc-slash-name">{cand.name}</span>
+                    <span className="hc-slash-path truncate">{cand.detail}</span>
                   </button>
                 ))}
               </div>
@@ -616,7 +773,7 @@ export function HelmCommandWorkspace() {
                 ref={textareaRef}
                 className="hc-textarea"
                 rows={2}
-                placeholder="Ask Helm… try /orca fix…, /jira BILL-1420 …, /ask status, or /all prune worktrees"
+                placeholder="Ask Helm… try /orca fix…, @ea /all prune worktrees, /jira BILL-1420, or /ask status"
                 value={draft}
                 onChange={(e) => setDraft(e.target.value)}
                 onPaste={(e) => {
@@ -627,20 +784,21 @@ export function HelmCommandWorkspace() {
                   }
                 }}
                 onKeyDown={(e) => {
-                  if (slashCandidates.length > 0) {
+                  if (autocompleteItems.length > 0) {
                     if (e.key === 'ArrowDown') {
                       e.preventDefault()
-                      setSlashIndex((i) => (i + 1) % slashCandidates.length)
+                      setSlashIndex((i) => (i + 1) % autocompleteItems.length)
                       return
                     }
                     if (e.key === 'ArrowUp') {
                       e.preventDefault()
-                      setSlashIndex((i) => (i - 1 + slashCandidates.length) % slashCandidates.length)
+                      setSlashIndex((i) => (i - 1 + autocompleteItems.length) % autocompleteItems.length)
                       return
                     }
                     if (e.key === 'Tab' || (e.key === 'Enter' && !e.shiftKey)) {
                       e.preventDefault()
-                      applySlashCandidate(slashCandidates[slashIndex].shortSlug)
+                      const chosen = autocompleteItems[slashIndex] ?? autocompleteItems[0]
+                      if (chosen) applyAutocomplete(chosen.insert)
                       return
                     }
                     if (e.key === 'Escape') {
@@ -772,6 +930,66 @@ export function HelmCommandWorkspace() {
                       </Popover>
                     </span>
                   )}
+
+                  <span className="hc-target-wrap">
+                    <span className="hc-target-chip" title="Select bot persona (@ea, @lead, @worker)">
+                      <button
+                        type="button"
+                        className="hc-target-btn"
+                        onClick={() => setBotPickerOpen((v) => !v)}
+                        aria-haspopup="listbox"
+                        aria-expanded={botPickerOpen}
+                        data-testid="helm-bot-picker-btn"
+                      >
+                        <Bot size={11} />
+                        <span className="mono">{effectiveBotId ? `@${effectiveBotId}` : '@bot'}</span>
+                        <ChevronDown size={10} className="muted-icon" />
+                      </button>
+                      {pinnedBotId && !routeMatch.botId && (
+                        <button
+                          type="button"
+                          className="hc-target-clear"
+                          aria-label="Clear pinned bot persona"
+                          onClick={() => setPinnedBotId(null)}
+                        >
+                          <X size={10} />
+                        </button>
+                      )}
+                    </span>
+
+                    <Popover
+                      open={botPickerOpen}
+                      onClose={() => setBotPickerOpen(false)}
+                      align="left"
+                      side="top"
+                      width={260}
+                    >
+                      <div className="switcher-section" role="listbox" aria-label="Bot persona">
+                        <div className="switcher-label">Bot Persona</div>
+                        {HELM_BOT_PERSONAS.map((b) => (
+                          <button
+                            key={b.id}
+                            type="button"
+                            role="option"
+                            aria-selected={effectiveBotId === b.id}
+                            className={`switcher-row ${effectiveBotId === b.id ? 'active' : ''}`}
+                            onClick={() => {
+                              setPinnedBotId(b.id)
+                              setBotPickerOpen(false)
+                            }}
+                          >
+                            <Bot size={12} className="muted-icon" />
+                            <span style={{ display: 'flex', flexDirection: 'column', minWidth: 0 }}>
+                              <span className="truncate">
+                                <span className="mono">{b.label}</span> · {b.role}
+                              </span>
+                              <span className="muted-xs truncate">{b.description}</span>
+                            </span>
+                          </button>
+                        ))}
+                      </div>
+                    </Popover>
+                  </span>
 
                   {!effectiveAllScope && (
                     <>

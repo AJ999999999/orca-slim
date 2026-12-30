@@ -1,9 +1,7 @@
 @import './styles/tokens.css';
 @import './styles/acp.css';
-@import './styles/review.css';
 @import './styles/harmony.css';
 @import './styles/v2-mailbox.css';
-@import './styles/v2-decision-card.css';
 
 * {
   box-sizing: border-box;

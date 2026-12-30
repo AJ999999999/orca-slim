@@ -3,11 +3,7 @@ import { lazy } from 'react'
 // Lazy-loaded feature chunks for progressive loading (Stage 2)
 export const loadDiffPanel = () => import('../diff/DiffPanel')
 export const loadFileEditorPanel = () => import('../editor/FileEditorPanel')
-export const loadBotHomeChatPanel = () => import('../bots/BotHomeChatPanel')
 export const loadVisibleTerminalPanel = () => import('../VisibleTerminalPanel')
-export const loadTriageWorkspace = () => import('../workspaces/TriageWorkspace')
-export const loadFleetWorkspace = () => import('../workspaces/FleetWorkspace')
-export const loadMemoryWorkspace = () => import('../workspaces/MemoryWorkspace')
 export const loadCommandPalette = () => import('./CommandPalette')
 export const loadSettingsModal = () => import('../settings/SettingsModal')
 export const loadHandoffDispatchModal = () => import('../acp/HandoffDispatchModal')
@@ -21,24 +17,8 @@ export const LazyFileEditorPanel = lazy(async () => ({
   default: (await loadFileEditorPanel()).FileEditorPanel,
 }))
 
-export const LazyBotHomeChatPanel = lazy(async () => ({
-  default: (await loadBotHomeChatPanel()).BotHomeChatPanel,
-}))
-
 export const LazyVisibleTerminalPanel = lazy(async () => ({
   default: (await loadVisibleTerminalPanel()).VisibleTerminalPanel,
-}))
-
-export const LazyTriageWorkspace = lazy(async () => ({
-  default: (await loadTriageWorkspace()).TriageWorkspace,
-}))
-
-export const LazyFleetWorkspace = lazy(async () => ({
-  default: (await loadFleetWorkspace()).FleetWorkspace,
-}))
-
-export const LazyMemoryWorkspace = lazy(async () => ({
-  default: (await loadMemoryWorkspace()).MemoryWorkspace,
 }))
 
 export const LazyCommandPalette = lazy(async () => ({

@@ -210,6 +210,7 @@ export interface V2RunRecord {
   project_name: string
   worktree_id: string | null
   session_id: string | null
+  bot_id?: string | null
   goal: string
   dispatch_mode: string
   difficulty: V2Difficulty
