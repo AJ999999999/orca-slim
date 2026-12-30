@@ -43,7 +43,9 @@ export function Topbar() {
   const openSettings = useLayoutStore((s) => s.openSettings)
 
   const cards = useV2Store((s) => s.cards)
-  const activeRunsCount = useV2Store((s) => s.runs.filter((r) => r.lifecycle === 'staged').length)
+  const runs = useV2Store((s) => s.runs)
+  const activeRunsCount = runs.filter((r) => r.lifecycle === 'staged').length
+  const showDagButton = dagDrawerOpen || runs.some((r) => r.dispatch_mode === 'campaign_pilot')
   const needsYouCount = cards.filter((c) => {
     if (
       c.status === 'approved' ||
@@ -142,18 +144,20 @@ export function Topbar() {
           </button>
         </div>
 
-        <div className="lg-glass-capsule">
-          <button
-            type="button"
-            className={`lg-switch-btn ${dagDrawerOpen ? 'active' : ''}`}
-            onClick={toggleDagDrawer}
-            title="Inspect Campaign Live DAG Drawer"
-            data-testid="topbar-dag-btn"
-          >
-            <Network size={12} />
-            <span className="topbar-status-label">Inspect DAG</span>
-          </button>
-        </div>
+        {showDagButton && (
+          <div className="lg-glass-capsule">
+            <button
+              type="button"
+              className={`lg-switch-btn ${dagDrawerOpen ? 'active' : ''}`}
+              onClick={toggleDagDrawer}
+              title="Inspect Campaign Live DAG Drawer"
+              data-testid="topbar-dag-btn"
+            >
+              <Network size={12} />
+              <span className="topbar-status-label">Inspect DAG</span>
+            </button>
+          </div>
+        )}
       </div>
 
       <div className="topbar-right">

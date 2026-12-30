@@ -135,6 +135,10 @@ export function applyThemeClass(theme: ThemeMode): void {
   root.classList.remove('dark', 'light')
   root.classList.add(theme)
   root.style.colorScheme = theme
+  const orcaBridge = (
+    window as Window & { orca?: { setThemeChrome?: (t: ThemeMode) => Promise<boolean> } }
+  ).orca
+  orcaBridge?.setThemeChrome?.(theme)?.catch?.(() => {})
 }
 
 function loadPersistedLayout(): PersistedLayoutV2 {

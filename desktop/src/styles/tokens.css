@@ -63,6 +63,8 @@
   --app-header-height: 38px;
   --topbar-height: 38px;
   --statusbar-height: 24px;
+  --win-caption-reserve: 138px;
+  --mac-traffic-reserve: 72px;
   --shell-card-inset: var(--space-2);
   --shell-card-radius: var(--radius-md);
   --pill-height: var(--control-h-sm);
@@ -145,7 +147,7 @@ html[data-window-maximized='true'] {
 .light {
   color-scheme: light;
 
-  --background: #f3f6fb;
+  --background: #eaf0f8;
   --editor-surface: #ffffff;
   --foreground: #0f172a;
   --card: #ffffff;
@@ -186,34 +188,35 @@ html[data-window-maximized='true'] {
 
   /* Duoasa Liquid Glass Material Tokens (.light) */
   --lg-shell-bg:
-    radial-gradient(960px 380px at 50% -10%, rgba(92, 148, 250, 0.19), transparent 64%),
-    radial-gradient(640px 280px at 88% 106%, rgba(82, 209, 235, 0.13), transparent 60%),
-    radial-gradient(680px 300px at 12% 106%, rgba(173, 143, 255, 0.1), transparent 62%),
-    #edf2f9;
+    radial-gradient(880px 320px at 50% -14%, rgba(92, 148, 250, 0.16), transparent 64%),
+    radial-gradient(560px 260px at 88% 108%, rgba(56, 189, 248, 0.1), transparent 60%),
+    radial-gradient(600px 260px at 12% 106%, rgba(167, 139, 250, 0.09), transparent 62%),
+    #eaf0f8;
   --lg-shell-bg-alert:
-    radial-gradient(960px 380px at 50% -10%, rgba(250, 190, 82, 0.2), transparent 64%),
-    #f3f0e8;
+    radial-gradient(880px 320px at 50% -14%, rgba(250, 190, 82, 0.16), transparent 64%),
+    #f1eee6;
   --lg-window-rim: inset 0 1px 0 rgba(255, 255, 255, 0.92);
-  --lg-inset-matte: rgba(255, 255, 255, 0.9);
-  --lg-inset-card: rgba(243, 246, 251, 0.84);
-  --lg-status-pill: rgba(255, 255, 255, 0.72);
+  --lg-text-shadow-glass: none;
+  --lg-inset-matte: rgba(255, 255, 255, 0.72);
+  --lg-inset-card: rgba(255, 255, 255, 0.5);
+  --lg-status-pill: rgba(255, 255, 255, 0.62);
   --lg-segment-track: rgba(15, 23, 42, 0.06);
-  --lg-input-field: rgba(255, 255, 255, 0.88);
-  --lg-hairline: rgba(15, 23, 42, 0.09);
-  --lg-hairline-strong: rgba(15, 23, 42, 0.16);
+  --lg-input-field: rgba(255, 255, 255, 0.8);
+  --lg-hairline: rgba(15, 23, 42, 0.075);
+  --lg-hairline-strong: rgba(15, 23, 42, 0.14);
   --lg-focus-ring: rgba(92, 148, 250, 0.65);
-  --lg-glass-ctrl-bg: linear-gradient(180deg, rgba(255, 255, 255, 0.86) 0%, rgba(241, 245, 249, 0.7) 100%);
-  --lg-glass-ctrl-hover: linear-gradient(180deg, rgba(255, 255, 255, 0.96) 0%, rgba(236, 242, 251, 0.85) 100%);
-  --lg-glass-ctrl-border: rgba(15, 23, 42, 0.12);
-  --lg-glass-ctrl-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.95), 0 2px 6px rgba(15, 23, 42, 0.08);
-  --lg-glass-overlay-bg: rgba(255, 255, 255, 0.86);
-  --lg-glass-overlay-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.95), 0 16px 38px rgba(15, 23, 42, 0.16);
+  --lg-glass-ctrl-bg: linear-gradient(180deg, rgba(255, 255, 255, 0.82) 0%, rgba(244, 248, 255, 0.62) 100%);
+  --lg-glass-ctrl-hover: linear-gradient(180deg, rgba(255, 255, 255, 0.94) 0%, rgba(238, 244, 255, 0.78) 100%);
+  --lg-glass-ctrl-border: rgba(255, 255, 255, 0.88);
+  --lg-glass-ctrl-shadow: inset 0 1px 0 #ffffff, 0 4px 14px rgba(15, 23, 42, 0.08);
+  --lg-glass-overlay-bg: rgba(248, 251, 255, 0.84);
+  --lg-glass-overlay-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.95), 0 16px 38px rgba(15, 23, 42, 0.14);
   --lg-cta-emerald: linear-gradient(180deg, rgba(41, 184, 107, 0.96) 0%, rgba(20, 142, 82, 0.98) 100%);
   --lg-cta-emerald-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.35), 0 4px 14px rgba(41, 184, 107, 0.25);
-  --lg-cta-indigo: linear-gradient(180deg, rgba(92, 148, 250, 0.95) 0%, rgba(56, 108, 224, 0.98) 100%);
-  --lg-cta-primary-bg: var(--lg-cta-indigo);
+  --lg-cta-indigo: linear-gradient(180deg, #2563eb 0%, #1d4ed8 100%);
+  --lg-cta-primary-bg: linear-gradient(180deg, #2563eb 0%, #1d4ed8 100%);
   --lg-cta-primary-fg: #ffffff;
-  --lg-cta-primary-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.35), 0 4px 14px rgba(56, 108, 224, 0.28);
+  --lg-cta-primary-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.32), 0 4px 14px rgba(29, 78, 216, 0.24);
   --lg-banner-amber-bg: rgba(250, 190, 82, 0.14);
   --lg-banner-amber-border: rgba(202, 138, 4, 0.36);
 
@@ -226,7 +229,7 @@ html[data-window-maximized='true'] {
   --split-divider: rgba(15, 23, 42, 0.1);
   --split-divider-hover: rgba(92, 148, 250, 0.65);
 
-  --chat-canvas: var(--card);
+  --chat-canvas: transparent;
   --chat-foreground: color-mix(in srgb, var(--foreground) 90%, var(--chat-canvas));
   --chat-foreground-strong: var(--foreground);
   --chat-foreground-faint: var(--muted-foreground);
@@ -309,7 +312,7 @@ html[data-window-maximized='true'] {
 .dark {
   color-scheme: dark;
 
-  --background: #0b0f16;
+  --background: #080c14;
   --editor-surface: #0e131c;
   --foreground: rgba(255, 255, 255, 0.96);
   --card: #111620;
@@ -350,34 +353,35 @@ html[data-window-maximized='true'] {
 
   /* Duoasa Liquid Glass Material Tokens (.dark) */
   --lg-shell-bg:
-    radial-gradient(960px 380px at 50% -12%, rgba(92, 148, 250, 0.19), transparent 65%),
-    radial-gradient(640px 280px at 85% 108%, rgba(82, 209, 235, 0.1), transparent 60%),
-    radial-gradient(700px 320px at 14% 104%, rgba(173, 143, 255, 0.12), transparent 62%),
-    #0b0f16;
+    radial-gradient(880px 320px at 50% -14%, rgba(92, 148, 250, 0.14), transparent 64%),
+    radial-gradient(560px 260px at 88% 108%, rgba(82, 209, 235, 0.06), transparent 60%),
+    radial-gradient(600px 260px at 12% 106%, rgba(173, 143, 255, 0.07), transparent 62%),
+    #080c14;
   --lg-shell-bg-alert:
-    radial-gradient(920px 360px at 50% -12%, rgba(250, 190, 82, 0.16), transparent 65%),
-    #0b0f16;
+    radial-gradient(880px 320px at 50% -14%, rgba(250, 190, 82, 0.14), transparent 64%),
+    #080c14;
   --lg-window-rim: inset 0 1px 0 rgba(255, 255, 255, 0.22);
-  --lg-inset-matte: rgba(14, 18, 26, 0.88);
+  --lg-text-shadow-glass: 0 0.5px 2px rgba(0, 0, 0, 0.32);
+  --lg-inset-matte: rgba(12, 16, 26, 0.66);
   --lg-inset-card: rgba(0, 0, 0, 0.24);
   --lg-status-pill: rgba(0, 0, 0, 0.24);
   --lg-segment-track: rgba(0, 0, 0, 0.28);
-  --lg-input-field: rgba(0, 0, 0, 0.36);
-  --lg-hairline: rgba(255, 255, 255, 0.075);
-  --lg-hairline-strong: rgba(255, 255, 255, 0.14);
+  --lg-input-field: rgba(0, 0, 0, 0.34);
+  --lg-hairline: rgba(255, 255, 255, 0.07);
+  --lg-hairline-strong: rgba(255, 255, 255, 0.13);
   --lg-focus-ring: rgba(255, 255, 255, 0.38);
-  --lg-glass-ctrl-bg: linear-gradient(180deg, rgba(255, 255, 255, 0.11) 0%, rgba(255, 255, 255, 0.035) 100%);
-  --lg-glass-ctrl-hover: linear-gradient(180deg, rgba(255, 255, 255, 0.17) 0%, rgba(255, 255, 255, 0.06) 100%);
-  --lg-glass-ctrl-border: rgba(255, 255, 255, 0.16);
-  --lg-glass-ctrl-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.24), 0 2px 8px rgba(0, 0, 0, 0.34);
-  --lg-glass-overlay-bg: rgba(16, 21, 30, 0.84);
-  --lg-glass-overlay-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.22), 0 18px 44px rgba(0, 0, 0, 0.56);
+  --lg-glass-ctrl-bg: linear-gradient(180deg, rgba(255, 255, 255, 0.1) 0%, rgba(255, 255, 255, 0.03) 100%);
+  --lg-glass-ctrl-hover: linear-gradient(180deg, rgba(255, 255, 255, 0.15) 0%, rgba(255, 255, 255, 0.05) 100%);
+  --lg-glass-ctrl-border: rgba(255, 255, 255, 0.15);
+  --lg-glass-ctrl-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.26), inset 0 -0.5px 0 rgba(255, 255, 255, 0.08), 0 4px 14px rgba(0, 0, 0, 0.26);
+  --lg-glass-overlay-bg: rgba(13, 18, 28, 0.78);
+  --lg-glass-overlay-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.22), 0 20px 52px rgba(0, 0, 0, 0.54);
   --lg-cta-emerald: linear-gradient(180deg, rgba(76, 219, 144, 0.9) 0%, rgba(24, 154, 98, 0.95) 100%);
   --lg-cta-emerald-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.42), 0 0 18px rgba(76, 219, 144, 0.24);
   --lg-cta-indigo: linear-gradient(180deg, rgba(92, 148, 250, 0.9) 0%, rgba(67, 86, 218, 0.94) 100%);
-  --lg-cta-primary-bg: linear-gradient(180deg, rgba(255, 255, 255, 0.96) 0%, rgba(232, 239, 252, 0.88) 100%);
+  --lg-cta-primary-bg: linear-gradient(180deg, rgba(255, 255, 255, 0.95) 0%, rgba(235, 241, 255, 0.87) 100%);
   --lg-cta-primary-fg: #0f0f0f;
-  --lg-cta-primary-shadow: inset 0 1px 0 rgba(255, 255, 255, 1), 0 4px 16px rgba(92, 148, 250, 0.22);
+  --lg-cta-primary-shadow: inset 0 1px 0 #ffffff, 0 4px 14px rgba(255, 255, 255, 0.14), 0 2px 6px rgba(0, 0, 0, 0.24);
   --lg-banner-amber-bg: rgba(250, 190, 82, 0.1);
   --lg-banner-amber-border: rgba(250, 190, 82, 0.34);
 
@@ -390,7 +394,7 @@ html[data-window-maximized='true'] {
   --split-divider: rgba(255, 255, 255, 0.08);
   --split-divider-hover: rgba(92, 148, 250, 0.65);
 
-  --chat-canvas: #0d121a;
+  --chat-canvas: transparent;
   --chat-foreground: rgba(255, 255, 255, 0.9);
   --chat-foreground-strong: rgba(255, 255, 255, 0.98);
   --chat-foreground-faint: rgba(255, 255, 255, 0.52);
@@ -431,7 +435,7 @@ html[data-window-maximized='true'] {
   --diff-del-gutter: rgba(255, 122, 117, 0.28);
   --diff-hunk-bg: rgba(255, 255, 255, 0.045);
 
-  --terminal-bg: #0b0f16;
+  --terminal-bg: #080c14;
   --terminal-fg: rgba(255, 255, 255, 0.92);
   --terminal-cursor: #5c94fa;
   --terminal-selection: rgba(92, 148, 250, 0.26);

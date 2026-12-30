@@ -19,4 +19,5 @@ contextBridge.exposeInMainWorld('orca', {
   openExternal: (url) => ipcRenderer.invoke('orca:openExternal', url),
   copyText: (text) => ipcRenderer.invoke('orca:copyText', text),
   readText: () => ipcRenderer.invoke('orca:readText'),
+  setThemeChrome: (theme) => ipcRenderer.invoke('orca:setThemeChrome', theme),
 })

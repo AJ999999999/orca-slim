@@ -638,8 +638,17 @@ button.secondary:disabled {
 .wb-topbar button,
 .wb-topbar input,
 .wb-topbar select,
-.wb-topbar .bridge-pill {
+.wb-topbar .bridge-pill,
+.wb-topbar .lg-glass-capsule {
   -webkit-app-region: no-drag;
+}
+
+html[data-titlebar-overlay='true'] .wb-topbar {
+  padding-right: calc(var(--win-caption-reserve) + var(--space-2));
+}
+
+html[data-platform='darwin'] .wb-topbar {
+  padding-left: var(--mac-traffic-reserve);
 }
 
 .topbar-left,
@@ -764,6 +773,12 @@ button.secondary:disabled {
   height: 6px;
   border-radius: var(--radius-pill);
   flex-shrink: 0;
+}
+
+.bridge-connected {
+  background: transparent;
+  border-color: transparent;
+  opacity: 0.72;
 }
 
 .bridge-connected .bridge-dot {

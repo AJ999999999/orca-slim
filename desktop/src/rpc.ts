@@ -599,7 +599,10 @@ declare global {
       openExternal: (url: string) => Promise<boolean>
       copyText: (text: string) => Promise<boolean>
       readText?: () => Promise<string>
-      onWindowState?: (cb: (state: { maximized: boolean }) => void) => () => void
+      onWindowState?: (
+        cb: (state: { maximized: boolean; platform?: string; titleBarOverlay?: boolean }) => void,
+      ) => () => void
+      setThemeChrome?: (theme: 'dark' | 'light') => Promise<boolean>
     }
   }
 }

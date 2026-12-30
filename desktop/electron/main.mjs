@@ -1,4 +1,4 @@
-import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, session, shell } from 'electron'
+import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, nativeTheme, session, shell } from 'electron'
 import { spawn } from 'node:child_process'
 import fs from 'node:fs'
 import net from 'node:net'
@@ -10,6 +10,7 @@ import { DaemonConnection } from './daemon-connection.mjs'
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const isWin = process.platform === 'win32'
 const isMac = process.platform === 'darwin'
+const isWindows11 = () => isWin && Number((os.release().split('.')[2]) || 0) >= 22000
 const backgroundLaunch = process.env.ORCA_BACKGROUND_LAUNCH === '1'
 const endpoint =
   process.env.ORCA_SLIM_RPC_ENDPOINT ||
@@ -175,11 +176,31 @@ function resolveAppIcon() {
 }
 
 function createWindow() {
+  const initialMode = nativeTheme.shouldUseDarkColors ? 'dark' : 'light'
   const win = new BrowserWindow({
     width: 1320,
     height: 860,
     show: !backgroundLaunch,
-    backgroundColor: '#0b0f16',
+    backgroundColor: initialMode === 'light' ? '#eaf0f8' : '#080c14',
+    autoHideMenuBar: isWin,
+    ...(isWin
+      ? {
+          titleBarStyle: 'hidden',
+          titleBarOverlay: {
+            color: '#00000000',
+            symbolColor: initialMode === 'light' ? '#0f172a' : '#e2e8f0',
+            height: 38,
+          },
+          ...(isWindows11() ? { backgroundMaterial: 'mica' } : {}),
+        }
+      : {}),
+    ...(isMac
+      ? {
+          titleBarStyle: 'hiddenInset',
+          trafficLightPosition: { x: 12, y: 12 },
+          vibrancy: 'under-window',
+        }
+      : {}),
     title: 'Orca Slim',
     icon: resolveAppIcon(),
     webPreferences: {
@@ -189,6 +210,7 @@ function createWindow() {
       sandbox: false,
     },
   })
+  if (isWin) win.setMenuBarVisibility(false)
   win.webContents.setWindowOpenHandler(({ url }) => {
     if (/^https?:\/\//i.test(url)) void shell.openExternal(url)
     return { action: 'deny' }
@@ -201,7 +223,11 @@ function createWindow() {
   win.webContents.on('will-attach-webview', (event) => event.preventDefault())
   const sendWindowState = () => {
     if (!win.isDestroyed()) {
-      win.webContents.send('orca:window-state', { maximized: win.isMaximized() })
+      win.webContents.send('orca:window-state', {
+        maximized: win.isMaximized(),
+        platform: process.platform,
+        titleBarOverlay: isWin,
+      })
     }
   }
   win.on('maximize', sendWindowState)
@@ -270,6 +296,28 @@ ipcMain.handle('orca:copyText', (event, text) => {
 ipcMain.handle('orca:readText', (event) => {
   assertTrustedSender(event)
   return clipboard.readText()
+})
+
+ipcMain.handle('orca:setThemeChrome', (event, theme) => {
+  assertTrustedSender(event)
+  const mode = theme === 'light' ? 'light' : 'dark'
+  nativeTheme.themeSource = mode
+  const win = BrowserWindow.fromWebContents(event.sender)
+  if (win && !win.isDestroyed()) {
+    try {
+      win.setBackgroundColor(mode === 'light' ? '#eaf0f8' : '#080c14')
+    } catch {}
+    if (isWin) {
+      try {
+        win.setTitleBarOverlay({
+          color: '#00000000',
+          symbolColor: mode === 'light' ? '#0f172a' : '#e2e8f0',
+          height: 38,
+        })
+      } catch {}
+    }
+  }
+  return true
 })
 
 app.whenReady().then(async () => {

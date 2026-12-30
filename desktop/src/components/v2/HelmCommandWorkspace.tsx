@@ -90,6 +90,9 @@ export function HelmCommandWorkspace() {
   const pickAndRegisterProject = useWorkspaceStore((s) => s.pickAndRegisterProject)
 
   const helmFocusNonce = useLayoutStore((s) => s.helmFocusNonce)
+  const activeWorkspace = useLayoutStore((s) => s.activeWorkspace)
+  const commandPaletteOpen = useLayoutStore((s) => s.commandPaletteOpen)
+  const settingsOpen = useLayoutStore((s) => s.settingsOpen)
   const openSettings = useLayoutStore((s) => s.openSettings)
   const setActiveWorkspace = useLayoutStore((s) => s.setActiveWorkspace)
 
@@ -101,7 +104,7 @@ export function HelmCommandWorkspace() {
   const [projectPickerOpen, setProjectPickerOpen] = useState(false)
   const [readOnlyMode, setReadOnlyMode] = useState(false)
   const [pinnedSkills, setPinnedSkills] = useState<string[]>([])
-  const [skillPickerOpen, setSkillPickerOpen] = useState(false)
+  const [optionsOpen, setOptionsOpen] = useState(false)
   const [availableSkills, setAvailableSkills] = useState<
     Array<{ id: string; name: string; description?: string }>
   >([
@@ -257,6 +260,17 @@ export function HelmCommandWorkspace() {
       window.setTimeout(() => textareaRef.current?.focus(), 60)
     }
   }, [helmFocusNonce])
+
+  useEffect(() => {
+    if (activeWorkspace !== 'helm' || commandPaletteOpen || settingsOpen) return
+    const timer = window.setTimeout(() => {
+      const ae = document.activeElement
+      if (!ae || ae === document.body || ae.closest('.hc-shell')) {
+        textareaRef.current?.focus()
+      }
+    }, 40)
+    return () => window.clearTimeout(timer)
+  }, [activeWorkspace, commandPaletteOpen, settingsOpen])
 
   useEffect(() => {
     setSlashIndex(0)
@@ -518,7 +532,7 @@ export function HelmCommandWorkspace() {
                       if (el) capsuleRefs.current.set(entry.key, el)
                       else capsuleRefs.current.delete(entry.key)
                     }}
-                    className={`hc-task-capsule lg-inset-card ${highlightedKey === entry.key ? 'tick-highlight' : ''}`}
+                    className={`hc-task-capsule lg-inset-card ${entry.kindTone === 'merged' || entry.kindTone === 'discarded' ? 'is-compact' : ''} ${highlightedKey === entry.key ? 'tick-highlight' : ''}`}
                   >
                     <div className="hc-capsule-top">
                       <div className="hc-capsule-meta">
@@ -591,7 +605,7 @@ export function HelmCommandWorkspace() {
                       <div className="hc-capsule-actions">
                         <button
                           type="button"
-                          className="fd-btn-indigo"
+                          className="hc-review-link"
                           onClick={() => openFlowCard(entry.card!.id)}
                         >
                           <Layers size={12} />
@@ -993,98 +1007,47 @@ export function HelmCommandWorkspace() {
 
                   {!effectiveAllScope && (
                     <>
-                      <button
-                        type="button"
-                        className={`hc-ro-toggle ${effectiveReadOnly ? 'active' : ''}`}
-                        aria-pressed={effectiveReadOnly}
-                        title="Read-Only mode — skips git worktree creation & emits a Briefing card (/ask)"
-                        onClick={() => setReadOnlyMode((v) => !v)}
-                        data-testid="helm-readonly-toggle"
-                      >
-                        <Eye size={11} />
-                        <span>Read-Only</span>
-                      </button>
+                      {effectiveReadOnly && (
+                        <span className="hc-override-chip" title="Read-Only mode active (skips worktree creation)">
+                          <Eye size={10} />
+                          <span>Read-Only</span>
+                          {readOnlyMode && (
+                            <button
+                              type="button"
+                              className="fd-attach-rm"
+                              aria-label="Disable Read-Only mode"
+                              onClick={() => setReadOnlyMode(false)}
+                            >
+                              <X size={10} />
+                            </button>
+                          )}
+                        </span>
+                      )}
+
+                      {dispatchMode === 'campaign_pilot' && (
+                        <span className="hc-override-chip" title="Campaign Pilot mode active">
+                          <span>Campaign</span>
+                          <button
+                            type="button"
+                            className="fd-attach-rm"
+                            aria-label="Switch back to Direct mode"
+                            onClick={() => setDispatchMode('direct')}
+                          >
+                            <X size={10} />
+                          </button>
+                        </span>
+                      )}
 
                       {routeMatch.isJiraIntake && (
                         <span className="fd-kind-pill fd-kind-briefing" title="JIRA intake: UntrustedExternal + issue-triage & sre-diagnostics">
                           {routeMatch.jiraKey ? `JIRA: ${routeMatch.jiraKey}` : 'JIRA INTAKE'}
                         </span>
                       )}
-
-                      <span className="hc-target-wrap">
-                        <button
-                          type="button"
-                          className={`hc-skill-chip ${pinnedSkills.length > 0 ? 'active' : ''}`}
-                          onClick={() => setSkillPickerOpen((v) => !v)}
-                          aria-haspopup="listbox"
-                          aria-expanded={skillPickerOpen}
-                          title="Pin up to 2 domain skills for this dispatch"
-                          data-testid="helm-skill-picker-btn"
-                        >
-                          <SlidersHorizontal size={11} />
-                          <span className="lg-tabular">Skills {pinnedSkills.length}/2</span>
-                        </button>
-                        <Popover
-                          open={skillPickerOpen}
-                          onClose={() => setSkillPickerOpen(false)}
-                          align="left"
-                          side="top"
-                          width={280}
-                        >
-                          <div className="switcher-section" role="listbox" aria-label="Pin task skills">
-                            <div className="switcher-label">Pin Skills (max 2)</div>
-                            {availableSkills.map((sk) => {
-                              const picked = pinnedSkills.includes(sk.id)
-                              return (
-                                <button
-                                  key={sk.id}
-                                  type="button"
-                                  role="option"
-                                  aria-selected={picked}
-                                  className={`switcher-row ${picked ? 'active' : ''}`}
-                                  onClick={() => togglePinnedSkill(sk.id)}
-                                >
-                                  <Check
-                                    size={11}
-                                    style={{ opacity: picked ? 1 : 0, color: 'var(--lg-accent-blue)' }}
-                                  />
-                                  <span style={{ display: 'flex', flexDirection: 'column', minWidth: 0 }}>
-                                    <span className="truncate">{sk.name}</span>
-                                    {sk.description && (
-                                      <span className="muted-xs truncate">{sk.description}</span>
-                                    )}
-                                  </span>
-                                </button>
-                              )
-                            })}
-                          </div>
-                        </Popover>
-                      </span>
                     </>
                   )}
                 </div>
 
                 <div className="hc-composer-right">
-                  <div className="fd-mode-group" role="tablist" aria-label="Dispatch mode">
-                    <button
-                      type="button"
-                      role="tab"
-                      aria-selected={dispatchMode === 'direct'}
-                      className={`fd-mode-btn ${dispatchMode === 'direct' ? 'active' : ''}`}
-                      onClick={() => setDispatchMode('direct')}
-                    >
-                      Direct
-                    </button>
-                    <button
-                      type="button"
-                      role="tab"
-                      aria-selected={dispatchMode === 'campaign_pilot'}
-                      className={`fd-mode-btn ${dispatchMode === 'campaign_pilot' ? 'active' : ''}`}
-                      onClick={() => setDispatchMode('campaign_pilot')}
-                    >
-                      Campaign
-                    </button>
-                  </div>
                   <div
                     className="fd-mode-group"
                     role="tablist"
@@ -1111,15 +1074,137 @@ export function HelmCommandWorkspace() {
                       </button>
                     ))}
                   </div>
-                  <button
-                    type="button"
-                    className="fd-tier-pill"
-                    onClick={() => openSettings('routing')}
-                    title="Open Model Routing settings"
-                  >
-                    <Sparkles size={11} />
-                    <span>{routeBadgeLabel}</span>
-                  </button>
+
+                  <span className="hc-target-wrap">
+                    <button
+                      type="button"
+                      className={`hc-options-trigger ${
+                        optionsOpen ||
+                        effectiveReadOnly ||
+                        dispatchMode === 'campaign_pilot' ||
+                        pinnedSkills.length > 0
+                          ? 'active'
+                          : ''
+                      }`}
+                      onClick={() => setOptionsOpen((v) => !v)}
+                      aria-haspopup="dialog"
+                      aria-expanded={optionsOpen}
+                      title="Dispatch mode, Read-Only, Skills & Model Routing"
+                      data-testid="helm-options-btn"
+                    >
+                      <SlidersHorizontal size={11} />
+                      <span>Options</span>
+                      {(effectiveReadOnly ||
+                        dispatchMode === 'campaign_pilot' ||
+                        pinnedSkills.length > 0) && <span className="hc-options-dot" aria-hidden="true" />}
+                    </button>
+
+                    <Popover
+                      open={optionsOpen}
+                      onClose={() => setOptionsOpen(false)}
+                      align="right"
+                      side="top"
+                      width={290}
+                    >
+                      <div className="switcher-section">
+                        <div className="switcher-label">Dispatch Mode</div>
+                        <div className="hc-options-row">
+                          <div className="fd-mode-group" role="tablist" aria-label="Dispatch mode" style={{ width: '100%' }}>
+                            <button
+                              type="button"
+                              role="tab"
+                              aria-selected={dispatchMode === 'direct'}
+                              className={`fd-mode-btn ${dispatchMode === 'direct' ? 'active' : ''}`}
+                              style={{ flex: 1 }}
+                              onClick={() => setDispatchMode('direct')}
+                            >
+                              Direct
+                            </button>
+                            <button
+                              type="button"
+                              role="tab"
+                              aria-selected={dispatchMode === 'campaign_pilot'}
+                              className={`fd-mode-btn ${dispatchMode === 'campaign_pilot' ? 'active' : ''}`}
+                              style={{ flex: 1 }}
+                              onClick={() => setDispatchMode('campaign_pilot')}
+                            >
+                              Campaign
+                            </button>
+                          </div>
+                        </div>
+                      </div>
+
+                      {!effectiveAllScope && (
+                        <>
+                          <div className="switcher-section">
+                            <div className="switcher-label">Scope</div>
+                            <div className="hc-options-row">
+                              <button
+                                type="button"
+                                className={`hc-options-toggle-btn ${effectiveReadOnly ? 'active' : ''}`}
+                                aria-pressed={effectiveReadOnly}
+                                title="Skips git worktree creation & emits a Briefing card (/ask)"
+                                onClick={() => setReadOnlyMode((v) => !v)}
+                                data-testid="helm-readonly-toggle"
+                              >
+                                <span className="row-tight">
+                                  <Eye size={11} />
+                                  <span>Read-Only (/ask)</span>
+                                </span>
+                                <span>{effectiveReadOnly ? 'On' : 'Off'}</span>
+                              </button>
+                            </div>
+                          </div>
+
+                          <div className="switcher-section" role="listbox" aria-label="Pin task skills">
+                            <div className="switcher-label">Pin Skills ({pinnedSkills.length}/2)</div>
+                            {availableSkills.map((sk) => {
+                              const picked = pinnedSkills.includes(sk.id)
+                              return (
+                                <button
+                                  key={sk.id}
+                                  type="button"
+                                  role="option"
+                                  aria-selected={picked}
+                                  className={`switcher-row ${picked ? 'active' : ''}`}
+                                  onClick={() => togglePinnedSkill(sk.id)}
+                                >
+                                  <Check
+                                    size={11}
+                                    style={{ opacity: picked ? 1 : 0, color: 'var(--lg-accent-blue)' }}
+                                  />
+                                  <span style={{ display: 'flex', flexDirection: 'column', minWidth: 0 }}>
+                                    <span className="truncate">{sk.name}</span>
+                                    {sk.description && (
+                                      <span className="muted-xs truncate">{sk.description}</span>
+                                    )}
+                                  </span>
+                                </button>
+                              )
+                            })}
+                          </div>
+                        </>
+                      )}
+
+                      <div className="switcher-footer">
+                        <button
+                          type="button"
+                          className="switcher-row"
+                          onClick={() => {
+                            setOptionsOpen(false)
+                            openSettings('routing')
+                          }}
+                        >
+                          <Sparkles size={12} className="muted-icon" />
+                          <span className="truncate">Model Routing</span>
+                          <span className="muted-xs mono" style={{ marginLeft: 'auto' }}>
+                            {routeBadgeLabel}
+                          </span>
+                        </button>
+                      </div>
+                    </Popover>
+                  </span>
+
                   <button
                     type="submit"
                     className="fd-send-btn"

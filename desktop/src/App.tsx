@@ -53,12 +53,22 @@ export function App() {
 
     const orcaBridge = (
       window as Window & {
-        orca?: { onWindowState?: (cb: (state: { maximized: boolean }) => void) => () => void }
+        orca?: {
+          onWindowState?: (
+            cb: (state: { maximized: boolean; platform?: string; titleBarOverlay?: boolean }) => void,
+          ) => () => void
+          setThemeChrome?: (t: 'dark' | 'light') => Promise<boolean>
+        }
       }
     ).orca
-    const stopWindowState = orcaBridge?.onWindowState?.(({ maximized }) => {
+    const stopWindowState = orcaBridge?.onWindowState?.(({ maximized, platform, titleBarOverlay }) => {
       document.documentElement.setAttribute('data-window-maximized', maximized ? 'true' : 'false')
+      if (platform) document.documentElement.setAttribute('data-platform', platform)
+      if (typeof titleBarOverlay === 'boolean') {
+        document.documentElement.setAttribute('data-titlebar-overlay', titleBarOverlay ? 'true' : 'false')
+      }
     })
+    orcaBridge?.setThemeChrome?.(useLayoutStore.getState().theme)?.catch?.(() => {})
 
     // Wave 1 (Critical Path): workspace & daemon health + lightweight push subscriptions
     void refresh()
