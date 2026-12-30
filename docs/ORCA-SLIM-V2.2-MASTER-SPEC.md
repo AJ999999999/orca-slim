@@ -1,9 +1,18 @@
 # Orca Slim v2 Master Specification: Minimal Flow Deck, Copilot CLI 1.0.129 & High-Density Liquid Glass UI
 
-> **Status:** Target Implementation Spec (**v2.2 — Audited & Gap-Filled**, supersedes v2.1)
+> **Status:** **SHIPPED (v2.2+)** on branch `orca-slim-v2` (through `c177252`) — Phases 1–5, Wave A pruning, and Minimalist Win11 Mica Liquid Glass UI are live.
 > **Applies to:** `d:\Workspace\copilot` (Base Copilot v7) and `d:\Workspace\orca-slim` (Rust Daemon + Electron Desktop Shell)
 > **Target Runtime:** GitHub Copilot CLI `v1.0.129+` via `orca-acp` (`copilot --acp`), Windows 11 Desktop First (macOS/Linux parity)
-> **Design System Authority:** [`DESIGN.md`](../DESIGN.md) amended to [`Duoasa/Liquid-Glass-Design-Spec`](https://github.com/Duoasa/Liquid-Glass-Design-Spec) (High-Density Electron Adaptation)
+> **Design System Authority:** [`DESIGN.md`](../DESIGN.md) ([`Duoasa/Liquid-Glass-Design-Spec`](https://github.com/Duoasa/Liquid-Glass-Design-Spec) — Minimalist High-Density Electron Adaptation)
+
+> [!NOTE]
+> **Shipped v2.2+ Deltas (beyond the original spec below):**
+> - **3-Stage Spatial Shell:** Added **Helm Command** as a full driver-seat stage beside **Flow Deck** and **Focus Workbench** (`Ctrl+Tab` Stage Ribbon, adaptive AGY-style `HistoryTickRail`, clickable Running pills). Project switching and `+ Add Project` live exclusively in Helm (not top chrome).
+> - **6th Card Template & Verification:** Added **`briefing`** (for read-only `/ask` & `@ea` runs), **`Card | Full Report`** toggle, orthogonal **`Re-Verify` (`v2.cards.verify`)**, and template **`Reclassify` (`v2.cards.reclassify`)**.
+> - **Intake & Native `@bot` Routing:** Added **`/jira KEY`** (`UntrustedExternal` + `issue-triage`/`sre-diagnostics`), **`/all`** cross-project worktree audit (`v2.ops.worktree_audit`), and native **`@ea`/`@lead`/`@worker`** persona routing in Helm (`@ea` forces `read_only = true`).
+> - **Weekly Review & Dead-Code Pruning:** Added **`WeeklyReviewPanel`** (4-tier memory promotion: `STATE.md` → repo `AGENTS.md` → `SKILL.md` → Soul/Rule), retired the Multi-Bot War Room split-brain, merged `orca.db` into `orca-core.db` (`v2_runs`/`v2_notes`/`v2_cards`), removed `Sanguo`, `RewindCheckpointService`, `v2.first_mate.dispatch`, and `3-Way Tournament`, and pruned 11k+ lines of v1 dead code.
+> - **Minimalist Win11 Mica Liquid Glass:** Frameless `38px` `titleBarOverlay` + `backgroundMaterial: 'mica'`, calm translucent panes (`0.66` dark / `0.72` light), 1-Primary-CTA hierarchy, permanently visible `@bot` & `Easy | Med | Hard` in Helm with quiet `Options` popover, contextual `Inspect DAG` capsule, and **26/26** passing headless visual checks (`nestedGlass === 0`).
+> - See live reference docs: [README.md](../README.md) · [ARCHITECTURE.md](ARCHITECTURE.md) · [COPILOT-INTEGRATION.md](COPILOT-INTEGRATION.md) · [DUAL-MODE-COPILOT.md](DUAL-MODE-COPILOT.md) · [EXPERIENCE-COMPILER.md](EXPERIENCE-COMPILER.md).
 
 ---
 
