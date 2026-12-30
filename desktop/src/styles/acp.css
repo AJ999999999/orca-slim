@@ -7,7 +7,7 @@
   flex-direction: column;
   height: 100%;
   min-height: 0;
-  background: var(--chat-canvas);
+  background: transparent;
   color: var(--chat-foreground);
   font-family: var(--font-sans);
   font-size: var(--text-sm);
@@ -32,8 +32,8 @@
   justify-content: space-between;
   gap: var(--space-1-5);
   padding: var(--space-1-5) var(--space-2-5);
-  background: var(--tab-active-base);
-  border-bottom: 1px solid var(--border);
+  background: var(--lg-inset-card);
+  border-bottom: var(--lg-hairline-width) solid var(--lg-hairline);
   min-height: 36px;
 }
 
@@ -47,55 +47,60 @@
 .acp-select,
 .acp-input,
 .acp-textarea {
-  background: var(--background);
+  background: var(--lg-input-field);
   color: var(--foreground);
-  border: 1px solid var(--border);
+  border: var(--lg-hairline-width) solid var(--lg-hairline-strong);
   border-radius: var(--radius-md);
   font-family: var(--font-sans);
   font-size: var(--text-xs);
   padding: var(--space-1) var(--space-2);
   outline: none;
-  transition: border-color 120ms ease;
+  transition: border-color var(--motion-hover), box-shadow var(--motion-hover);
 }
 
 .acp-select {
   height: 24px;
-  padding: 0 var(--space-1-5);
+  padding: var(--space-0) var(--space-1-5);
 }
 
 .acp-select:hover:not(:disabled) {
-  border-color: var(--border-strong);
+  border-color: var(--lg-focus-ring);
 }
 
 .acp-select:focus-visible,
 .acp-input:focus-visible,
 .acp-textarea:focus-visible {
-  border-color: var(--chat-focus-ring);
-  box-shadow: 0 0 0 2px color-mix(in srgb, var(--chat-focus-ring) 25%, transparent);
+  border-color: var(--lg-focus-ring);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--lg-focus-ring) 25%, transparent);
 }
 
-/* ACP buttons (strict monochrome hierarchy) */
+/* ACP buttons (Duoasa Liquid Glass specular pill hierarchy) */
 .acp-btn {
   height: 26px;
   display: inline-flex;
   align-items: center;
   justify-content: center;
   gap: var(--space-1-5);
-  padding: 0 var(--space-2-5);
-  border-radius: var(--radius-md);
-  border: 1px solid var(--border);
-  background: var(--secondary);
-  color: var(--secondary-foreground);
+  padding: var(--space-0) var(--space-2-5);
+  border-radius: var(--radius-pill);
+  border: var(--lg-hairline-width) solid var(--lg-glass-ctrl-border);
+  background: var(--lg-glass-ctrl-bg);
+  box-shadow: var(--lg-glass-ctrl-shadow);
+  color: var(--foreground);
   font-size: var(--text-xs);
   font-weight: 500;
   cursor: pointer;
   white-space: nowrap;
-  transition: background 110ms ease, border-color 110ms ease, opacity 110ms ease;
+  transition: background var(--motion-hover), border-color var(--motion-hover), transform var(--motion-press), filter var(--motion-hover);
 }
 
 .acp-btn:hover:not(:disabled) {
-  background: color-mix(in srgb, var(--foreground) 8%, var(--secondary));
-  border-color: var(--border-strong);
+  background: var(--lg-glass-ctrl-hover);
+  border-color: var(--lg-hairline-strong);
+}
+
+.acp-btn:active:not(:disabled) {
+  transform: scale(0.985);
 }
 
 .acp-btn:disabled {
@@ -104,45 +109,50 @@
 }
 
 .acp-btn-primary {
-  background: var(--primary);
-  border-color: transparent;
-  color: var(--primary-foreground);
+  background: var(--lg-cta-primary-bg);
+  border-color: var(--lg-glass-ctrl-border);
+  box-shadow: var(--lg-cta-primary-shadow);
+  color: var(--lg-cta-primary-fg);
+  font-weight: 600;
 }
 
 .acp-btn-primary:hover:not(:disabled) {
-  opacity: 0.9;
-  background: var(--primary);
-  border-color: transparent;
+  filter: brightness(1.04);
+  background: var(--lg-cta-primary-bg);
 }
 
 .acp-btn-danger {
-  background: var(--red-soft);
-  border-color: color-mix(in srgb, var(--destructive) 35%, transparent);
+  background: color-mix(in srgb, var(--lg-accent-coral) 16%, transparent);
+  border-color: color-mix(in srgb, var(--lg-accent-coral) 38%, transparent);
+  box-shadow: none;
   color: var(--destructive);
 }
 
 .acp-btn-danger:hover:not(:disabled) {
-  background: color-mix(in srgb, var(--destructive) 18%, transparent);
+  background: color-mix(in srgb, var(--lg-accent-coral) 24%, transparent);
 }
 
 .acp-btn-success {
-  background: var(--status-success-bg);
-  border-color: var(--status-success-border);
+  background: color-mix(in srgb, var(--lg-accent-emerald) 16%, transparent);
+  border-color: color-mix(in srgb, var(--lg-accent-emerald) 38%, transparent);
+  box-shadow: none;
   color: var(--status-success);
 }
 
 .acp-btn-success:hover:not(:disabled) {
-  background: color-mix(in srgb, var(--status-success) 18%, transparent);
+  background: color-mix(in srgb, var(--lg-accent-emerald) 24%, transparent);
 }
 
 .acp-btn-ghost {
   background: transparent;
   border-color: transparent;
+  box-shadow: none;
   color: var(--muted-foreground);
 }
 
 .acp-btn-ghost:hover:not(:disabled) {
-  background: var(--pill-hover-bg);
+  background: var(--lg-status-pill);
+  border-color: var(--lg-hairline);
   color: var(--foreground);
 }
 
@@ -174,8 +184,8 @@
   align-items: center;
   gap: var(--space-1);
   padding: var(--space-1-5) var(--space-2-5);
-  background: var(--tab-active-base);
-  border-bottom: 1px solid var(--border);
+  background: var(--lg-inset-card);
+  border-bottom: var(--lg-hairline-width) solid var(--lg-hairline);
   overflow-x: auto;
 }
 
@@ -184,15 +194,15 @@
   display: inline-flex;
   align-items: center;
   gap: var(--space-1-5);
-  padding: 0 var(--space-2) 0 var(--space-2-5);
-  border-radius: var(--radius-md);
-  border: none;
+  padding: var(--space-0) var(--space-2) var(--space-0) var(--space-2-5);
+  border-radius: var(--radius-pill);
+  border: var(--lg-hairline-width) solid transparent;
   background: transparent;
   color: var(--muted-foreground);
   font-size: var(--text-xs);
   white-space: nowrap;
   cursor: pointer;
-  transition: background 100ms ease, color 100ms ease;
+  transition: background var(--motion-hover), border-color var(--motion-hover), color var(--motion-hover);
 }
 
 .acp-session-pill:hover {
@@ -201,7 +211,9 @@
 }
 
 .acp-session-pill.active {
-  background: var(--tab-active);
+  background: var(--lg-glass-ctrl-bg);
+  border-color: var(--lg-glass-ctrl-border);
+  box-shadow: var(--lg-glass-ctrl-shadow);
   color: var(--foreground);
   font-weight: 500;
 }
@@ -470,8 +482,8 @@
   max-width: 82%;
   padding: var(--space-2-5) var(--space-3);
   border-radius: var(--radius-xl);
-  background: var(--chat-user-surface);
-  border: 1px solid var(--chat-user-border);
+  background: var(--lg-inset-card);
+  border: var(--lg-hairline-width) solid var(--lg-hairline-strong);
   color: var(--chat-foreground-strong);
 }
 
@@ -741,9 +753,9 @@
 
 /* Tool Call Rows (quiet hairline card, recedes behind prose) */
 .acp-tool-card {
-  border: 1px solid var(--border);
+  border: var(--lg-hairline-width) solid var(--lg-hairline);
   border-radius: var(--radius-md);
-  background: var(--card);
+  background: var(--lg-inset-card);
   overflow: hidden;
 }
 
@@ -840,9 +852,9 @@
   display: flex;
   flex-direction: column;
   gap: var(--space-1);
-  border: var(--stroke-thin) solid var(--border);
+  border: var(--lg-hairline-width) solid var(--lg-hairline);
   border-radius: var(--radius-md);
-  background: color-mix(in srgb, var(--card) 72%, transparent);
+  background: var(--lg-inset-card);
   overflow: hidden;
 }
 
@@ -1080,9 +1092,9 @@
   margin: var(--space-0) auto;
   display: flex;
   flex-direction: column;
-  border: var(--stroke-thin) solid var(--border);
+  border: var(--lg-hairline-width) solid var(--lg-hairline);
   border-radius: var(--radius-lg);
-  background: var(--card);
+  background: var(--lg-inset-card);
   overflow: hidden;
 }
 
@@ -1274,7 +1286,7 @@
    ===================================================================== */
 .acp-composer-wrap {
   padding: var(--space-2) var(--space-0) var(--space-3);
-  background: var(--chat-canvas);
+  background: transparent;
 }
 
 .acp-composer-wrap.drag-active .acp-composer {
@@ -1297,10 +1309,11 @@
   flex-direction: column;
   gap: var(--space-1-5);
   padding: var(--space-2-5) var(--space-3) var(--space-2);
-  background: var(--chat-composer-surface);
-  border: 1px solid var(--chat-composer-border);
+  background: var(--lg-input-field);
+  border: var(--lg-hairline-width) solid var(--lg-hairline-strong);
   border-radius: var(--radius-xl);
-  transition: border-color 140ms ease, box-shadow 140ms ease;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06);
+  transition: border-color var(--motion-hover), box-shadow var(--motion-hover);
 }
 
 @container (max-width: 720px) {
@@ -1327,7 +1340,7 @@
 /* Engraved bronze corner brackets (回纹角饰) in Sanguo campaign mode */
 
 .acp-composer:focus-within {
-  border-color: var(--chat-focus-ring);
+  border-color: var(--lg-focus-ring);
 }
 
 
@@ -1379,7 +1392,7 @@
   position: fixed;
   inset: 0;
   z-index: var(--z-modal);
-  background: rgb(0 0 0 / 0.52);
+  background: rgba(4, 7, 14, 0.56);
   display: flex;
   align-items: center;
   justify-content: center;
@@ -1392,11 +1405,11 @@
   max-height: 86vh;
   display: flex;
   flex-direction: column;
-  background: var(--dialog-surface);
-  backdrop-filter: blur(14px);
-  border: 1px solid var(--floating-border);
-  border-radius: var(--radius-xl);
-  box-shadow: var(--shadow-floating);
+  background: var(--lg-glass-overlay-bg);
+  backdrop-filter: blur(22px) saturate(145%);
+  border: var(--lg-hairline-width) solid var(--lg-hairline-strong);
+  border-radius: var(--radius-2xl);
+  box-shadow: var(--lg-glass-overlay-shadow);
   overflow: hidden;
 }
 
@@ -1443,16 +1456,16 @@
 .acp-tabs {
   display: flex;
   gap: var(--space-1);
-  border-bottom: 1px solid var(--border);
-  padding: var(--space-2) var(--space-3);
-  background: var(--background);
+  border-bottom: var(--lg-hairline-width) solid var(--lg-hairline);
+  padding: var(--space-1-5) var(--space-3);
+  background: var(--lg-segment-track);
 }
 
 .acp-tab {
   height: var(--pill-height);
-  padding: 0 var(--space-2-5);
-  border: none;
-  border-radius: var(--radius-md);
+  padding: var(--space-0) var(--space-2-5);
+  border: var(--lg-hairline-width) solid transparent;
+  border-radius: var(--radius-pill);
   background: transparent;
   color: var(--muted-foreground);
   font-size: var(--text-xs);
@@ -1467,7 +1480,10 @@
 
 .acp-tab.active {
   color: var(--foreground);
-  background: var(--tab-active);
+  background: var(--lg-glass-ctrl-bg);
+  border-color: var(--lg-glass-ctrl-border);
+  box-shadow: var(--lg-glass-ctrl-shadow);
+  font-weight: 600;
 }
 
 .acp-field {
@@ -1528,8 +1544,8 @@
   flex-direction: column;
   gap: var(--space-2);
   padding: var(--space-3) var(--space-4);
-  border-bottom: var(--stroke-thin) solid var(--border);
-  background: var(--background);
+  border-bottom: var(--lg-hairline-width) solid var(--lg-hairline);
+  background: transparent;
 }
 
 .acp-sessions-search-wrap {
@@ -1537,13 +1553,13 @@
   align-items: center;
   gap: var(--space-2);
   padding: var(--space-1) var(--space-2-5);
-  border: var(--stroke-thin) solid var(--border);
+  border: var(--lg-hairline-width) solid var(--lg-hairline-strong);
   border-radius: var(--radius-md);
-  background: var(--card);
+  background: var(--lg-input-field);
 }
 
 .acp-sessions-search-wrap:focus-within {
-  border-color: var(--chat-focus-ring);
+  border-color: var(--lg-focus-ring);
 }
 
 .acp-sessions-search-input {
@@ -1599,9 +1615,9 @@
   justify-content: space-between;
   gap: var(--space-3);
   padding: var(--space-2-5) var(--space-3);
-  border: var(--stroke-thin) solid var(--border);
+  border: var(--lg-hairline-width) solid var(--lg-hairline);
   border-radius: var(--radius-lg);
-  background: var(--card);
+  background: var(--lg-inset-card);
 }
 
 .acp-session-catalog-row.current {
@@ -1694,8 +1710,8 @@
   max-height: 176px;
   overflow-y: auto;
   border-radius: var(--radius-md);
-  border: var(--stroke-thin) solid var(--border);
-  background: var(--secondary);
+  border: var(--lg-hairline-width) solid var(--lg-hairline);
+  background: var(--lg-inset-card);
   color: var(--foreground);
   font-family: var(--font-mono);
   font-size: var(--text-2xs);
@@ -1743,9 +1759,9 @@
   justify-content: space-between;
   gap: var(--space-2);
   padding: var(--space-1-5) var(--space-2-5);
-  border: var(--stroke-thin) solid var(--border);
+  border: var(--lg-hairline-width) solid var(--lg-hairline);
   border-radius: var(--radius-md);
-  background: var(--card);
+  background: var(--lg-inset-card);
 }
 
 .acp-pulse-main {

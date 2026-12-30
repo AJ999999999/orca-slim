@@ -128,18 +128,18 @@ body,
   }
 }
 
-/* Form controls (quiet hairline, monochrome ring) */
+/* Form controls (Duoasa input field + luminous focus ring) */
 input,
 select,
 textarea {
-  background: var(--background);
-  border: 1px solid var(--input);
+  background: var(--lg-input-field);
+  border: var(--lg-hairline-width) solid var(--lg-hairline-strong);
   color: var(--foreground);
   border-radius: var(--radius-md);
   padding: var(--space-1-5) var(--space-2);
   font-size: var(--text-sm);
   font-family: inherit;
-  transition: border-color 120ms ease, box-shadow 120ms ease;
+  transition: border-color var(--motion-hover), box-shadow var(--motion-hover);
 }
 
 select {
@@ -169,18 +169,18 @@ input:focus-visible,
 select:focus-visible,
 textarea:focus-visible {
   outline: none;
-  border-color: var(--ring);
-  box-shadow: 0 0 0 2px color-mix(in srgb, var(--ring) 25%, transparent);
+  border-color: var(--lg-focus-ring);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--lg-focus-ring) 28%, transparent);
 }
 
 input:focus,
 select:focus,
 textarea:focus {
   outline: none;
-  border-color: var(--ring);
+  border-color: var(--lg-focus-ring);
 }
 
-/* Buttons (Orca monochrome hierarchy: primary = single affirmative, secondary = sibling, ghost = chrome) */
+/* Buttons (Duoasa Liquid Glass specular pill hierarchy) */
 button {
   font-family: inherit;
   font-size: var(--text-xs);
@@ -188,7 +188,7 @@ button {
 }
 
 button:focus-visible {
-  outline: 2px solid var(--ring);
+  outline: 2px solid var(--lg-focus-ring);
   outline-offset: 1px;
 }
 
@@ -197,18 +197,23 @@ button.primary {
   align-items: center;
   justify-content: center;
   gap: var(--space-1-5);
-  background: var(--primary);
-  color: var(--primary-foreground);
-  border: 1px solid transparent;
-  border-radius: var(--radius-md);
+  background: var(--lg-cta-primary-bg);
+  color: var(--lg-cta-primary-fg);
+  border: var(--lg-hairline-width) solid var(--lg-glass-ctrl-border);
+  border-radius: var(--radius-pill);
+  box-shadow: var(--lg-cta-primary-shadow);
   padding: var(--space-1-5) var(--space-3);
   cursor: pointer;
-  font-weight: 500;
-  transition: opacity 120ms ease, background 120ms ease;
+  font-weight: 600;
+  transition: transform var(--motion-hover), filter var(--motion-hover);
 }
 
 button.primary:hover:not(:disabled) {
-  opacity: 0.9;
+  filter: brightness(1.04);
+}
+
+button.primary:active:not(:disabled) {
+  transform: scale(0.985);
 }
 
 button.primary:disabled {
@@ -221,19 +226,24 @@ button.secondary {
   align-items: center;
   justify-content: center;
   gap: var(--space-1-5);
-  background: var(--secondary);
-  color: var(--secondary-foreground);
-  border: 1px solid var(--border);
-  border-radius: var(--radius-md);
+  background: var(--lg-glass-ctrl-bg);
+  color: var(--foreground);
+  border: var(--lg-hairline-width) solid var(--lg-glass-ctrl-border);
+  border-radius: var(--radius-pill);
+  box-shadow: var(--lg-glass-ctrl-shadow);
   padding: var(--space-1-5) var(--space-2-5);
   cursor: pointer;
   font-weight: 500;
-  transition: background 120ms ease, border-color 120ms ease;
+  transition: background var(--motion-hover), border-color var(--motion-hover), transform var(--motion-press);
 }
 
 button.secondary:hover:not(:disabled) {
-  background: color-mix(in srgb, var(--foreground) 8%, var(--secondary));
-  border-color: var(--border-strong);
+  background: var(--lg-glass-ctrl-hover);
+  border-color: var(--lg-hairline-strong);
+}
+
+button.secondary:active:not(:disabled) {
+  transform: scale(0.985);
 }
 
 button.secondary:disabled {
@@ -247,28 +257,36 @@ button.secondary:disabled {
   justify-content: center;
   width: 24px;
   height: 24px;
+  border-radius: var(--radius-pill);
+  border: var(--lg-hairline-width) solid transparent;
   background: transparent;
-  border: 1px solid transparent;
   color: var(--muted-foreground);
-  border-radius: var(--radius-md);
-  padding: 0;
   cursor: pointer;
+  padding: var(--space-0);
   flex-shrink: 0;
-  transition: background 100ms ease, color 100ms ease;
+  transition: background var(--motion-hover), border-color var(--motion-hover), color var(--motion-hover), transform var(--motion-press);
 }
 
 .icon-btn:hover:not(:disabled) {
-  background: var(--pill-hover-bg);
+  background: var(--lg-glass-ctrl-bg);
+  border-color: var(--lg-hairline-strong);
   color: var(--foreground);
 }
 
+.icon-btn:active:not(:disabled) {
+  transform: scale(0.96);
+}
+
 .icon-btn.active {
-  background: color-mix(in srgb, var(--foreground) 11%, transparent);
+  background: var(--lg-glass-ctrl-bg);
+  border-color: var(--lg-glass-ctrl-border);
+  box-shadow: var(--lg-glass-ctrl-shadow);
   color: var(--foreground);
 }
 
 .icon-btn.danger:hover:not(:disabled) {
-  background: var(--red-soft);
+  background: color-mix(in srgb, var(--lg-accent-coral) 16%, transparent);
+  border-color: color-mix(in srgb, var(--lg-accent-coral) 38%, transparent);
   color: var(--destructive);
 }
 
@@ -300,41 +318,49 @@ button.secondary:disabled {
   padding: var(--space-3) var(--space-3);
 }
 
-/* Badges (neutral by default; color only for state & git) */
+/* Badges (Duoasa luminous micro-badges) */
 .badge {
   display: inline-flex;
   align-items: center;
   gap: var(--space-1);
   font-size: var(--text-3xs);
-  font-weight: 500;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
   padding: var(--space-0-5) var(--space-1-5);
   border-radius: var(--radius-pill);
+  border: var(--lg-hairline-width) solid var(--lg-hairline);
+  background: var(--lg-status-pill);
   line-height: 1.45;
   white-space: nowrap;
 }
 
 .badge-muted {
-  background: color-mix(in srgb, var(--foreground) 7%, transparent);
+  background: var(--lg-status-pill);
+  border-color: var(--lg-hairline);
   color: var(--muted-foreground);
 }
 
 .badge-accent {
-  background: color-mix(in srgb, var(--foreground) 10%, transparent);
-  color: var(--foreground);
+  background: color-mix(in srgb, var(--lg-accent-blue) 16%, transparent);
+  border-color: color-mix(in srgb, var(--lg-accent-blue) 36%, transparent);
+  color: var(--lg-accent-blue);
 }
 
 .badge-green {
-  background: var(--status-success-bg);
+  background: color-mix(in srgb, var(--lg-accent-emerald) 16%, transparent);
+  border-color: color-mix(in srgb, var(--lg-accent-emerald) 36%, transparent);
   color: var(--status-success);
 }
 
 .badge-amber {
-  background: var(--status-warning-bg);
+  background: color-mix(in srgb, var(--lg-accent-amber) 16%, transparent);
+  border-color: color-mix(in srgb, var(--lg-accent-amber) 36%, transparent);
   color: var(--status-warning-text);
 }
 
 .badge-red {
-  background: var(--red-soft);
+  background: color-mix(in srgb, var(--lg-accent-coral) 16%, transparent);
+  border-color: color-mix(in srgb, var(--lg-accent-coral) 36%, transparent);
   color: var(--destructive);
 }
 
@@ -455,17 +481,20 @@ button.secondary:disabled {
   height: 100vh;
   width: 100vw;
   overflow: hidden;
-  background: var(--shell-frame);
+  background: var(--lg-shell-bg);
+  box-shadow: var(--lg-window-rim);
+  border-radius: var(--radius-window);
 }
 
 .wb-error-bar {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  margin: 0 var(--shell-card-inset) var(--shell-card-inset);
+  margin: var(--space-0) var(--shell-card-inset) var(--shell-card-inset);
   padding: var(--space-1-5) var(--space-3);
-  background: var(--red-soft);
-  border: 1px solid color-mix(in srgb, var(--destructive) 32%, transparent);
+  background: color-mix(in srgb, var(--lg-accent-coral) 14%, var(--lg-inset-matte));
+  border: var(--lg-hairline-width) solid color-mix(in srgb, var(--lg-accent-coral) 38%, transparent);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.12);
   border-radius: var(--radius-md);
   color: var(--destructive);
   font-size: var(--text-xs);
@@ -475,7 +504,7 @@ button.secondary:disabled {
   flex: 1;
   min-height: 0;
   overflow: hidden;
-  background: var(--shell-frame);
+  background: transparent;
 }
 
 .wb-panel-group {
@@ -490,16 +519,16 @@ button.secondary:disabled {
   overflow: hidden;
 }
 
-/* Workspace card floats on --shell-frame with rounded hairline border */
+/* Workspace card floats on micro-aurora shell as single-layer matte inset */
 .wb-workspace-slot {
   height: 100%;
   width: 100%;
-  padding: 0 var(--shell-card-inset) var(--shell-card-inset) var(--shell-card-inset);
-  background: var(--shell-frame);
+  padding: var(--space-0) var(--shell-card-inset) var(--shell-card-inset) var(--shell-card-inset);
+  background: transparent;
 }
 
 .wb-workspace-slot.has-sidebar {
-  padding-left: 0;
+  padding-left: var(--space-0);
 }
 
 .wb-workspace-card {
@@ -509,11 +538,11 @@ button.secondary:disabled {
   display: flex;
   flex-direction: column;
   overflow: hidden;
-  background: var(--background);
-  border: 1px solid var(--sidebar-border);
-  border-radius: var(--shell-card-radius);
+  background: var(--lg-inset-matte);
+  border: var(--lg-hairline-width) solid var(--lg-hairline);
+  border-radius: var(--radius-lg);
+  backdrop-filter: none;
 }
-
 
 .wb-center-pane {
   height: 100%;
@@ -521,7 +550,7 @@ button.secondary:disabled {
   display: flex;
   flex-direction: column;
   overflow: hidden;
-  background: var(--chat-canvas);
+  background: transparent;
 }
 
 
@@ -715,18 +744,19 @@ button.secondary:disabled {
   margin: 0 var(--space-0-5);
 }
 
-/* Quiet daemon status chip */
+/* Quiet daemon status chip (Duoasa status pill) */
 .bridge-pill {
-  height: 22px;
+  height: 24px;
   display: inline-flex;
   align-items: center;
   gap: var(--space-1-5);
-  padding: 0 var(--space-2);
+  padding: var(--space-0) var(--space-2);
   border-radius: var(--radius-pill);
   font-size: var(--text-3xs);
+  font-variant-numeric: tabular-nums;
   color: var(--muted-foreground);
-  background: transparent;
-  border: 1px solid transparent;
+  background: var(--lg-status-pill);
+  border: var(--lg-hairline-width) solid var(--lg-hairline);
 }
 
 .bridge-dot {
@@ -757,12 +787,12 @@ button.secondary:disabled {
 }
 
 /* =====================================================================
-   Left Worktree Sidebar (sits directly on --shell-frame)
+   Left Worktree Sidebar (floats transparently over Duoasa micro-aurora)
    ===================================================================== */
 .wb-sidebar {
   position: relative;
   height: 100%;
-  background: var(--shell-frame);
+  background: transparent;
   color: var(--worktree-sidebar-foreground);
   display: flex;
   flex-direction: column;
@@ -770,9 +800,8 @@ button.secondary:disabled {
   padding: var(--space-1) var(--space-1-5) var(--space-2) var(--space-2);
 }
 
-
 .sidebar-section {
-  padding: var(--space-1-5) 0 var(--space-2);
+  padding: var(--space-1-5) var(--space-0) var(--space-2);
   display: flex;
   flex-direction: column;
   gap: var(--space-1);
@@ -781,7 +810,7 @@ button.secondary:disabled {
 }
 
 .sidebar-section + .sidebar-section {
-  border-top: 1px solid var(--worktree-sidebar-border);
+  border-top: var(--lg-hairline-width) solid var(--lg-hairline);
   padding-top: var(--space-2-5);
 }
 
@@ -844,19 +873,21 @@ button.secondary:disabled {
 .worktree-row {
   display: flex;
   align-items: center;
-  border-radius: var(--radius-md);
+  border-radius: var(--radius-xs);
   min-height: 28px;
-  border: 1px solid transparent;
-  transition: background 90ms ease;
+  border: var(--lg-hairline-width) solid transparent;
+  transition: background var(--motion-hover), border-color var(--motion-hover);
 }
 
 .worktree-row:hover {
-  background: var(--worktree-sidebar-accent);
+  background: var(--pill-hover-bg);
 }
 
 .worktree-row[data-current='true'],
 .worktree-row.active {
-  background: var(--worktree-sidebar-accent);
+  background: var(--lg-glass-ctrl-bg);
+  border-color: var(--lg-glass-ctrl-border);
+  box-shadow: var(--lg-glass-ctrl-shadow);
   color: var(--worktree-sidebar-accent-foreground);
   font-weight: 500;
 }
@@ -908,8 +939,9 @@ button.secondary:disabled {
   gap: var(--space-2);
   padding: var(--space-3) var(--space-2-5);
   margin-top: var(--space-1);
-  border-radius: var(--radius-lg);
-  border: 1px dashed var(--worktree-sidebar-section-divider);
+  border-radius: var(--radius-md);
+  background: var(--lg-inset-card);
+  border: var(--lg-hairline-width) dashed var(--lg-hairline-strong);
   color: var(--muted-foreground);
   font-size: var(--text-xs);
 }
@@ -919,29 +951,29 @@ button.secondary:disabled {
   flex-direction: column;
   gap: var(--space-1-5);
   padding: var(--space-2-5);
-  margin: var(--space-0-5) 0 var(--space-1);
-  background: var(--background);
-  border: 1px solid var(--border);
-  border-radius: var(--radius-lg);
+  margin: var(--space-0-5) var(--space-0) var(--space-1);
+  background: var(--lg-inset-card);
+  border: var(--lg-hairline-width) solid var(--lg-hairline-strong);
+  border-radius: var(--radius-md);
 }
 
 /* =====================================================================
-   Right Pane (inside workspace card, pill tab strip)
+   Right Pane (inside workspace card, Duoasa specular tab strip)
    ===================================================================== */
 .wb-right-pane {
   height: 100%;
   display: flex;
   flex-direction: column;
-  background: var(--background);
+  background: transparent;
   overflow: hidden;
 }
 
 .right-pane-header {
   height: 36px;
   flex-shrink: 0;
-  padding: 0 var(--space-2);
-  background: var(--tab-active-base);
-  border-bottom: 1px solid var(--sidebar-border);
+  padding: var(--space-0) var(--space-2);
+  background: var(--lg-inset-card);
+  border-bottom: var(--lg-hairline-width) solid var(--lg-hairline);
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -960,14 +992,14 @@ button.secondary:disabled {
   align-items: center;
   gap: var(--space-1-5);
   background: transparent;
-  border: none;
+  border: var(--lg-hairline-width) solid transparent;
   color: var(--muted-foreground);
-  padding: 0 var(--space-2-5);
-  border-radius: var(--radius-md);
+  padding: var(--space-0) var(--space-2-5);
+  border-radius: var(--radius-sm);
   cursor: pointer;
   font-size: var(--text-xs);
   font-weight: 500;
-  transition: background 100ms ease, color 100ms ease;
+  transition: background var(--motion-hover), border-color var(--motion-hover), color var(--motion-hover);
 }
 
 .pane-tab:hover {
@@ -977,7 +1009,9 @@ button.secondary:disabled {
 
 .pane-tab.active {
   color: var(--foreground);
-  background: var(--tab-active);
+  background: var(--lg-glass-ctrl-bg);
+  border-color: var(--lg-glass-ctrl-border);
+  box-shadow: var(--lg-glass-ctrl-shadow);
 }
 
 .right-pane-content {
@@ -995,16 +1029,16 @@ button.secondary:disabled {
   height: 100%;
   display: flex;
   flex-direction: column;
-  background: var(--terminal-bg);
+  background: var(--lg-inset-card);
   overflow: hidden;
 }
 
 .terminal-header {
   height: var(--pane-card-header-height);
   flex-shrink: 0;
-  padding: 0 var(--space-2);
-  background: var(--terminal-bg);
-  border-bottom: 1px solid var(--border-subtle);
+  padding: var(--space-0) var(--space-2);
+  background: var(--lg-inset-card);
+  border-bottom: var(--lg-hairline-width) solid var(--lg-hairline);
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -1035,9 +1069,9 @@ button.secondary:disabled {
   align-items: center;
   gap: var(--space-1-5);
   background: transparent;
-  border: none;
+  border: var(--lg-hairline-width) solid transparent;
   color: var(--muted-foreground);
-  padding: 0 var(--space-2);
+  padding: var(--space-0) var(--space-2);
   border-radius: var(--radius-sm);
   font-size: var(--text-2xs);
   cursor: pointer;
@@ -1049,7 +1083,9 @@ button.secondary:disabled {
 }
 
 .terminal-tab.active {
-  background: var(--tab-active);
+  background: var(--lg-glass-ctrl-bg);
+  border-color: var(--lg-glass-ctrl-border);
+  box-shadow: var(--lg-glass-ctrl-shadow);
   color: var(--foreground);
 }
 
@@ -1091,7 +1127,7 @@ button.secondary:disabled {
   display: flex;
   flex-direction: column;
   overflow: hidden;
-  background: var(--editor-surface);
+  background: transparent;
 }
 
 .diff-toolbar {
@@ -1100,8 +1136,8 @@ button.secondary:disabled {
   justify-content: space-between;
   gap: var(--space-2);
   padding: var(--space-1-5) var(--space-2);
-  border-bottom: 1px solid var(--border);
-  background: var(--background);
+  border-bottom: var(--lg-hairline-width) solid var(--lg-hairline);
+  background: var(--lg-inset-card);
 }
 
 .segmented-control {
@@ -1268,10 +1304,10 @@ button.secondary:disabled {
 }
 
 .diff-file-card {
-  border: 1px solid var(--border);
+  border: var(--lg-hairline-width) solid var(--lg-hairline);
   border-radius: var(--radius-md);
   overflow: hidden;
-  background: var(--editor-surface);
+  background: var(--lg-inset-card);
 }
 
 .diff-file-header {
@@ -1280,8 +1316,8 @@ button.secondary:disabled {
   justify-content: space-between;
   gap: var(--space-2);
   padding: var(--space-1-5) var(--space-2-5);
-  background: var(--background);
-  border-bottom: 1px solid var(--border);
+  background: var(--lg-inset-card);
+  border-bottom: var(--lg-hairline-width) solid var(--lg-hairline);
   font-size: var(--text-xs);
 }
 
@@ -1291,6 +1327,7 @@ button.secondary:disabled {
   flex-shrink: 0;
   font-family: var(--font-mono);
   font-size: var(--text-2xs);
+  font-variant-numeric: tabular-nums;
 }
 
 .stat-add {
@@ -1527,14 +1564,15 @@ button.secondary:disabled {
 }
 
 .pill-btn {
-  background: transparent;
-  border: 1px solid var(--border);
+  background: var(--lg-status-pill);
+  border: var(--lg-hairline-width) solid var(--lg-hairline);
   color: var(--muted-foreground);
   border-radius: var(--radius-pill);
   padding: var(--space-0-5) var(--space-2);
   font-size: var(--text-2xs);
   font-weight: 500;
   cursor: pointer;
+  transition: background var(--motion-hover), border-color var(--motion-hover), color var(--motion-hover);
 }
 
 .pill-btn:hover {
@@ -1543,8 +1581,9 @@ button.secondary:disabled {
 }
 
 .pill-btn.active {
-  background: var(--tab-active);
-  border-color: var(--border-strong);
+  background: var(--lg-glass-ctrl-bg);
+  border-color: var(--lg-glass-ctrl-border);
+  box-shadow: var(--lg-glass-ctrl-shadow);
   color: var(--foreground);
 }
 
@@ -1589,7 +1628,7 @@ button.secondary:disabled {
 .modal-backdrop {
   position: fixed;
   inset: 0;
-  background: rgb(0 0 0 / 0.52);
+  background: rgba(4, 7, 14, 0.56);
   display: flex;
   align-items: center;
   justify-content: center;
@@ -1606,11 +1645,11 @@ button.secondary:disabled {
 .palette-dialog {
   width: 100%;
   max-width: 560px;
-  background: var(--dialog-surface);
-  backdrop-filter: blur(14px);
-  border: 1px solid var(--floating-border);
-  border-radius: var(--radius-xl);
-  box-shadow: var(--shadow-floating);
+  background: var(--lg-glass-overlay-bg);
+  backdrop-filter: blur(22px) saturate(145%);
+  border: var(--lg-hairline-width) solid var(--lg-hairline-strong);
+  border-radius: var(--radius-2xl);
+  box-shadow: var(--lg-glass-overlay-shadow);
   overflow: hidden;
   display: flex;
   flex-direction: column;
@@ -1696,16 +1735,16 @@ button.secondary:disabled {
   font-size: var(--text-2xs);
 }
 
-/* Settings Modal (Orca .settings-view-shell density & sentence case) */
+/* Settings Modal (Duoasa Liquid Glass Overlay + recessed segment track) */
 .settings-dialog {
   width: 100%;
   max-width: 720px;
   max-height: 82vh;
-  background: var(--dialog-surface);
-  backdrop-filter: blur(14px);
-  border: 1px solid var(--floating-border);
-  border-radius: var(--radius-xl);
-  box-shadow: var(--shadow-floating);
+  background: var(--lg-glass-overlay-bg);
+  backdrop-filter: blur(22px) saturate(145%);
+  border: var(--lg-hairline-width) solid var(--lg-hairline-strong);
+  border-radius: var(--radius-2xl);
+  box-shadow: var(--lg-glass-overlay-shadow);
   display: flex;
   flex-direction: column;
   overflow: hidden;
@@ -1716,7 +1755,7 @@ button.secondary:disabled {
   align-items: center;
   justify-content: space-between;
   padding: var(--space-3) var(--space-4);
-  border-bottom: 1px solid var(--border);
+  border-bottom: var(--lg-hairline-width) solid var(--lg-hairline);
 }
 
 .modal-title {
@@ -1731,9 +1770,9 @@ button.secondary:disabled {
   flex-wrap: wrap;
   align-items: center;
   gap: var(--space-1);
-  padding: var(--space-2) var(--space-3);
-  border-bottom: 1px solid var(--border);
-  background: var(--background);
+  padding: var(--space-1-5) var(--space-3);
+  border-bottom: var(--lg-hairline-width) solid var(--lg-hairline);
+  background: var(--lg-segment-track);
 }
 
 .settings-tab-btn {
@@ -1742,13 +1781,14 @@ button.secondary:disabled {
   align-items: center;
   gap: var(--space-1-5);
   background: transparent;
-  border: none;
+  border: var(--lg-hairline-width) solid transparent;
   color: var(--muted-foreground);
-  padding: 0 var(--space-2-5);
-  border-radius: var(--radius-md);
+  padding: var(--space-0) var(--space-2-5);
+  border-radius: var(--radius-pill);
   font-size: var(--text-xs);
   font-weight: 500;
   cursor: pointer;
+  transition: background var(--motion-hover), border-color var(--motion-hover), color var(--motion-hover);
 }
 
 .settings-tab-btn:hover {
@@ -1758,7 +1798,10 @@ button.secondary:disabled {
 
 .settings-tab-btn.active {
   color: var(--foreground);
-  background: var(--tab-active);
+  background: var(--lg-glass-ctrl-bg);
+  border-color: var(--lg-glass-ctrl-border);
+  box-shadow: var(--lg-glass-ctrl-shadow);
+  font-weight: 600;
 }
 
 .settings-content {
@@ -1857,10 +1900,10 @@ button.secondary:disabled {
 }
 
 .hook-pre {
-  margin: 0;
+  margin: var(--space-0);
   padding: var(--space-2) var(--space-2-5);
-  background: var(--background);
-  border: 1px solid var(--border);
+  background: var(--lg-inset-card);
+  border: var(--lg-hairline-width) solid var(--lg-hairline);
   border-radius: var(--radius-md);
   max-height: 200px;
   overflow: auto;
@@ -1881,7 +1924,7 @@ button.secondary:disabled {
   display: flex;
   flex-direction: column;
   overflow: hidden;
-  background: var(--editor-surface);
+  background: transparent;
 }
 
 .editor-toolbar {
@@ -1891,9 +1934,9 @@ button.secondary:disabled {
   align-items: center;
   justify-content: space-between;
   gap: var(--space-2);
-  padding: 0 var(--space-2);
-  background: var(--background);
-  border-bottom: 1px solid var(--border);
+  padding: var(--space-0) var(--space-2);
+  background: var(--lg-inset-card);
+  border-bottom: var(--lg-hairline-width) solid var(--lg-hairline);
 }
 
 .editor-body {
@@ -1908,8 +1951,8 @@ button.secondary:disabled {
   flex-shrink: 0;
   overflow-y: auto;
   padding: var(--space-1-5) var(--space-1);
-  background: var(--background);
-  border-right: 1px solid var(--border);
+  background: var(--lg-inset-card);
+  border-right: var(--lg-hairline-width) solid var(--lg-hairline);
 }
 
 .editor-tree-row {
@@ -1962,8 +2005,8 @@ button.secondary:disabled {
   align-items: center;
   gap: var(--space-1);
   padding: var(--space-1) var(--space-1-5);
-  background: var(--tab-active-base);
-  border-bottom: 1px solid var(--border);
+  background: var(--lg-inset-card);
+  border-bottom: var(--lg-hairline-width) solid var(--lg-hairline);
   overflow-x: auto;
   flex-shrink: 0;
 }
@@ -1973,7 +2016,8 @@ button.secondary:disabled {
   display: inline-flex;
   align-items: center;
   gap: var(--space-1-5);
-  padding: 0 var(--space-1-5) 0 var(--space-2);
+  padding: var(--space-0) var(--space-1-5) var(--space-0) var(--space-2);
+  border: var(--lg-hairline-width) solid transparent;
   border-radius: var(--radius-sm);
   font-size: var(--text-2xs);
   color: var(--muted-foreground);
@@ -1987,7 +2031,9 @@ button.secondary:disabled {
 }
 
 .editor-tab.active {
-  background: var(--tab-active);
+  background: var(--lg-glass-ctrl-bg);
+  border-color: var(--lg-glass-ctrl-border);
+  box-shadow: var(--lg-glass-ctrl-shadow);
   color: var(--foreground);
   font-weight: 500;
 }
@@ -2088,8 +2134,8 @@ button.secondary:disabled {
   padding: var(--space-1-5) var(--space-3);
   font-size: var(--text-2xs);
   color: var(--muted-foreground);
-  background: var(--background);
-  border-bottom: 1px solid var(--border);
+  background: var(--lg-inset-card);
+  border-bottom: var(--lg-hairline-width) solid var(--lg-hairline);
 }
 
 /* Diff hunk actions, range anchor & Send N notes */
@@ -2274,9 +2320,9 @@ button.secondary:disabled {
   flex-direction: column;
   gap: var(--space-1-5);
   padding: var(--space-2) var(--space-2-5);
-  border: 1px solid var(--border);
+  border: var(--lg-hairline-width) solid var(--lg-hairline);
   border-radius: var(--radius-md);
-  background: var(--background);
+  background: var(--lg-inset-card);
 }
 
 .gov-card-body {

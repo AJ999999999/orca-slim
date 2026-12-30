@@ -56,10 +56,21 @@
 
 @media (prefers-reduced-transparency: reduce) {
   .lg-glass-capsule,
-  .lg-glass-overlay {
+  .lg-glass-overlay,
+  .palette-dialog,
+  .settings-dialog,
+  .acp-modal,
+  .harmony-popover {
     backdrop-filter: none;
     background: var(--lg-inset-matte);
   }
+}
+
+/* Defensive Zero Glass-on-Glass: flatten nested chrome/popovers inside frosted overlays */
+.lg-glass-overlay .lg-glass-capsule,
+.lg-glass-overlay .harmony-popover,
+.lg-glass-overlay .htr-popover {
+  backdrop-filter: none;
 }
 
 /* Topbar v2.2 */
@@ -984,8 +995,13 @@
     padding-inline: var(--space-2);
     gap: var(--space-1);
   }
-  .topbar-status-label {
+  .topbar-status-label,
+  .brand-mark-btn > span,
+  .topbar-right .lg-glass-capsule .lg-switch-btn > span:not(.topbar-dot-amber) {
     display: none;
+  }
+  .topbar-right .lg-glass-capsule .lg-switch-btn {
+    padding-inline: var(--space-1-5);
   }
   .fd-root {
     padding: var(--space-2);
@@ -3398,9 +3414,9 @@ button.fd-bg-worker-row.clickable:hover {
   flex-direction: column;
   gap: var(--space-2);
   padding: var(--space-2-5) var(--space-3);
-  border: var(--stroke-thin) solid var(--border);
+  border: var(--lg-hairline-width) solid var(--lg-hairline);
   border-radius: var(--radius-lg);
-  background: var(--background);
+  background: var(--lg-inset-card);
   min-width: 0;
 }
 
@@ -3546,8 +3562,8 @@ button.fd-bg-worker-row.clickable:hover {
 }
 
 .scorecard-card {
-  background: var(--card);
-  border: var(--stroke-thin) solid var(--border);
+  background: var(--lg-inset-card);
+  border: var(--lg-hairline-width) solid var(--lg-hairline);
   border-radius: var(--radius-md);
   padding: var(--space-2-5) var(--space-3);
   display: flex;

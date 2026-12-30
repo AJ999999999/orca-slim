@@ -158,36 +158,36 @@ export function Topbar() {
 
       <div className="topbar-right">
         {activeWorkspace === 'build' && (
-          <div className="pane-toggle-group" role="group" aria-label="Build split views">
+          <div className="lg-glass-capsule" role="group" aria-label="Build split views">
             <button
               type="button"
-              className={`topbar-toggle ${buildInspectorOpen && buildInspectorTab === 'diff' ? 'active' : ''}`}
+              className={`lg-switch-btn ${buildInspectorOpen && buildInspectorTab === 'diff' ? 'active' : ''}`}
               onMouseEnter={() => prefetchChunk('diff', loadDiffPanel)}
               onClick={() => toggleBuildInspector('diff')}
               title={`Toggle Diff Inspector (${modKey}${shiftKey}D)`}
             >
-              <GitCompare size={13} />
+              <GitCompare size={12} />
               <span>Diff</span>
               {dirtyCount > 0 && <span className="topbar-dot-amber" aria-hidden="true" />}
             </button>
             <button
               type="button"
-              className={`topbar-toggle ${buildInspectorOpen && buildInspectorTab === 'editor' ? 'active' : ''}`}
+              className={`lg-switch-btn ${buildInspectorOpen && buildInspectorTab === 'editor' ? 'active' : ''}`}
               onMouseEnter={() => prefetchChunk('editor', loadFileEditorPanel)}
               onClick={() => toggleBuildInspector('editor')}
               title={`Toggle File Editor (${modKey}${shiftKey}E)`}
             >
-              <FileCode2 size={13} />
+              <FileCode2 size={12} />
               <span>Editor</span>
             </button>
             <button
               type="button"
-              className={`topbar-toggle ${terminalDockOpen ? 'active' : ''}`}
+              className={`lg-switch-btn ${terminalDockOpen ? 'active' : ''}`}
               onMouseEnter={() => prefetchChunk('terminal', loadVisibleTerminalPanel)}
               onClick={toggleTerminalDock}
               title={`Toggle Terminal Dock (${modKey}\`)`}
             >
-              <TerminalSquare size={13} />
+              <TerminalSquare size={12} />
               <span>Terminal</span>
             </button>
           </div>

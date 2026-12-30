@@ -3,13 +3,13 @@
    Strictly derived from tokens.css (automatic Dark & Light parity)
    ===================================================================== */
 
-/* Main horizontal body row: Left Activity Rail + Workspace Body */
+/* Main horizontal body row: transparent so Duoasa micro-aurora shows through */
 .wb-main-row {
   flex: 1;
   min-height: 0;
   display: flex;
   overflow: hidden;
-  background: var(--shell-frame);
+  background: transparent;
 }
 
 .wb-workspace-layer {
@@ -75,34 +75,6 @@
   color: var(--foreground);
 }
 
-
-
-
-
-/* Sanguo Sidebar Bottom Line Art (auto-recedes when worktrees grow) */
-
-
-
-/* Sanguo Dual-Flank Chat Backdrop (clean center reading channel, framed margins) */
-
-
-
-
-
-@container (max-width: 760px) {
-}
-
-/* Sanguo War Campaign Emblems, War-Map Backdrop & Antique Bronze Framing */
-
-
-
-
-
-
-
-
-
-
 .wb-rail-btn.active::before {
   content: '';
   position: absolute;
@@ -153,12 +125,13 @@
   background: var(--destructive);
 }
 
-/* Layer 0: Quiet 24px Bottom Status Bar */
+/* Layer 0: Quiet 24px Bottom Status Bar (transparent over Duoasa aurora) */
 .wb-statusbar {
   height: 24px;
   flex-shrink: 0;
-  background: var(--shell-frame);
-  padding: 0 var(--space-2-5) 0 var(--space-12);
+  background: transparent;
+  border-top: var(--lg-hairline-width) solid var(--lg-hairline);
+  padding: var(--space-0) var(--space-3);
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -180,19 +153,21 @@
   display: inline-flex;
   align-items: center;
   gap: var(--space-1);
-  padding: 0 var(--space-1-5);
-  border-radius: var(--radius-sm);
-  border: none;
+  padding: var(--space-0) var(--space-1-5);
+  border-radius: var(--radius-pill);
+  border: var(--lg-hairline-width) solid transparent;
   background: transparent;
   color: var(--muted-foreground);
   font-size: var(--text-3xs);
+  font-variant-numeric: tabular-nums;
   cursor: pointer;
   white-space: nowrap;
-  transition: background 100ms ease, color 100ms ease;
+  transition: background var(--motion-hover), border-color var(--motion-hover), color var(--motion-hover);
 }
 
 .statusbar-item:hover {
-  background: var(--pill-hover-bg);
+  background: var(--lg-status-pill);
+  border-color: var(--lg-hairline);
   color: var(--foreground);
 }
 
@@ -321,14 +296,15 @@
   display: flex;
   align-items: center;
   gap: var(--space-2);
-  padding: 0 var(--space-2);
-  border-radius: var(--radius-sm);
-  border: none;
+  padding: var(--space-0) var(--space-2);
+  border-radius: var(--radius-xs);
+  border: var(--lg-hairline-width) solid transparent;
   background: transparent;
   color: var(--foreground);
   font-size: var(--text-xs);
   text-align: left;
   cursor: pointer;
+  transition: background var(--motion-hover), border-color var(--motion-hover);
 }
 
 .switcher-row:hover {
@@ -336,11 +312,12 @@
 }
 
 .switcher-row.active {
-  background: var(--tab-active);
+  background: var(--lg-glass-ctrl-bg);
+  border-color: var(--lg-hairline-strong);
   font-weight: 500;
 }
 
-/* Popover Primitive */
+/* Popover Primitive (Duoasa Liquid Glass Overlay; flattened inside frosted modals) */
 .popover-anchor {
   position: relative;
   display: inline-flex;
@@ -353,12 +330,18 @@
   min-width: 220px;
   max-height: 360px;
   overflow-y: auto;
-  background: var(--popover);
+  background: var(--lg-glass-overlay-bg);
+  backdrop-filter: blur(20px) saturate(145%);
   color: var(--popover-foreground);
-  border: 1px solid var(--floating-border);
-  border-radius: var(--radius-lg);
-  box-shadow: var(--shadow-floating);
-  padding: var(--space-1);
+  border: var(--lg-hairline-width) solid var(--lg-hairline-strong);
+  border-radius: var(--radius-xl);
+  box-shadow: var(--lg-glass-overlay-shadow);
+  padding: var(--space-1-5);
+}
+
+.lg-glass-overlay .harmony-popover {
+  backdrop-filter: none;
+  background: var(--lg-inset-matte);
 }
 
 .harmony-popover.side-bottom {
@@ -390,15 +373,15 @@
 
 /* Streamlined Single-Row ACP Session Strip */
 .acp-slim-header {
-  height: 34px;
+  height: 36px;
   flex-shrink: 0;
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: var(--space-2);
-  padding: 0 var(--space-2-5);
-  background: var(--tab-active-base);
-  border-bottom: 1px solid var(--border);
+  padding: var(--space-0) var(--space-2-5);
+  background: var(--lg-inset-card);
+  border-bottom: var(--lg-hairline-width) solid var(--lg-hairline);
 }
 
 .acp-sessions-scroll {
@@ -446,14 +429,16 @@
 
 .composer-pill-select {
   height: 22px;
-  padding: 0 var(--space-1-5);
+  padding: var(--space-0) var(--space-2);
   font-size: var(--text-2xs);
-  background: transparent;
-  border: 1px solid transparent;
-  border-radius: var(--radius-sm);
+  background: var(--lg-glass-ctrl-bg);
+  border: var(--lg-hairline-width) solid var(--lg-glass-ctrl-border);
+  border-radius: var(--radius-pill);
+  box-shadow: var(--lg-glass-ctrl-shadow);
   color: var(--muted-foreground);
   cursor: pointer;
   max-width: 165px;
+  transition: background var(--motion-hover), border-color var(--motion-hover), color var(--motion-hover);
 }
 
 .composer-pill-select option,
@@ -463,15 +448,15 @@
 }
 
 .composer-pill-select:hover:not(:disabled) {
-  background: var(--pill-hover-bg);
+  background: var(--lg-glass-ctrl-hover);
   color: var(--foreground);
-  border-color: var(--border);
+  border-color: var(--lg-hairline-strong);
 }
 
 .composer-pill-select:focus,
 .composer-pill-select:focus-visible {
   background-color: var(--popover);
-  border-color: var(--ring);
+  border-color: var(--lg-focus-ring);
   color: var(--foreground);
 }
 
@@ -497,20 +482,22 @@
   display: inline-flex;
   align-items: center;
   gap: var(--space-1-5);
-  padding: 0 var(--space-2);
+  padding: var(--space-0) var(--space-2);
   border-radius: var(--radius-pill);
-  border: 1px solid var(--border);
-  background: transparent;
+  border: var(--lg-hairline-width) solid var(--lg-glass-ctrl-border);
+  background: var(--lg-glass-ctrl-bg);
+  box-shadow: var(--lg-glass-ctrl-shadow);
   color: var(--muted-foreground);
   font-size: var(--text-2xs);
+  font-variant-numeric: tabular-nums;
   cursor: pointer;
-  transition: background 100ms ease, color 100ms ease, border-color 100ms ease;
+  transition: background var(--motion-hover), color var(--motion-hover), border-color var(--motion-hover);
 }
 
 .composer-context-trigger:hover {
-  background: var(--pill-hover-bg);
+  background: var(--lg-glass-ctrl-hover);
   color: var(--foreground);
-  border-color: var(--border-strong);
+  border-color: var(--lg-hairline-strong);
 }
 
 .composer-context-trigger.tone-warn {
@@ -573,27 +560,30 @@
 /* Sidebar Minimal Fleet Pulse Footer */
 .sidebar-fleet-pulse {
   padding-top: var(--space-1-5);
-  border-top: 1px solid var(--worktree-sidebar-border);
+  border-top: var(--lg-hairline-width) solid var(--lg-hairline);
 }
 
 .sidebar-pulse-btn {
   width: 100%;
-  height: 28px;
+  height: var(--control-h-sm);
   display: flex;
   align-items: center;
   gap: var(--space-1-5);
-  padding: 0 var(--space-2);
-  border: none;
-  border-radius: var(--radius-md);
-  background: transparent;
+  padding: var(--space-0) var(--space-2-5);
+  border: var(--lg-hairline-width) solid var(--lg-glass-ctrl-border);
+  border-radius: var(--radius-pill);
+  background: var(--lg-glass-ctrl-bg);
+  box-shadow: var(--lg-glass-ctrl-shadow);
   color: var(--worktree-sidebar-foreground);
   font-size: var(--text-xs);
   cursor: pointer;
   text-align: left;
+  transition: background var(--motion-hover), border-color var(--motion-hover);
 }
 
 .sidebar-pulse-btn:hover {
-  background: var(--worktree-sidebar-accent);
+  background: var(--lg-glass-ctrl-hover);
+  border-color: var(--lg-hairline-strong);
 }
 
 /* Full-Canvas Control Plane Workspaces (Triage, Fleet, Memory) */
