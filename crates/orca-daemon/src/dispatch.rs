@@ -655,6 +655,9 @@ async fn dispatch_inner(
     if method == "v2.cards.reclassify" {
         return handle_v2_cards_reclassify(state, &params).await;
     }
+    if method == "v2.ops.worktree_audit" {
+        return handle_v2_ops_worktree_audit(state, &params).await;
+    }
     if let Some(v2_res) = crate::v2_rpc::try_handle_v2_rpc(&state.v2, method, &params).await {
         return v2_res.map_err(internal);
     }
@@ -3918,12 +3921,39 @@ async fn handle_v2_helm_dispatch_live(
     state: &Arc<DaemonState>,
     params: &Value,
 ) -> Result<Value, (i32, String)> {
-    let prompt = params
+    let raw_prompt = params
         .get("prompt")
         .and_then(Value::as_str)
         .unwrap_or("")
         .trim()
         .to_string();
+    let (read_only, prompt) = if let Some(rest) = raw_prompt.strip_prefix("/ask ") {
+        (true, rest.trim().to_string())
+    } else if raw_prompt.eq_ignore_ascii_case("/ask") {
+        (true, String::new())
+    } else {
+        (
+            params
+                .get("read_only")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            raw_prompt,
+        )
+    };
+    let mut pinned_skills: Vec<String> = Vec::new();
+    if let Some(arr) = params.get("pinned_skills").and_then(Value::as_array) {
+        for item in arr {
+            if let Some(s) = item.as_str() {
+                let t = s.trim().to_ascii_lowercase();
+                if !t.is_empty() && !pinned_skills.contains(&t) {
+                    pinned_skills.push(t);
+                    if pinned_skills.len() >= crate::project_main_loop::MAX_DYNAMIC_SKILLS_PER_TURN {
+                        break;
+                    }
+                }
+            }
+        }
+    }
     let images = validate_prompt_images(params)?;
     if prompt.is_empty() && images.is_empty() {
         return Err((-32602, "prompt or image attachment is required".into()));
@@ -3964,9 +3994,10 @@ async fn handle_v2_helm_dispatch_live(
     let group_id = format!("grp-{}", &Uuid::new_v4().simple().to_string()[..8]);
     let repo_root = PathBuf::from(&project.root_path);
     let is_git = repo_root.join(".git").exists();
+    let should_isolate = is_git && !read_only;
 
     let (worktree, isolated_worktree, task_branch, base_branch, base_sha, shared_junctions) =
-        if is_git {
+        if should_isolate {
             use sha2::{Digest, Sha256};
             let base_branch = orca_workspace::git_ops::run_git(
                 &repo_root,
@@ -4339,6 +4370,8 @@ async fn handle_v2_helm_dispatch_live(
     let bg_base_sha = base_sha.clone();
     let bg_shared_junctions = shared_junctions.clone();
     let bg_use_project_main = use_project_main_session;
+    let bg_read_only = read_only;
+    let bg_pinned_skills = pinned_skills.clone();
 
     tokio::spawn(async move {
         let main_lock_handle = if bg_use_project_main {
@@ -4367,12 +4400,13 @@ async fn handle_v2_helm_dispatch_live(
         } else {
             vec![]
         };
-        let dynamic_skills = crate::project_main_loop::select_dynamic_task_skills(
+        let dynamic_skills = crate::project_main_loop::select_dynamic_task_skills_with_pins(
             Path::new(&bg_project.root_path),
             Path::new(&bg_worktree.path),
             &extra_skill_roots,
             &resolved_cfg.disabled_skills,
             &bg_prompt,
+            &bg_pinned_skills,
             crate::project_main_loop::MAX_DYNAMIC_SKILLS_PER_TURN,
             crate::project_main_loop::MAX_DYNAMIC_SKILL_TOTAL_BYTES,
         );
@@ -4389,6 +4423,8 @@ async fn handle_v2_helm_dispatch_live(
                 "text": bg_prompt,
                 "image_count": images.len(),
                 "loaded_skills": loaded_skill_ids,
+                "pinned_skills": bg_pinned_skills,
+                "read_only": bg_read_only,
                 "project_main_session": bg_use_project_main,
             }),
             None,
@@ -4396,7 +4432,9 @@ async fn handle_v2_helm_dispatch_live(
         let guard = crate::native_sync::begin_acp_turn(&bg_session_id, Some(bg_native_id));
         let wire_prompt = {
             let now = Utc::now().timestamp_millis();
-            let wt_directive = if bg_use_project_main && bg_isolated_worktree {
+            let wt_directive = if bg_read_only {
+                "\n\n[Read-Only Mode]\nDo NOT edit repository files or run mutating commands. Provide a thorough read-only analysis and end with a \"briefing\" orca-card capsule.".to_string()
+            } else if bg_use_project_main && bg_isolated_worktree {
                 format!(
                     "\n\n[Isolated Task Worktree]\nRun ID: {}\nWorktree path: {}\nBranch: {}\nPerform ALL edits, git commands, and verification inside this isolated worktree, NOT in {}.",
                     bg_run.id,
@@ -4645,6 +4683,8 @@ async fn handle_v2_helm_dispatch_live(
                 "journal_until_seq": turn_until_seq,
                 "journal_ranges": [[turn_since_seq, turn_until_seq]],
                 "loaded_skills": loaded_skill_ids,
+                "pinned_skills": bg_pinned_skills,
+                "read_only": bg_read_only,
                 "project_main_session": bg_use_project_main,
                 "flow_card": flow_card,
                 "replies": []
@@ -6439,24 +6479,279 @@ async fn handle_v2_cards_action_live(
                 }
             };
 
-            let updated_targets: Vec<orca_protocol::OutboxTargetRef> = targets
-                .into_iter()
-                .map(|mut t| {
-                    if !retry_failed_only || t.status.as_deref() == Some("failed") {
-                        t.status = Some("pending".into());
+            let updated_targets: Vec<orca_protocol::OutboxTargetRef>;
+            let mut exec_summary: Option<String> = None;
+            let mut exec_error: Option<String> = None;
+            let mut final_card_status: Option<String> = Some("approved".into());
+            let mut outbox_final_status: Option<(&'static str, String)> = None;
+
+            let is_worktree_prune = targets.iter().any(|t| t.target_type == "worktree_prune")
+                && payload
+                    .get("prune_candidates")
+                    .and_then(Value::as_array)
+                    .is_some();
+            let should_run_command = params
+                .get("run_command")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+                && !is_worktree_prune;
+
+            if is_worktree_prune {
+                let candidates: Vec<Value> = payload
+                    .get("prune_candidates")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                let mut ok_count = 0usize;
+                let mut fail_count = 0usize;
+                let mut notes: Vec<String> = Vec::new();
+                let mut next_targets = targets.clone();
+
+                for (idx, t) in next_targets.iter_mut().enumerate() {
+                    if retry_failed_only && t.status.as_deref() == Some("succeeded") {
+                        ok_count += 1;
+                        continue;
                     }
-                    t
-                })
-                .collect();
+                    let Some(cand) = candidates.get(idx) else {
+                        t.status = Some("failed".into());
+                        fail_count += 1;
+                        notes.push(format!("{}: missing candidate metadata", t.target_ref));
+                        continue;
+                    };
+                    let repo_root_str = cand.get("repo_root").and_then(Value::as_str).unwrap_or("");
+                    let wt_path_str = cand.get("worktree_path").and_then(Value::as_str).unwrap_or("");
+                    let branch_opt = cand.get("branch").and_then(Value::as_str).filter(|b| !b.trim().is_empty());
+                    let prunable_only = cand.get("prunable_only").and_then(Value::as_bool).unwrap_or(false);
+                    let repo_p = PathBuf::from(repo_root_str);
+                    let wt_p = PathBuf::from(wt_path_str);
+
+                    if prunable_only || !wt_p.exists() {
+                        match orca_workspace::git_ops::run_git(&repo_p, &["worktree", "prune"]) {
+                            Ok(_) => {
+                                t.status = Some("succeeded".into());
+                                ok_count += 1;
+                                notes.push(format!("Pruned stale admin entry {}", t.target_ref));
+                            }
+                            Err(e) => {
+                                t.status = Some("failed".into());
+                                fail_count += 1;
+                                notes.push(format!("{}: prune failed ({e})", t.target_ref));
+                            }
+                        }
+                        continue;
+                    }
+
+                    // Safety re-check right before deletion: refuse if worktree became dirty.
+                    let status_now = orca_workspace::git_ops::run_git(&wt_p, &["status", "--porcelain"])
+                        .unwrap_or_else(|_| "ERR".into());
+                    if !status_now.trim().is_empty() {
+                        t.status = Some("failed".into());
+                        fail_count += 1;
+                        notes.push(format!("{}: Refused — worktree is dirty", t.target_ref));
+                        continue;
+                    }
+
+                    match orca_workspace::git_ops::remove_worktree(&repo_p, &wt_p, false) {
+                        Ok(()) => {
+                            if let Some(br) = branch_opt {
+                                // Strictly lowercase `-d` so unmerged commits are never lost.
+                                let _ = orca_workspace::git_ops::run_git(&repo_p, &["branch", "-d", br]);
+                            }
+                            if let Ok(all_wts) = state.core_db.list_worktrees(None) {
+                                for mut rec in all_wts {
+                                    if rec.path.eq_ignore_ascii_case(wt_path_str) {
+                                        rec.archived_at = Some(now_ms);
+                                        let _ = state.core_db.upsert_worktree(&rec);
+                                    }
+                                }
+                            }
+                            t.status = Some("succeeded".into());
+                            ok_count += 1;
+                            notes.push(format!("Removed {}", t.target_ref));
+                        }
+                        Err(e) => {
+                            t.status = Some("failed".into());
+                            fail_count += 1;
+                            notes.push(format!("{}: remove failed ({e})", t.target_ref));
+                        }
+                    }
+                }
+
+                updated_targets = next_targets;
+                let summary_line = format!(
+                    "Pruned {ok_count}/{} worktree(s){}",
+                    ok_count + fail_count,
+                    if notes.is_empty() {
+                        String::new()
+                    } else {
+                        format!(": {}", notes.join("; "))
+                    }
+                );
+                let summary_line = truncate_utf8_bytes(&summary_line, 1800);
+                if fail_count > 0 {
+                    exec_error = Some(summary_line.clone());
+                    final_card_status = None;
+                    outbox_final_status = Some(("failed", summary_line));
+                } else {
+                    exec_summary = Some(summary_line.clone());
+                    outbox_final_status = Some(("executed", summary_line));
+                }
+            } else if should_run_command {
+                if let Some(cmd_str) = command.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    crate::flow_hydration::validate_outbox_payload_guardrails(
+                        Some(cmd_str),
+                        message_md.as_deref(),
+                    )
+                    .map_err(|msg| (-32003, msg))?;
+                    let cwd = wt_path_opt
+                        .clone()
+                        .filter(|p| p.is_dir())
+                        .or_else(|| repo_root_opt.clone().filter(|p| p.is_dir()))
+                        .unwrap_or_else(|| PathBuf::from("."));
+                    let mut proc_cmd = if cfg!(windows) {
+                        let mut c = tokio::process::Command::new("powershell");
+                        c.args(["-NoProfile", "-NonInteractive", "-Command", cmd_str]);
+                        #[cfg(windows)]
+                        c.creation_flags(0x0800_0000);
+                        c
+                    } else {
+                        let mut c = tokio::process::Command::new("sh");
+                        c.args(["-c", cmd_str]);
+                        c
+                    };
+                    proc_cmd.current_dir(&cwd);
+                    let cmd_res = tokio::time::timeout(
+                        std::time::Duration::from_secs(60),
+                        proc_cmd.output(),
+                    )
+                    .await;
+                    match cmd_res {
+                        Ok(Ok(output)) => {
+                            let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+                            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+                            let combined = if !stdout.is_empty() && !stderr.is_empty() {
+                                format!("{stdout}\n{stderr}")
+                            } else if !stdout.is_empty() {
+                                stdout
+                            } else {
+                                stderr
+                            };
+                            let receipt = truncate_utf8_bytes(
+                                if combined.is_empty() {
+                                    "Command completed with no output."
+                                } else {
+                                    &combined
+                                },
+                                2048,
+                            );
+                            if output.status.success() {
+                                updated_targets = targets
+                                    .into_iter()
+                                    .map(|mut t| {
+                                        if !retry_failed_only || t.status.as_deref() == Some("failed") {
+                                            t.status = Some("succeeded".into());
+                                        }
+                                        t
+                                    })
+                                    .collect();
+                                exec_summary = Some(receipt.clone());
+                                outbox_final_status = Some(("executed", receipt));
+                            } else {
+                                let code = output.status.code().unwrap_or(-1);
+                                let err_msg = format!("Exit code {code}: {receipt}");
+                                updated_targets = targets
+                                    .into_iter()
+                                    .map(|mut t| {
+                                        if !retry_failed_only || t.status.as_deref() == Some("failed") {
+                                            t.status = Some("failed".into());
+                                        }
+                                        t
+                                    })
+                                    .collect();
+                                exec_error = Some(err_msg.clone());
+                                final_card_status = None;
+                                outbox_final_status = Some(("failed", err_msg));
+                            }
+                        }
+                        Ok(Err(e)) => {
+                            let err_msg = format!("Failed to spawn command: {e}");
+                            updated_targets = targets
+                                .into_iter()
+                                .map(|mut t| {
+                                    t.status = Some("failed".into());
+                                    t
+                                })
+                                .collect();
+                            exec_error = Some(err_msg.clone());
+                            final_card_status = None;
+                            outbox_final_status = Some(("failed", err_msg));
+                        }
+                        Err(_) => {
+                            let err_msg = "Command timed out after 60s.".to_string();
+                            updated_targets = targets
+                                .into_iter()
+                                .map(|mut t| {
+                                    t.status = Some("failed".into());
+                                    t
+                                })
+                                .collect();
+                            exec_error = Some(err_msg.clone());
+                            final_card_status = None;
+                            outbox_final_status = Some(("failed", err_msg));
+                        }
+                    }
+                } else {
+                    updated_targets = targets
+                        .into_iter()
+                        .map(|mut t| {
+                            if !retry_failed_only || t.status.as_deref() == Some("failed") {
+                                t.status = Some("pending".into());
+                            }
+                            t
+                        })
+                        .collect();
+                }
+            } else {
+                updated_targets = targets
+                    .into_iter()
+                    .map(|mut t| {
+                        if !retry_failed_only || t.status.as_deref() == Some("failed") {
+                            t.status = Some("pending".into());
+                        }
+                        t
+                    })
+                    .collect();
+            }
+
+            let outbox_rec = if let Some((st_label, receipt)) = outbox_final_status {
+                let _ = state.core_db.mark_action_outbox_executed(
+                    &outbox_id,
+                    st_label,
+                    &receipt,
+                    now_ms,
+                );
+                state
+                    .core_db
+                    .get_action_outbox(&outbox_id)
+                    .ok()
+                    .flatten()
+                    .unwrap_or(outbox_rec)
+            } else {
+                outbox_rec
+            };
+
+            let res_status = if exec_error.is_some() { "error" } else { "approved" };
             if let Some(obj) = payload.as_object_mut() {
                 obj.insert(
                     "resolution".into(),
                     json!({
-                        "status": "approved",
+                        "status": res_status,
                         "action": "execute_outbox",
                         "at": now_rfc,
                         "payload_sha256": sha,
                         "outbox_id": outbox_id,
+                        "summary": exec_summary,
+                        "error": exec_error,
                     }),
                 );
                 if let Some(fc) = obj.get_mut("flow_card").and_then(Value::as_object_mut) {
@@ -6465,6 +6760,7 @@ async fn handle_v2_cards_action_live(
                         json!({
                             "action": "execute_outbox",
                             "payloadSha256": sha,
+                            "error": exec_error,
                             "resolvedAt": now_rfc,
                         }),
                     );
@@ -6481,7 +6777,7 @@ async fn handle_v2_cards_action_live(
                     &card.project_id,
                     &id,
                     None,
-                    Some("approved".into()),
+                    final_card_status,
                     Some(1),
                     None,
                     None,
@@ -6491,10 +6787,12 @@ async fn handle_v2_cards_action_live(
                 .map_err(internal)?;
             let updated = state.v2.store.get_card(&id).map_err(internal)?;
             Ok(json!({
-                "ok": true,
+                "ok": exec_error.is_none(),
                 "payload_sha256": sha,
                 "outbox": outbox_rec,
                 "card": updated,
+                "summary": exec_summary,
+                "error": exec_error,
             }))
         }
         "rerun_bench" => {
@@ -7370,6 +7668,383 @@ async fn handle_v2_cards_verify(
     }))
 }
 
+#[derive(Debug, Clone, serde::Serialize)]
+struct WorktreePruneCandidate {
+    project_id: String,
+    project_name: String,
+    repo_root: String,
+    worktree_path: String,
+    branch: Option<String>,
+    branch_or_leaf: String,
+    prunable_only: bool,
+}
+
+fn parse_porcelain_linked_worktrees(porcelain: &str) -> Vec<(String, Option<String>, bool)> {
+    let mut entries: Vec<(String, Option<String>, bool)> = Vec::new();
+    let mut cur_path: Option<String> = None;
+    let mut cur_branch: Option<String> = None;
+    let mut cur_prunable = false;
+
+    for raw in porcelain.lines().chain(std::iter::once("")) {
+        let line = raw.trim();
+        if line.is_empty() {
+            if let Some(p) = cur_path.take() {
+                entries.push((p, cur_branch.take(), cur_prunable));
+                cur_prunable = false;
+            }
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("worktree ") {
+            cur_path = Some(rest.trim().to_string());
+        } else if let Some(rest) = line.strip_prefix("branch ") {
+            let br = rest
+                .trim()
+                .strip_prefix("refs/heads/")
+                .unwrap_or(rest.trim())
+                .to_string();
+            cur_branch = Some(br);
+        } else if line.starts_with("prunable") {
+            cur_prunable = true;
+        }
+    }
+
+    // Always skip the first (primary/main) worktree entry.
+    if entries.len() > 1 {
+        entries.into_iter().skip(1).collect()
+    } else {
+        Vec::new()
+    }
+}
+
+async fn handle_v2_ops_worktree_audit(
+    state: &Arc<DaemonState>,
+    params: &Value,
+) -> Result<Value, (i32, String)> {
+    let filter_project_id = params
+        .get("project_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let all_projects = state.core_db.list_projects().map_err(internal)?;
+    let projects: Vec<ProjectRecord> = match filter_project_id {
+        Some(pid) => all_projects
+            .into_iter()
+            .filter(|p| p.id == pid || p.name.eq_ignore_ascii_case(pid))
+            .collect(),
+        None => all_projects,
+    };
+
+    let mut safe_candidates: Vec<WorktreePruneCandidate> = Vec::new();
+    let mut skipped_lines: Vec<String> = Vec::new();
+    let mut scanned_projects = 0usize;
+
+    for proj in &projects {
+        let repo_root = PathBuf::from(&proj.root_path);
+        if !repo_root.join(".git").exists() {
+            skipped_lines.push(format!("- **{}**: folder workspace (no git repo)", proj.name));
+            continue;
+        }
+        scanned_projects += 1;
+        let porcelain = match orca_workspace::git_ops::run_git(&repo_root, &["worktree", "list", "--porcelain"]) {
+            Ok(out) => out,
+            Err(e) => {
+                skipped_lines.push(format!("- **{}**: git worktree list failed ({e})", proj.name));
+                continue;
+            }
+        };
+        let linked = parse_porcelain_linked_worktrees(&porcelain);
+        if linked.is_empty() {
+            continue;
+        }
+        for (wt_path, branch_opt, prunable) in linked {
+            let wt_p = PathBuf::from(&wt_path);
+            let branch_or_leaf = branch_opt
+                .clone()
+                .unwrap_or_else(|| {
+                    wt_p.file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("worktree")
+                        .to_string()
+                });
+            if prunable || !wt_p.exists() {
+                safe_candidates.push(WorktreePruneCandidate {
+                    project_id: proj.id.clone(),
+                    project_name: proj.name.clone(),
+                    repo_root: proj.root_path.clone(),
+                    worktree_path: wt_path,
+                    branch: branch_opt,
+                    branch_or_leaf,
+                    prunable_only: true,
+                });
+                continue;
+            }
+            let status_out =
+                orca_workspace::git_ops::run_git(&wt_p, &["status", "--porcelain"]).unwrap_or_default();
+            if !status_out.trim().is_empty() {
+                skipped_lines.push(format!(
+                    "- **{}** `{}` — protected (dirty working tree)",
+                    proj.name, branch_or_leaf
+                ));
+                continue;
+            }
+            if let Some(ref br) = branch_opt {
+                let unmerged = orca_workspace::git_ops::run_git(
+                    &repo_root,
+                    &["rev-list", "--count", &format!("HEAD..{br}")],
+                )
+                .ok()
+                .and_then(|s| s.trim().parse::<usize>().ok())
+                .unwrap_or(1);
+                if unmerged > 0 {
+                    skipped_lines.push(format!(
+                        "- **{}** `{}` — protected ({unmerged} unmerged commit(s))",
+                        proj.name, branch_or_leaf
+                    ));
+                    continue;
+                }
+            }
+            safe_candidates.push(WorktreePruneCandidate {
+                project_id: proj.id.clone(),
+                project_name: proj.name.clone(),
+                repo_root: proj.root_path.clone(),
+                worktree_path: wt_path,
+                branch: branch_opt,
+                branch_or_leaf,
+                prunable_only: false,
+            });
+        }
+    }
+
+    let now_rfc = Utc::now().to_rfc3339();
+    let now_ms = Utc::now().timestamp_millis();
+    let card_id = format!("card-wt-audit-{}", &Uuid::new_v4().simple().to_string()[..8]);
+    let owner_proj = projects.first();
+    let owner_proj_id = owner_proj
+        .map(|p| p.id.clone())
+        .unwrap_or_else(|| "workspace".into());
+    let owner_proj_name = if filter_project_id.is_some() {
+        owner_proj
+            .map(|p| p.name.clone())
+            .unwrap_or_else(|| "All Projects".into())
+    } else {
+        "All Projects".into()
+    };
+
+    let mut report_parts = vec![format!(
+        "Scanned **{scanned_projects}** git project(s) across {} registered workspace(s).",
+        projects.len()
+    )];
+    if !safe_candidates.is_empty() {
+        report_parts.push(format!(
+            "\n### Safe to Prune ({})\n{}",
+            safe_candidates.len(),
+            safe_candidates
+                .iter()
+                .map(|c| format!(
+                    "- **{}** `{}` (`{}`){}",
+                    c.project_name,
+                    c.branch_or_leaf,
+                    c.worktree_path,
+                    if c.prunable_only { " — stale admin entry" } else { " — clean & merged" }
+                ))
+                .collect::<Vec<_>>()
+                .join("\n")
+        ));
+    }
+    if !skipped_lines.is_empty() {
+        report_parts.push(format!(
+            "\n### Protected / Skipped ({})\n{}",
+            skipped_lines.len(),
+            skipped_lines.join("\n")
+        ));
+    }
+    let full_report_md = report_parts.join("\n");
+
+    let (capsule, kind, severity, title, done_line, action_list, outbox_id_opt, payload_sha_opt) =
+        if !safe_candidates.is_empty() {
+            let targets: Vec<orca_protocol::OutboxTargetRef> = safe_candidates
+                .iter()
+                .map(|c| orca_protocol::OutboxTargetRef {
+                    target_type: "worktree_prune".into(),
+                    target_ref: format!("{}:{}", c.project_name, c.branch_or_leaf),
+                    status: Some("pending".into()),
+                })
+                .collect();
+            let preview_cmd = safe_candidates
+                .iter()
+                .map(|c| {
+                    if c.prunable_only {
+                        format!("git -C \"{}\" worktree prune", c.repo_root)
+                    } else {
+                        format!("git -C \"{}\" worktree remove \"{}\"", c.repo_root, c.worktree_path)
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            let sha = crate::flow_hydration::compute_outbox_payload_sha256(
+                &targets,
+                Some(&preview_cmd),
+                None,
+            );
+            let outbox_id = format!("outbox-{}", &sha[..16]);
+            let cap = orca_protocol::WorkerCardCapsule::OutboxAction {
+                targets,
+                command: Some(preview_cmd),
+                message_md: None,
+                likely_failure_point:
+                    "Worktree becomes dirty before approval (re-verified live prior to removal)."
+                        .into(),
+                rollback_cmd:
+                    "Branches are merged into HEAD; recreate via git worktree add if needed."
+                        .into(),
+                edited_by_human: false,
+            };
+            (
+                cap,
+                "outbox_action",
+                "yellow",
+                format!("Prune {} merged worktree(s) across projects", safe_candidates.len()),
+                format!(
+                    "{} safe merged/stale worktree(s) found; {} protected.",
+                    safe_candidates.len(),
+                    skipped_lines.len()
+                ),
+                vec!["approve".into(), "reject".into()],
+                Some(outbox_id),
+                Some(sha),
+            )
+        } else {
+            let cap = orca_protocol::WorkerCardCapsule::Briefing {
+                headline: format!(
+                    "All {scanned_projects} git project(s) audited — 0 stale merged worktrees to prune."
+                ),
+                highlights: skipped_lines
+                    .iter()
+                    .take(6)
+                    .map(|l| l.trim_start_matches("- ").replace("**", ""))
+                    .collect(),
+                recommendation: None,
+                suggested_next: Vec::new(),
+            };
+            (
+                cap,
+                "briefing",
+                "green",
+                format!("Worktree audit clean ({scanned_projects} projects)"),
+                format!(
+                    "0 stale merged worktrees to prune; {} protected/skipped.",
+                    skipped_lines.len()
+                ),
+                vec!["approve".into()],
+                None,
+                None,
+            )
+        };
+
+    let flow_card = orca_protocol::FlowCard {
+        id: card_id.clone(),
+        task_key: format!("OPS-{}", &card_id[card_id.len().saturating_sub(4)..].to_ascii_uppercase()),
+        project_id: owner_proj_id.clone(),
+        project_name: owner_proj_name.clone(),
+        branch: None,
+        isolated_worktree: false,
+        kind: kind.into(),
+        priority: if safe_candidates.is_empty() { "normal" } else { "urgent" }.into(),
+        status: "needs_you".into(),
+        title: title.clone(),
+        subtitle: format!("Deterministic Worktree Audit · {scanned_projects} git repo(s)"),
+        created_at: now_ms,
+        session_id: None,
+        worktree_id: None,
+        capsule,
+        resolution: None,
+        put_aside: None,
+        obligations: vec![],
+        pinned_annotations: vec![],
+        thread: vec![],
+        hydrated: orca_protocol::FlowCardHydrated {
+            full_report_md: Some(full_report_md.clone()),
+            outbox_id: outbox_id_opt,
+            payload_sha256: payload_sha_opt,
+            ..orca_protocol::FlowCardHydrated::default()
+        },
+    };
+
+    let summary = crate::store::CardSummary {
+        mailbox_folder: "inbox".into(),
+        card_type: if safe_candidates.is_empty() { "review_verdict" } else { "guard_ask" }.into(),
+        severity: severity.into(),
+        header: crate::store::CardHeader {
+            title: title.clone(),
+            breadcrumb: format!("{owner_proj_name} > ops > worktree_audit"),
+            executor_model: "deterministic".into(),
+            reviewer_model: None,
+            difficulty: "easy".into(),
+        },
+        ten_second_box: crate::store::TenSecondBox {
+            done: done_line,
+            proof: format!("Scanned {scanned_projects} git repo(s) via git worktree list --porcelain."),
+            unproven: vec![],
+            silent_decisions: vec![],
+        },
+        gates: crate::store::CardGates {
+            kripke: "true".into(),
+            danger_flags: vec![],
+            unchecked_paths: vec![],
+            can_quick_approve: true,
+        },
+        compressed_milestones: vec![],
+        attachments: crate::store::CardAttachments {
+            review_html_path: None,
+            diff_ref: None,
+            tournament_gems: vec![],
+            second_opinion: None,
+        },
+        actions: action_list,
+    };
+
+    let card_row = crate::store::CardRow {
+        id: card_id.clone(),
+        campaign_id: None,
+        project_id: owner_proj_id,
+        run_id: None,
+        mailbox_folder: "inbox".into(),
+        card_type: summary.card_type.clone(),
+        severity: severity.into(),
+        title,
+        summary_json: serde_json::to_string(&summary).map_err(internal)?,
+        payload_json: json!({
+            "project_name": owner_proj_name,
+            "assistant_summary": full_report_md,
+            "archetype": if safe_candidates.is_empty() { "note" } else { "merge" },
+            "prune_candidates": safe_candidates,
+            "flow_card": flow_card,
+            "replies": []
+        })
+        .to_string(),
+        kripke: "true".into(),
+        danger_flags_json: "[]".into(),
+        action_hash: None,
+        is_read: 0,
+        is_flagged: 0,
+        remind_at: None,
+        status: "inbox".into(),
+        created_at: now_rfc.clone(),
+        updated_at: now_rfc,
+    };
+    state.v2.store.upsert_card(&card_row).map_err(internal)?;
+
+    Ok(json!({
+        "ok": true,
+        "card_id": card_id,
+        "card": card_row,
+        "safe_count": safe_candidates.len(),
+        "skipped_count": skipped_lines.len(),
+        "scanned_projects": scanned_projects,
+    }))
+}
+
 #[cfg(test)]
 mod card_verify_tests {
     use super::*;
@@ -7648,5 +8323,73 @@ mod v2_helm_worktree_tests {
         .await
         .unwrap();
         assert_eq!(pins["pinned_annotations"][0]["note"], "align header");
+    }
+
+    #[tokio::test]
+    async fn worktree_audit_and_execute_outbox_prunes_clean_merged_and_protects_dirty_worktree() {
+        let (dir, repo) = init_temp_git_repo();
+        let base_sha = run_git(&repo, &["rev-parse", "HEAD"]).unwrap();
+        let clean_wt = dir.path().join("wt-clean");
+        let dirty_wt = dir.path().join("wt-dirty");
+        add_worktree(&repo, &clean_wt, "helm/clean-merged", Some(&base_sha)).unwrap();
+        add_worktree(&repo, &dirty_wt, "helm/dirty-wip", Some(&base_sha)).unwrap();
+        std::fs::write(dirty_wt.join("wip.txt"), "uncommitted").unwrap();
+
+        let core_db = CoreDb::open(&dir.path().join("orca-core.db")).unwrap();
+        let index_db = IndexDb::open_in_memory().unwrap();
+        let v2 = Arc::new(
+            crate::v2_rpc::V2Runtime::init(dir.path(), dir.path(), &dir.path().join("ledger"))
+                .unwrap(),
+        );
+        let state = Arc::new(DaemonState {
+            endpoint: "test".into(),
+            core_db,
+            index_db,
+            pty_host: PtyHost::new(dir.path().join("sb")),
+            active_sessions: Mutex::new(HashMap::new()),
+            compaction: Mutex::new(IdleCompactionController::new(orca_acp::CompactionConfig::default())),
+            scheduler: Mutex::new(crate::scheduler_loop::SchedulerRuntime::new(
+                crate::scheduler_loop::SchedulerConfig::default(),
+            )),
+            event_bus: EventBus::new(),
+            mcp_host: SharedMcpHost::new(),
+            pending_prompts: Mutex::new(HashMap::new()),
+            brain_observers: Mutex::new(HashMap::new()),
+            watchers: WorktreeWatcherRegistry::new(),
+            self_writes: Arc::new(SelfWriteRegistry::new()),
+            ledger_dir: dir.path().join("ledger"),
+            hmac_secret: b"secret".to_vec(),
+            consult_semaphores: [Arc::new(Semaphore::new(2)), Arc::new(Semaphore::new(2))],
+            consult_counts: Mutex::new(HashMap::new()),
+            acp_pool: Arc::new(WarmAcpPool::default()),
+            suspended_sessions: Arc::new(SuspendedSessionRegistry::default()),
+            v2,
+            shutdown: Arc::new(Notify::new()),
+        });
+        state
+            .core_db
+            .upsert_project(&ProjectRecord {
+                id: "proj-demo".into(),
+                name: "demo-repo".into(),
+                root_path: repo.to_string_lossy().into_owned(),
+                config: ProjectConfig::default(),
+                updated_at: Utc::now().timestamp_millis(),
+            })
+            .unwrap();
+
+        let audit = handle_v2_ops_worktree_audit(&state, &json!({})).await.unwrap();
+        assert_eq!(audit["safe_count"], 1);
+        assert_eq!(audit["skipped_count"], 1);
+        let card_id = audit["card_id"].as_str().unwrap().to_string();
+
+        let exec = handle_v2_cards_action_live(
+            &state,
+            &json!({ "id": card_id, "action": "execute_outbox" }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(exec["ok"], json!(true));
+        assert!(!clean_wt.exists(), "clean merged worktree should be removed");
+        assert!(dirty_wt.exists(), "dirty worktree must remain untouched");
     }
 }

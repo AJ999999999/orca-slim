@@ -314,6 +314,22 @@ pub struct IndexDb {
     cursors: Mutex<(VecDeque<String>, HashMap<String, CursorSnapshot>)>,
 }
 
+fn sanitize_fts5_query(raw: &str) -> String {
+    raw.split(|c: char| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                '/' | '\\' | ':' | '?' | '*' | '(' | ')' | '[' | ']' | '{' | '}' | ',' | ';' | '.'
+            )
+    })
+    .map(str::trim)
+    .filter(|t| !t.is_empty())
+    .filter(|t| !t.chars().all(|c| !c.is_alphanumeric() && c != '_'))
+    .map(|t| format!("\"{}\"", t.replace('"', "\"\"")))
+    .collect::<Vec<_>>()
+    .join(" ")
+}
+
 impl IndexDb {
     pub fn open(path: impl AsRef<Path>) -> StorageResult<Self> {
         if let Some(parent) = path.as_ref().parent() {
@@ -716,14 +732,12 @@ impl IndexDb {
         Ok(id)
     }
 
-    pub fn search_vault(
-        &self,
+    fn run_vault_fts_query(
+        conn: &Connection,
         query: &str,
         project_id: Option<&str>,
-        limit: usize,
+        lim: i64,
     ) -> StorageResult<Vec<VaultHit>> {
-        let conn = self.conn.lock().expect("index db lock poisoned");
-        let lim = limit.clamp(1, 200) as i64;
         let mut hits = Vec::new();
         match project_id {
             Some(pid) => {
@@ -776,6 +790,36 @@ impl IndexDb {
             }
         }
         Ok(hits)
+    }
+
+    pub fn search_vault(
+        &self,
+        query: &str,
+        project_id: Option<&str>,
+        limit: usize,
+    ) -> StorageResult<Vec<VaultHit>> {
+        let trimmed = query.trim();
+        if trimmed.is_empty() {
+            return Ok(Vec::new());
+        }
+        let conn = self.conn.lock().expect("index db lock poisoned");
+        let lim = limit.clamp(1, 200) as i64;
+        let has_unsafe_punct = trimmed.chars().any(|c| {
+            matches!(
+                c,
+                '-' | '/' | '\\' | ':' | '?' | '*' | '(' | ')' | '[' | ']' | '{' | '}' | ',' | ';' | '.'
+            )
+        });
+        if !has_unsafe_punct {
+            if let Ok(hits) = Self::run_vault_fts_query(&conn, trimmed, project_id, lim) {
+                return Ok(hits);
+            }
+        }
+        let safe = sanitize_fts5_query(trimmed);
+        if safe.is_empty() {
+            return Ok(Vec::new());
+        }
+        Self::run_vault_fts_query(&conn, &safe, project_id, lim)
     }
 
     /// Paginated search backed by bounded server-side snapshot cursors:
@@ -1143,6 +1187,33 @@ mod tests {
         let scoped = db.search_vault("junction", Some("proj-a"), 10).unwrap();
         assert_eq!(scoped.len(), 1);
         assert_eq!(scoped[0].project_id, "proj-a");
+    }
+
+    #[test]
+    fn fts5_search_handles_hyphens_paths_and_jira_keys_without_syntax_errors() {
+        let db = IndexDb::open_in_memory().unwrap();
+        db.index_message(
+            "s1",
+            "proj-a",
+            "wt1",
+            "copilot",
+            "assistant",
+            "Investigated JIRA-1420 inside orca-slim and sidekick/README.md",
+            100,
+        )
+        .unwrap();
+
+        let jira = db.search_vault("JIRA-1420", None, 10).unwrap();
+        assert_eq!(jira.len(), 1);
+
+        let slug = db.search_vault("orca-slim", None, 10).unwrap();
+        assert_eq!(slug.len(), 1);
+
+        let path_hit = db.search_vault("sidekick/README.md", None, 10).unwrap();
+        assert_eq!(path_hit.len(), 1);
+
+        let empty = db.search_vault("/// ::: ---", None, 10).unwrap();
+        assert!(empty.is_empty());
     }
 
     #[test]

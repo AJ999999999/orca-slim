@@ -17,6 +17,7 @@ import {
   v2DashboardGet,
   v2HelmDispatch,
   v2ModelsCatalog,
+  v2OpsWorktreeAudit,
   v2RunsList,
 } from '../rpc'
 import { useLayoutStore, type ReturnContext } from './layoutStore'
@@ -1164,9 +1165,12 @@ interface V2State {
           projectId?: string | null
           projectName?: string
           worktreeId?: string | null
+          readOnly?: boolean
+          pinnedSkills?: string[]
           images?: Array<{ data: string; mime_type: string }>
         },
   ) => Promise<V2RunRecord | V2CardRecord | null>
+  runWorktreeAudit: (projectId?: string) => Promise<string | null>
   openSessionInLiveChat: (
     projectId: string | null,
     worktreeId: string | null,
@@ -1298,6 +1302,107 @@ export const useV2Store = create<V2State>((set, get) => ({
 
   clearDispatchError: () => set({ dispatchError: null }),
 
+  runWorktreeAudit: async (projectId) => {
+    if (hasElectronBridge()) {
+      set({ dispatching: true, dispatchError: null })
+      try {
+        const res = await v2OpsWorktreeAudit(projectId ? { project_id: projectId } : {})
+        const mapped = res.card ? mapDaemonCard(res.card) : null
+        if (mapped) {
+          set((s) => ({
+            cards: [mapped, ...s.cards.filter((c) => c.id !== mapped.id)],
+            dispatching: false,
+            activeFlowCardId: mapped.id,
+          }))
+          useLayoutStore.getState().setActiveWorkspace('flow')
+          return mapped.id
+        }
+        await get().refreshFromDaemon()
+        set({ dispatching: false })
+        return res.card_id ?? null
+      } catch (err) {
+        set({
+          dispatching: false,
+          dispatchError: err instanceof Error ? err.message : String(err),
+        })
+        return null
+      }
+    }
+    const now = new Date().toISOString()
+    const id = `card-wt-audit-${Date.now()}`
+    const mockCard: V2CardRecord = {
+      id,
+      campaign_id: null,
+      project_id: projectId ?? 'all-projects',
+      project_name: 'All Projects',
+      run_id: null,
+      mailbox_folder: 'inbox',
+      card_type: 'review_verdict',
+      severity: 'green',
+      title: 'Worktree audit clean (preview)',
+      summary: {
+        mailbox_folder: 'inbox',
+        card_type: 'review_verdict',
+        severity: 'green',
+        header: {
+          title: 'Worktree audit clean (preview)',
+          breadcrumb: 'All Projects > ops > worktree_audit',
+          executor_model: 'deterministic',
+          reviewer_model: null,
+          difficulty: 'easy',
+        },
+        ten_second_box: {
+          done: '0 stale merged worktrees found in preview mode.',
+          proof: 'Connect daemon for live multi-project git scan.',
+          unproven: [],
+          silent_decisions: [],
+        },
+        gates: { kripke: 'true', danger_flags: [], unchecked_paths: [], can_quick_approve: true },
+        compressed_milestones: [],
+        attachments: { review_html_path: null, diff_ref: null, tournament_gems: [], second_opinion: null },
+        actions: ['approve'],
+      },
+      diff_preview: '',
+      archetype: 'note',
+      isolated_worktree: false,
+      flow_card: {
+        id,
+        taskKey: 'OPS-0001',
+        projectId: 'all-projects',
+        projectName: 'All Projects',
+        isolatedWorktree: false,
+        kind: 'briefing',
+        priority: 'normal',
+        status: 'needs_you',
+        title: 'Worktree audit clean (preview)',
+        subtitle: 'Deterministic Worktree Audit · preview',
+        createdAt: Date.now(),
+        capsule: {
+          kind: 'briefing',
+          headline: '0 stale merged worktrees to prune across registered workspaces.',
+        },
+        obligations: [],
+        pinnedAnnotations: [],
+        thread: [],
+        hydrated: {},
+      },
+      living_handoff: makeHandoff('ws:wt-audit', 'Worktree audit', [], [], [], 'Done', 1),
+      replies: [],
+      is_read: false,
+      is_flagged: false,
+      remind_at: null,
+      status: 'inbox',
+      created_at: now,
+      updated_at: now,
+    }
+    set((s) => ({
+      cards: [mockCard, ...s.cards],
+      activeFlowCardId: mockCard.id,
+    }))
+    useLayoutStore.getState().setActiveWorkspace('flow')
+    return mockCard.id
+  },
+
   dispatchHelm: async (rawPrompt, rawOpts) => {
     const prompt = rawPrompt.trim()
     const opts = typeof rawOpts === 'string' ? { projectId: rawOpts } : rawOpts
@@ -1316,6 +1421,9 @@ export const useV2Store = create<V2State>((set, get) => ({
           worktree_id: opts?.worktreeId ?? undefined,
           dispatch_mode: dispatchMode,
           difficulty: dispatchDifficulty,
+          read_only: opts?.readOnly || undefined,
+          pinned_skills:
+            opts?.pinnedSkills && opts.pinnedSkills.length > 0 ? opts.pinnedSkills : undefined,
           images: images.length > 0 ? images : undefined,
         })
         const mappedRun = mapDaemonRun(res.run) ?? {
@@ -1597,6 +1705,7 @@ export const useV2Store = create<V2State>((set, get) => ({
           edited_command: editedCommand,
           edited_message_md: editedMessageMd,
           edited_by_human: editedByHuman,
+          run_command: true,
         })
         const mapped = res.card ? mapDaemonCard(res.card as Record<string, unknown>) : null
         if (mapped) {

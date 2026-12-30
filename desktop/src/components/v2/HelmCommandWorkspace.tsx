@@ -4,15 +4,18 @@ import {
   Check,
   ChevronDown,
   Compass,
+  Eye,
   FolderGit2,
   FolderPlus,
   GitBranch,
   Layers,
   Paperclip,
   Send,
+  SlidersHorizontal,
   Sparkles,
   X,
 } from 'lucide-react'
+import { skillList } from '../../rpc'
 import { useLayoutStore } from '../../stores/layoutStore'
 import { useV2Store } from '../../stores/v2Store'
 import { useWorkspaceStore } from '../../stores/workspaceStore'
@@ -65,6 +68,7 @@ export function HelmCommandWorkspace() {
   const dispatchMode = useV2Store((s) => s.dispatchMode)
   const setDispatchMode = useV2Store((s) => s.setDispatchMode)
   const dispatchHelm = useV2Store((s) => s.dispatchHelm)
+  const runWorktreeAudit = useV2Store((s) => s.runWorktreeAudit)
   const dispatching = useV2Store((s) => s.dispatching)
   const dispatchError = useV2Store((s) => s.dispatchError)
   const clearDispatchError = useV2Store((s) => s.clearDispatchError)
@@ -84,7 +88,22 @@ export function HelmCommandWorkspace() {
 
   const [draft, setDraft] = useState('')
   const [pinnedProjectId, setPinnedProjectId] = useState<string | null>(null)
+  const [allScopePinned, setAllScopePinned] = useState(false)
   const [projectPickerOpen, setProjectPickerOpen] = useState(false)
+  const [readOnlyMode, setReadOnlyMode] = useState(false)
+  const [pinnedSkills, setPinnedSkills] = useState<string[]>([])
+  const [skillPickerOpen, setSkillPickerOpen] = useState(false)
+  const [availableSkills, setAvailableSkills] = useState<
+    Array<{ id: string; name: string; description?: string }>
+  >([
+    { id: 'issue-triage', name: 'issue-triage', description: 'Jira classification & repro gate' },
+    { id: 'sre-diagnostics', name: 'sre-diagnostics', description: 'Logs, pods & incident triage' },
+    { id: 'app-engineering', name: 'app-engineering', description: 'Full-stack bugfix & patch' },
+    { id: 'frontend-design-system', name: 'frontend-design-system', description: 'UI tokens & visual audit' },
+    { id: 'cicd-pipeline', name: 'cicd-pipeline', description: 'Releases, builds & rollbacks' },
+    { id: 'human-briefing', name: 'human-briefing', description: 'Concise status briefings' },
+  ])
+  const [localHint, setLocalHint] = useState<string | null>(null)
   const [slashIndex, setSlashIndex] = useState(0)
   const [dragActive, setDragActive] = useState(false)
   const textareaRef = useRef<HTMLTextAreaElement>(null)
@@ -197,7 +216,35 @@ export function HelmCommandWorkspace() {
 
   useEffect(() => {
     setSlashIndex(0)
+    if (localHint) setLocalHint(null)
   }, [draft])
+
+  useEffect(() => {
+    if (typeof window === 'undefined' || !(window as unknown as { orca?: unknown }).orca) return
+    let alive = true
+    void skillList({ status: 'active', limit: 40 })
+      .then((rows) => {
+        if (!alive || !Array.isArray(rows) || rows.length === 0) return
+        setAvailableSkills(
+          rows.map((r) => ({ id: r.id, name: r.name, description: r.description })),
+        )
+      })
+      .catch(() => {})
+    return () => {
+      alive = false
+    }
+  }, [])
+
+  const effectiveAllScope = routeMatch.scope === 'all' || (allScopePinned && routeMatch.source === 'default')
+  const effectiveReadOnly = readOnlyMode || routeMatch.readOnlyHint
+
+  const togglePinnedSkill = (skillId: string) => {
+    setPinnedSkills((prev) => {
+      if (prev.includes(skillId)) return prev.filter((s) => s !== skillId)
+      if (prev.length >= 2) return [prev[1], skillId]
+      return [...prev, skillId]
+    })
+  }
 
   useEffect(() => {
     streamEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' })
@@ -217,19 +264,42 @@ export function HelmCommandWorkspace() {
     const rawPrompt = routeMatch.cleanedPrompt
     const prompt = pending.withTextFiles(rawPrompt)
     const images = pending.dispatchImages()
+
+    if (effectiveAllScope) {
+      const lower = prompt.toLowerCase()
+      const isWorktreeAudit =
+        !lower ||
+        /(worktree|prune|clean|unused|stale|gc|audit)/.test(lower)
+      if (isWorktreeAudit) {
+        setLocalHint(null)
+        void runWorktreeAudit()
+        setDraft('')
+        pending.clear()
+        setAllScopePinned(false)
+        return
+      }
+      setLocalHint('Cross-project /all currently runs worktree audits (e.g. "/all prune unused worktrees"). Pick a project for code tasks.')
+      return
+    }
+
     if (!prompt && images.length === 0) return
+    setLocalHint(null)
     const targetProject = routeMatch.project
     void dispatchHelm(prompt, {
       projectId: targetProject?.id ?? undefined,
       projectName: targetProject?.name,
+      readOnly: effectiveReadOnly,
+      pinnedSkills,
       images,
     })
     setDraft('')
     pending.clear()
+    setPinnedSkills([])
   }
 
-  const targetChipSource =
-    routeMatch.source === 'slash' || routeMatch.source === 'at'
+  const targetChipSource = effectiveAllScope
+    ? 'all'
+    : routeMatch.source === 'slash' || routeMatch.source === 'at'
       ? 'cmd'
       : routeMatch.source === 'natural'
         ? 'auto'
@@ -238,7 +308,14 @@ export function HelmCommandWorkspace() {
           : 'default'
 
   const pinProject = (projectId: string) => {
+    setAllScopePinned(false)
     setPinnedProjectId(projectId)
+    setProjectPickerOpen(false)
+  }
+
+  const pinAllScope = () => {
+    setPinnedProjectId(null)
+    setAllScopePinned(true)
     setProjectPickerOpen(false)
   }
 
@@ -465,6 +542,39 @@ export function HelmCommandWorkspace() {
               </div>
             )}
 
+            {localHint && (
+              <div className="hc-inline-hint" role="status">
+                <span>{localHint}</span>
+                <button
+                  type="button"
+                  className="fd-attach-rm"
+                  aria-label="Dismiss hint"
+                  onClick={() => setLocalHint(null)}
+                >
+                  <X size={10} />
+                </button>
+              </div>
+            )}
+
+            {pinnedSkills.length > 0 && (
+              <div className="hc-skill-pills">
+                {pinnedSkills.map((sid) => (
+                  <span key={sid} className="hc-skill-pill">
+                    <Sparkles size={10} />
+                    <span>{sid}</span>
+                    <button
+                      type="button"
+                      className="fd-attach-rm"
+                      aria-label={`Unpin skill ${sid}`}
+                      onClick={() => togglePinnedSkill(sid)}
+                    >
+                      <X size={10} />
+                    </button>
+                  </span>
+                ))}
+              </div>
+            )}
+
             <form
               className={`hc-composer ${dragActive ? 'drag-active' : ''}`}
               data-testid="helm-command-composer"
@@ -576,17 +686,24 @@ export function HelmCommandWorkspace() {
                           aria-expanded={projectPickerOpen}
                           data-testid="helm-project-picker-btn"
                         >
-                          <FolderGit2 size={11} />
-                          <span>{routeMatch.project?.name ?? 'Select project'}</span>
+                          {effectiveAllScope ? <Layers size={11} /> : <FolderGit2 size={11} />}
+                          <span>
+                            {effectiveAllScope
+                              ? 'All Projects'
+                              : (routeMatch.project?.name ?? 'Select project')}
+                          </span>
                           <span className="hc-target-src">{targetChipSource}</span>
                           <ChevronDown size={10} className="muted-icon" />
                         </button>
-                        {pinnedProject && (
+                        {(pinnedProject || allScopePinned) && (
                           <button
                             type="button"
                             className="hc-target-clear"
                             aria-label="Clear pinned project"
-                            onClick={() => setPinnedProjectId(null)}
+                            onClick={() => {
+                              setPinnedProjectId(null)
+                              setAllScopePinned(false)
+                            }}
                           >
                             <X size={10} />
                           </button>
@@ -601,14 +718,25 @@ export function HelmCommandWorkspace() {
                         width={280}
                       >
                         <div className="switcher-section" role="listbox" aria-label="Target project">
+                          <div className="switcher-label">Scope</div>
+                          <button
+                            type="button"
+                            role="option"
+                            aria-selected={effectiveAllScope}
+                            className={`switcher-row ${effectiveAllScope ? 'active' : ''}`}
+                            onClick={pinAllScope}
+                          >
+                            <Layers size={12} className="muted-icon" />
+                            <span className="truncate">All Projects (/all)</span>
+                          </button>
                           <div className="switcher-label">Projects</div>
                           {projects.map((p) => (
                             <button
                               key={p.id}
                               type="button"
                               role="option"
-                              aria-selected={p.id === routeMatch.project?.id}
-                              className={`switcher-row ${p.id === routeMatch.project?.id ? 'active' : ''}`}
+                              aria-selected={!effectiveAllScope && p.id === routeMatch.project?.id}
+                              className={`switcher-row ${!effectiveAllScope && p.id === routeMatch.project?.id ? 'active' : ''}`}
                               onClick={() => pinProject(p.id)}
                             >
                               <FolderGit2 size={12} className="muted-icon" />
@@ -631,6 +759,72 @@ export function HelmCommandWorkspace() {
                         </div>
                       </Popover>
                     </span>
+                  )}
+
+                  {!effectiveAllScope && (
+                    <>
+                      <button
+                        type="button"
+                        className={`hc-ro-toggle ${effectiveReadOnly ? 'active' : ''}`}
+                        aria-pressed={effectiveReadOnly}
+                        title="Read-Only mode — skips git worktree creation & emits a Briefing card (/ask)"
+                        onClick={() => setReadOnlyMode((v) => !v)}
+                        data-testid="helm-readonly-toggle"
+                      >
+                        <Eye size={11} />
+                        <span>Read-Only</span>
+                      </button>
+
+                      <span className="hc-target-wrap">
+                        <button
+                          type="button"
+                          className={`hc-skill-chip ${pinnedSkills.length > 0 ? 'active' : ''}`}
+                          onClick={() => setSkillPickerOpen((v) => !v)}
+                          aria-haspopup="listbox"
+                          aria-expanded={skillPickerOpen}
+                          title="Pin up to 2 domain skills for this dispatch"
+                          data-testid="helm-skill-picker-btn"
+                        >
+                          <SlidersHorizontal size={11} />
+                          <span className="lg-tabular">Skills {pinnedSkills.length}/2</span>
+                        </button>
+                        <Popover
+                          open={skillPickerOpen}
+                          onClose={() => setSkillPickerOpen(false)}
+                          align="left"
+                          side="top"
+                          width={280}
+                        >
+                          <div className="switcher-section" role="listbox" aria-label="Pin task skills">
+                            <div className="switcher-label">Pin Skills (max 2)</div>
+                            {availableSkills.map((sk) => {
+                              const picked = pinnedSkills.includes(sk.id)
+                              return (
+                                <button
+                                  key={sk.id}
+                                  type="button"
+                                  role="option"
+                                  aria-selected={picked}
+                                  className={`switcher-row ${picked ? 'active' : ''}`}
+                                  onClick={() => togglePinnedSkill(sk.id)}
+                                >
+                                  <Check
+                                    size={11}
+                                    style={{ opacity: picked ? 1 : 0, color: 'var(--lg-accent-blue)' }}
+                                  />
+                                  <span style={{ display: 'flex', flexDirection: 'column', minWidth: 0 }}>
+                                    <span className="truncate">{sk.name}</span>
+                                    {sk.description && (
+                                      <span className="muted-xs truncate">{sk.description}</span>
+                                    )}
+                                  </span>
+                                </button>
+                              )
+                            })}
+                          </div>
+                        </Popover>
+                      </span>
+                    </>
                   )}
                 </div>
 
@@ -693,10 +887,19 @@ export function HelmCommandWorkspace() {
                   <button
                     type="submit"
                     className="fd-send-btn"
-                    disabled={dispatching || (!routeMatch.cleanedPrompt && pending.attachments.length === 0)}
+                    disabled={
+                      dispatching ||
+                      (!effectiveAllScope && !routeMatch.cleanedPrompt && pending.attachments.length === 0)
+                    }
                   >
                     <Send size={13} />
-                    <span>{dispatching ? 'Dispatching…' : 'Dispatch'}</span>
+                    <span>
+                      {dispatching
+                        ? 'Dispatching…'
+                        : effectiveAllScope
+                          ? 'Audit All'
+                          : 'Dispatch'}
+                    </span>
                   </button>
                 </div>
               </div>

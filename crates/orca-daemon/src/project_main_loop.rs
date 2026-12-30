@@ -188,7 +188,35 @@ pub fn select_dynamic_task_skills(
     max_skills: usize,
     max_total_bytes: usize,
 ) -> Vec<DynamicSkillMatch> {
-    if prompt.trim().is_empty() || max_skills == 0 || max_total_bytes == 0 {
+    select_dynamic_task_skills_with_pins(
+        project_root,
+        worktree_root,
+        extra_roots,
+        disabled_skills,
+        prompt,
+        &[],
+        max_skills,
+        max_total_bytes,
+    )
+}
+
+/// Same as `select_dynamic_task_skills`, but resolves explicitly pinned skill IDs/names first
+/// (bypassing minimum auto-score and `disabled_skills`) before filling remaining slots automatically.
+#[allow(clippy::too_many_arguments)] // https://doc.rust-lang.org/clippy/
+pub fn select_dynamic_task_skills_with_pins(
+    project_root: &Path,
+    worktree_root: &Path,
+    extra_roots: &[PathBuf],
+    disabled_skills: &[String],
+    prompt: &str,
+    pinned_skills: &[String],
+    max_skills: usize,
+    max_total_bytes: usize,
+) -> Vec<DynamicSkillMatch> {
+    if (prompt.trim().is_empty() && pinned_skills.is_empty())
+        || max_skills == 0
+        || max_total_bytes == 0
+    {
         return Vec::new();
     }
     let mut roots = vec![
@@ -210,29 +238,56 @@ pub fn select_dynamic_task_skills(
         .map(|s| s.trim().to_ascii_lowercase())
         .filter(|s| !s.is_empty())
         .collect();
+    let pinned_set: Vec<String> = pinned_skills
+        .iter()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
     let prompt_lower = prompt.to_ascii_lowercase();
     let query_tokens = tokenize_query(prompt);
-    if query_tokens.is_empty() {
-        return Vec::new();
-    }
 
+    let mut pinned_matches: Vec<(usize, String, String, PathBuf, String)> = Vec::new();
+    let mut pinned_ids = HashSet::new();
     let mut candidates: Vec<(i64, String, String, PathBuf, String)> = Vec::new();
+
     for (id, skill_file) in collect_skill_files(&roots) {
-        if disabled.contains(&id) || matches!(id.as_str(), "critic" | "wrap") {
-            continue;
-        }
         let Ok(raw) = std::fs::read_to_string(&skill_file) else {
             continue;
         };
         let (meta, body) = parse_skill_frontmatter(&raw);
+        let body_trimmed = body.trim();
+        if body_trimmed.is_empty() {
+            continue;
+        }
+        let resolved_name = meta.name.clone().unwrap_or_else(|| id.clone());
+        let name_lower = resolved_name.to_ascii_lowercase();
+
+        if let Some(pin_pos) = pinned_set
+            .iter()
+            .position(|p| p == &id || p == &name_lower)
+        {
+            if pinned_ids.insert(id.clone()) {
+                pinned_matches.push((
+                    pin_pos,
+                    id,
+                    resolved_name,
+                    skill_file,
+                    body_trimmed.to_string(),
+                ));
+            }
+            continue;
+        }
+
+        if query_tokens.is_empty()
+            || disabled.contains(&id)
+            || matches!(id.as_str(), "critic" | "wrap")
+        {
+            continue;
+        }
         if let Some(ref st) = meta.status {
             if matches!(st.as_str(), "retired" | "disabled" | "archived") {
                 continue;
             }
-        }
-        let body_trimmed = body.trim();
-        if body_trimmed.is_empty() {
-            continue;
         }
 
         let mut score = 0i64;
@@ -285,12 +340,26 @@ pub fn select_dynamic_task_skills(
         }
     }
 
+    pinned_matches.sort_by_key(|(pos, _, _, _, _)| *pos);
     candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+
+    let mut ordered: Vec<(i64, String, String, PathBuf, String)> = pinned_matches
+        .into_iter()
+        .map(|(_, id, name, path, body)| (100, id, name, path, body))
+        .collect();
+    for cand in candidates {
+        if ordered.len() >= max_skills {
+            break;
+        }
+        if !pinned_ids.contains(&cand.1) {
+            ordered.push(cand);
+        }
+    }
 
     let mut selected = Vec::new();
     let mut remaining_bytes = max_total_bytes;
-    let count = max_skills.min(candidates.len());
-    for (idx, (score, id, name, path, body)) in candidates.into_iter().take(count).enumerate() {
+    let count = max_skills.min(ordered.len());
+    for (idx, (score, id, name, path, body)) in ordered.into_iter().take(count).enumerate() {
         if remaining_bytes < 120 {
             break;
         }
@@ -536,5 +605,48 @@ mod tests {
 
         // Legacy payload without range metadata
         assert_eq!(extract_journal_ranges(&json!({})), None);
+    }
+
+    #[test]
+    fn pinned_skills_load_without_token_match_and_respect_caps() {
+        let tmp = tempfile::tempdir().unwrap();
+        let skills_dir = tmp.path().join("skills");
+        write_skill(
+            &skills_dir,
+            "issue-triage",
+            "active",
+            "jira, ticket",
+            "Classify Jira tickets",
+            "Check repro steps first.",
+        );
+        write_skill(
+            &skills_dir,
+            "sre-diagnostics",
+            "active",
+            "logs, pod",
+            "Cluster diagnostics",
+            "Inspect pod events first.",
+        );
+        write_skill(
+            &skills_dir,
+            "cicd-pipeline",
+            "active",
+            "deploy, ci",
+            "Release pipeline",
+            "Verify canary metrics.",
+        );
+        let hits = select_dynamic_task_skills_with_pins(
+            tmp.path(),
+            tmp.path(),
+            &[],
+            &["issue-triage".into()],
+            "unrelated prompt wording",
+            &["issue-triage".into(), "sre-diagnostics".into(), "cicd-pipeline".into()],
+            2,
+            1_000,
+        );
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0].id, "issue-triage");
+        assert_eq!(hits[1].id, "sre-diagnostics");
     }
 }

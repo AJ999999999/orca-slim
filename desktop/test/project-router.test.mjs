@@ -80,4 +80,23 @@ describe('projectRouter multi-project slash & natural-language routing', () => {
     const aliases = buildProjectAliases(dupes)
     assert.notEqual(aliases[0].shortSlug, aliases[1].shortSlug)
   })
+
+  it('supports /all cross-project scope and /ask read-only hint', () => {
+    const all = detectProjectTarget('/all prune unused worktrees', PROJECTS, PROJECTS[0])
+    assert.equal(all.scope, 'all')
+    assert.equal(all.project, null)
+    assert.equal(all.source, 'all')
+    assert.equal(all.cleanedPrompt, 'prune unused worktrees')
+    assert.equal(all.readOnlyHint, false)
+
+    const askProj = detectProjectTarget('/ask /orca why did pipe fail?', PROJECTS, PROJECTS[3])
+    assert.equal(askProj.readOnlyHint, true)
+    assert.equal(askProj.project?.id, 'p-orca')
+    assert.equal(askProj.cleanedPrompt, 'why did pipe fail?')
+
+    const askFallback = detectProjectTarget('/ask analyze codebase status', PROJECTS, PROJECTS[3])
+    assert.equal(askFallback.readOnlyHint, true)
+    assert.equal(askFallback.project?.id, 'p-llm')
+    assert.equal(askFallback.cleanedPrompt, 'analyze codebase status')
+  })
 })

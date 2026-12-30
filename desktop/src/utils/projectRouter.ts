@@ -11,7 +11,9 @@ export interface ProjectTargetMatch {
   project: ProjectRecord | null
   cleanedPrompt: string
   matchedToken: string | null
-  source: 'slash' | 'at' | 'natural' | 'default' | 'none'
+  source: 'slash' | 'at' | 'natural' | 'default' | 'all' | 'none'
+  scope: 'project' | 'all'
+  readOnlyHint: boolean
 }
 
 function normalizeToken(raw: string): string {
@@ -123,13 +125,37 @@ export function detectProjectTarget(
   projects: ProjectRecord[],
   fallbackProject: ProjectRecord | null,
 ): ProjectTargetMatch {
-  const trimmed = input.trim()
+  let trimmed = input.trim()
+  let readOnlyHint = false
+
+  // 0. Leading `/ask` flips read-only briefing mode without skipping project routing.
+  const askMatch = /^\/ask(?:\s+([\s\S]*))?$/i.exec(trimmed)
+  if (askMatch) {
+    readOnlyHint = true
+    trimmed = (askMatch[1] ?? '').trim()
+  }
+
+  // 0b. Leading `/all` selects cross-project scope.
+  const allMatch = /^\/all(?:\s+([\s\S]*))?$/i.exec(trimmed)
+  if (allMatch) {
+    return {
+      project: null,
+      cleanedPrompt: (allMatch[1] ?? '').trim(),
+      matchedToken: '/all',
+      source: 'all',
+      scope: 'all',
+      readOnlyHint,
+    }
+  }
+
   if (!trimmed || projects.length === 0) {
     return {
       project: fallbackProject,
       cleanedPrompt: trimmed,
       matchedToken: null,
       source: fallbackProject ? 'default' : 'none',
+      scope: 'project',
+      readOnlyHint,
     }
   }
 
@@ -148,6 +174,8 @@ export function detectProjectTarget(
         cleanedPrompt: rest,
         matchedToken: `${prefix}${rawTok}`,
         source: prefix === '/' ? 'slash' : 'at',
+        scope: 'project',
+        readOnlyHint,
       }
     }
   }
@@ -164,6 +192,8 @@ export function detectProjectTarget(
         cleanedPrompt: trimmed,
         matchedToken: candidate,
         source: 'natural',
+        scope: 'project',
+        readOnlyHint,
       }
     }
   }
@@ -181,6 +211,8 @@ export function detectProjectTarget(
           cleanedPrompt: trimmed,
           matchedToken: needle,
           source: 'natural',
+          scope: 'project',
+          readOnlyHint,
         }
       }
     }
@@ -191,5 +223,7 @@ export function detectProjectTarget(
     cleanedPrompt: trimmed,
     matchedToken: null,
     source: fallbackProject ? 'default' : 'none',
+    scope: 'project',
+    readOnlyHint,
   }
 }

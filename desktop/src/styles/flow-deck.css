@@ -2796,6 +2796,97 @@ button.fd-bg-worker-row.clickable:hover {
   background: var(--pill-hover-bg);
 }
 
+/* Wave 1: Helm Read-Only, Skill Pin, /all Inline Hint & Outbox Target Status */
+.hc-ro-toggle,
+.hc-skill-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  height: var(--control-h-sm);
+  padding-inline: var(--space-2);
+  border-radius: var(--radius-pill);
+  border: var(--lg-hairline-width) solid var(--lg-hairline);
+  background: transparent;
+  color: var(--muted-foreground);
+  font-size: var(--text-2xs);
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background var(--motion-hover), color var(--motion-hover), border-color var(--motion-hover);
+}
+
+.hc-ro-toggle:hover,
+.hc-skill-chip:hover {
+  color: var(--foreground);
+  background: var(--pill-hover-bg);
+}
+
+.hc-ro-toggle.active {
+  color: var(--lg-accent-cyan);
+  border-color: var(--lg-accent-cyan);
+  background: rgba(82, 209, 235, 0.14);
+}
+
+.light .hc-ro-toggle.active {
+  color: #0369a1;
+  border-color: #0369a1;
+}
+
+.hc-skill-chip.active {
+  color: var(--lg-accent-blue);
+  border-color: var(--lg-accent-blue);
+  background: rgba(92, 148, 250, 0.14);
+}
+
+.hc-skill-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-1);
+}
+
+.hc-skill-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  height: var(--control-h-xs);
+  padding-inline: var(--space-2);
+  border-radius: var(--radius-pill);
+  border: var(--lg-hairline-width) solid var(--lg-accent-blue);
+  background: rgba(92, 148, 250, 0.14);
+  color: var(--foreground);
+  font-size: var(--text-2xs);
+}
+
+.hc-inline-hint {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  padding: var(--space-1-5) var(--space-2-5);
+  border-radius: var(--radius-sm);
+  border: var(--lg-hairline-width) solid var(--lg-banner-amber-border);
+  background: var(--lg-banner-amber-bg);
+  color: var(--foreground);
+  font-size: var(--text-2xs);
+}
+
+.fd-target-status {
+  padding-inline: var(--space-1);
+  border-radius: var(--radius-pill);
+  background: var(--lg-segment-track);
+  font-size: var(--text-3xs);
+  font-weight: 700;
+  text-transform: uppercase;
+}
+
+.fd-target-status.status-succeeded {
+  color: var(--status-success);
+}
+
+.fd-target-status.status-failed {
+  color: var(--destructive);
+}
+
 @media (max-width: 639px) {
   .fd-helm-peek,
   .hc-edge-peek {

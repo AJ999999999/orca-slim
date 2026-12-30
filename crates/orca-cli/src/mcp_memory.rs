@@ -126,14 +126,22 @@ async fn handle_request(req: &Value, forwarder: &RpcForwarder<'_>) -> Option<Val
                             }
                         })
                     }
-                    Err(err) => json!({
-                        "jsonrpc": "2.0",
-                        "id": id,
-                        "result": {
-                            "content": [{ "type": "text", "text": format!("orca-daemon unavailable: {err}") }],
-                            "isError": true
-                        }
-                    }),
+                    Err(err) => {
+                        let msg = err.to_string();
+                        let label = if msg.starts_with("RPC error ") {
+                            format!("orca-memory query error: {msg}")
+                        } else {
+                            format!("orca-daemon unavailable: {msg}")
+                        };
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "content": [{ "type": "text", "text": label }],
+                                "isError": true
+                            }
+                        })
+                    }
                 },
                 Err(err) => json!({
                     "jsonrpc": "2.0",

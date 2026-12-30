@@ -519,6 +519,7 @@ export function FlowCardRenderer({
                   {card.resolution.action}
                   {card.resolution.commitSha ? ` · ${card.resolution.commitSha.slice(0, 7)}` : ''}
                   {card.resolution.payloadSha256 ? ` · sha ${card.resolution.payloadSha256.slice(0, 10)}` : ''}
+                  {card.resolution.summary && !card.resolution.error ? ` · ${card.resolution.summary}` : ''}
                   {card.resolution.error ? ` · ${card.resolution.error}` : ''}
                 </span>
               </div>
@@ -963,7 +964,12 @@ export function FlowCardRenderer({
             <div className="fd-proof-strip">
               {capsule.targets.map((t) => (
                 <span key={`${t.type}-${t.ref}`} className="fd-kind-pill fd-kind-outbox_action">
-                  {t.type}: {t.ref}
+                  <span>{t.type}: {t.ref}</span>
+                  {t.status && (
+                    <span className={`fd-target-status status-${t.status}`}>
+                      {t.status}
+                    </span>
+                  )}
                 </span>
               ))}
             </div>

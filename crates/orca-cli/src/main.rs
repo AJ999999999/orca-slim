@@ -313,7 +313,18 @@ async fn call_daemon(endpoint: &str, method: &str, params: Value) -> Result<Valu
         #[cfg(windows)]
         {
             use tokio::net::windows::named_pipe::ClientOptions;
-            let client = ClientOptions::new().open(endpoint)?;
+            let mut attempt: u32 = 0;
+            let client = loop {
+                match ClientOptions::new().open(endpoint) {
+                    Ok(c) => break c,
+                    Err(e) if e.raw_os_error() == Some(231) && attempt < 10 => {
+                        attempt += 1;
+                        let delay_ms = (20 * u64::from(attempt)).min(150);
+                        tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+                    }
+                    Err(e) => return Err(e.into()),
+                }
+            };
             send_rpc_on_stream(client, &req).await?
         }
         #[cfg(not(windows))]

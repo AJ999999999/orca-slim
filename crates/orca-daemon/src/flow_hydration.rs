@@ -470,7 +470,7 @@ pub fn map_outbox_target_type(raw: &str) -> &'static str {
         "deploy_promote" => "deploy_promote",
         "jira_reply" => "jira_reply",
         "mr_create" => "mr_create",
-        "agent_dispatch" => "agent_dispatch",
+        "agent_dispatch" | "worktree_prune" => "agent_dispatch",
         "ledger_write" => "ledger_write",
         _ => "mr_note",
     }

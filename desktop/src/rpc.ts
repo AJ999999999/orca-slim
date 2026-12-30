@@ -1260,6 +1260,8 @@ export const v2HelmDispatch = (params: {
   difficulty?: import('./types/v2').V2Difficulty
   model_override?: string
   campaign_id?: string
+  read_only?: boolean
+  pinned_skills?: string[]
   images?: Array<{ data: string; mime_type: string }>
 }) =>
   daemonRpc<{
@@ -1320,7 +1322,18 @@ export const v2CardsAction = (params: {
   edited_command?: string
   edited_message_md?: string
   edited_by_human?: boolean
+  run_command?: boolean
 }) => daemonRpc<Record<string, unknown>>('v2.cards.action', params)
+
+export const v2OpsWorktreeAudit = (params: { project_id?: string } = {}) =>
+  daemonRpc<{
+    ok: boolean
+    card_id: string
+    card: Record<string, unknown>
+    safe_count: number
+    skipped_count: number
+    scanned_projects: number
+  }>('v2.ops.worktree_audit', params)
 
 export const v2RoutingGet = () =>
   daemonRpc<{

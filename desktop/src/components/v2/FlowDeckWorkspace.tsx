@@ -38,6 +38,7 @@ function toFlowCard(rec: V2CardRecord): FlowCard {
             action: rec.resolution.action,
             commitSha: rec.resolution.commit_sha ?? undefined,
             revertSha: rec.resolution.revert_sha ?? undefined,
+            summary: rec.resolution.summary ?? undefined,
             error: rec.resolution.error ?? undefined,
             resolvedAt: rec.resolution.at,
           }

@@ -401,6 +401,7 @@ export interface FlowCardResolution {
   commitSha?: string
   revertSha?: string
   payloadSha256?: string
+  summary?: string
   error?: string
   resolvedAt: string
 }
