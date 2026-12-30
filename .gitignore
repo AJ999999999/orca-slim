@@ -1,5 +1,6 @@
 /target
 artifacts/
+**/.tmp-verify/
 node_modules/
 desktop/dist/
 desktop/release/

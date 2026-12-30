@@ -98,7 +98,7 @@ Measured directly from `git diff --numstat d4dcc5e..3fbe2b2` (**40 commits**, **
 | **`scripts`** | `3` | `+329` | `-48` | Expanded `visual-check.mjs` (26 scenarios, `nestedGlass === 0`), `guardrails.mjs`, `build.ps1` |
 | **`docs` + `bots`/`skills`** | `17` | `+1,090` | `-314` | Synced v2.2 docs + `frontend-design-system` skill |
 
-> **Note on scratch artifact in git history:** `desktop/.tmp-verify/` (`4` files, `91,927` generated lines in `bundle.mjs`) is excluded from real source LOC above and should be removed in a quick cleanup commit whenever convenient.
+> **Note on scratch artifact:** `desktop/.tmp-verify/` (`4` files, `91,927` generated lines from `run-d8666d1d` when Layer-0 `bulk_delete` blocked cleanup) was excluded from real source LOC above, subsequently removed from `HEAD`, and added to `.gitignore` (`**/.tmp-verify/`).
 
 ### Deleted in v2 (`27` Files)
 * **Backend (`1`):** `crates/orca-acp/src/rewind.rs` (`RewindCheckpointService`).
