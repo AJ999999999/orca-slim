@@ -29,6 +29,7 @@ Orca Slim turns everyday interactive **Chat + Terminal Copilot CLI** work into c
 * [docs/DUAL-MODE-COPILOT.md](docs/DUAL-MODE-COPILOT.md) — Chat ↔ Copilot CLI synchronization, `_session/steering`, per-project Main Loop, session hide/real-delete, lock safety, and follow-up auto-recovery.
 * [docs/EXPERIENCE-COMPILER.md](docs/EXPERIENCE-COMPILER.md) — End-to-end architecture, `auto_drop_analysis`, 3-question Soul placement gate, Weekly Review 4-tier promotion, RPCs, and CLI reference.
 * [docs/ORCA-SLIM-V2.2-MASTER-SPEC.md](docs/ORCA-SLIM-V2.2-MASTER-SPEC.md) — Audited v2.2 master specification and shipped delta tracker.
+* [docs/MINDTREE-SPEC.md](docs/MINDTREE-SPEC.md) — Proposed native MindTree architecture (audited from `WorgenZhang/orca-mindtree`) using `orca-core.db`, `OrcaEnvelope`, `PromptIR`, and `orca-memory`.
 * [docs/V1-VS-V2.md](docs/V1-VS-V2.md) — Side-by-side comparison of v1 (`main`) vs. v2 (`orca-slim-v2`) across philosophy, design, features, implementation, and exact git diff.
 * [DESIGN.md](DESIGN.md) — Canonical Minimalist Duoasa Liquid Glass tokens, layout rules, responsive breakpoints, and headless visual verification loop.
 * [docs/evolution-plan-v2.md](docs/evolution-plan-v2.md) — Historical Ledger-First Plan B design baseline.
