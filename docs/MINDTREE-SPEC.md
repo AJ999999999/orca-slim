@@ -1,6 +1,6 @@
 # Native MindTree Architecture & Implementation Spec (`orca-slim`)
 
-> **Status:** Proposed Design Spec (ready for Wave 1 + Wave 2 implementation on `orca-slim-v2`)  
+> **Status:** SHIPPED on `orca-slim-v2` (Wave 1 backend + Wave 2 minimalist UI verified)  
 > **Reference Audited:** [`WorgenZhang/orca-mindtree`](https://github.com/WorgenZhang/orca-mindtree) (`脉络 · MindTree`, v0.1.6, MIT)  
 > **Target Stack:** `orca-core.db` (event-sourced 2-DB split) + `orca-protocol` (`OrcaEnvelope` / `FlowCard`) + `PromptIR` `TurnDelta` + `orca-memory` MCP + Minimalist Duoasa Liquid Glass UI
 
@@ -152,8 +152,8 @@ Calling `v2.mindtree.node.continue` on any previously dispatched node:
 
 | MindTree Action | Side Effect in `orca-slim` |
 | :--- | :--- |
-| **Lock Node (`decided`)** | Appends `v2_notes` (`kind = 'decision'`, `scope = project_id`, `kripke = 'true'`), updates project **`STATE.md`**, and stages a quote-gated ADR candidate in **Weekly Review** (promotable to L2 repo `AGENTS.md`, L3 `SKILL.md`, or L4 Soul/Guard Rule). |
-| **Reject Node (`rejected` + reason)** | Appends `v2_notes` (`kind = 'dead_end'`, `subject = node.title`, `body = reject_reason`) and creates a scoped advisory entry in `knowledge_entries` (45-day TTL or pinned) so future Copilot turns don't re-propose dead ends. |
+| **Lock Node (`decided`)** | Appends `v2_notes` (`kind = 'decision'`, `scope = project_id`, `kripke = 'true'`), updates project **`STATE.md`**, and stages a quote-gated `ruling` (`status = 'candidate'`, `scope = 'app'`) in `knowledge_entries` for **Weekly Review**. |
+| **Reject Node (`rejected` + reason)** | Appends `v2_notes` (`kind = 'dead_end'`, `subject = node.title`, `body = reject_reason`) and creates a scoped `anti_pattern` (`status = 'active'`, `scope = 'app'`, 45-day TTL) in `knowledge_entries` so future Copilot turns don't re-propose dead ends. |
 | **Merge to Main Loop** | Formats checked `main_plan_md` + decided leaves + rejected guardrails + reference session IDs and dispatches into **`session.get_or_start_project_main`**. |
 | **Promote `implement` Leaves** | Converts locked/ready `implement` nodes into parallel Campaign DAG nodes inside isolated `helm/*` worktrees (sharing the same `campaign_id`). |
 
@@ -162,9 +162,9 @@ Calling `v2.mindtree.node.continue` on any previously dispatched node:
 ## 6. JSON-RPC Surface & Minimalist UI Design
 
 ### 6.1 RPC Methods (`crates/orca-daemon/src/v2_rpc.rs`)
-* **Trees:** `v2.mindtree.list`, `v2.mindtree.get`, `v2.mindtree.create`, `v2.mindtree.update`, `v2.mindtree.archive`
+* **Trees:** `v2.mindtree.list`, `v2.mindtree.get`, `v2.mindtree.create`, `v2.mindtree.update`, `v2.mindtree.archive`, `v2.mindtree.fork_from_card`
 * **Nodes:** `v2.mindtree.node.add`, `v2.mindtree.node.split_options`, `v2.mindtree.node.update`, `v2.mindtree.node.reparent`, `v2.mindtree.node.delete`
-* **Execution:** `v2.mindtree.node.dispatch`, `v2.mindtree.node.continue`, `v2.mindtree.node.finalize` (`decided` | `rejected`), `v2.mindtree.node.reset`, `v2.mindtree.node.redestill`
+* **Execution:** `v2.mindtree.node.dispatch`, `v2.mindtree.node.continue`, `v2.mindtree.node.finalize` (`decided` | `rejected`), `v2.mindtree.node.reset`, `v2.mindtree.node.adopt_pending`, `v2.mindtree.node.dismiss_pending`, `v2.mindtree.node.redestill`
 * **Convergence:** `v2.mindtree.merge_to_main`, `v2.mindtree.promote_campaign`
 * **Live Push:** Broadcast `v2.mindtree.updated` (`{ tree_id, node_id? }`) over `EventBus` whenever a node, linked `v2_run`, or linked `v2_card` changes state.
 

@@ -53,6 +53,7 @@ interface Props {
   onReclassifyCard?: (targetKind: 'briefing') => void
   onReply: (text: string) => void
   onOpenLiveChat: () => void
+  onForkToMindTree?: () => void
   onInspectDag: () => void
   onEscapeHatch: () => void
   selectedOptionIndex: number
@@ -139,6 +140,7 @@ export function FlowCardRenderer({
   onReclassifyCard,
   onReply,
   onOpenLiveChat,
+  onForkToMindTree,
   onInspectDag,
   onEscapeHatch,
   selectedOptionIndex,
@@ -1167,6 +1169,18 @@ export function FlowCardRenderer({
                 <MessageSquare size={13} />
                 <span>Live Chat</span>
               </button>
+
+              {onForkToMindTree && (capsule.kind === 'decision_fork' || capsule.kind === 'briefing') && (
+                <button
+                  type="button"
+                  className="fd-btn-ghost"
+                  onClick={onForkToMindTree}
+                  title="Fork options into a branching MindTree (Ctrl+Shift+T)"
+                >
+                  <GitBranch size={13} />
+                  <span>Fork to MindTree</span>
+                </button>
+              )}
 
               {capsule.kind !== 'watchdog' && (
                 <button type="button" className="fd-btn-danger" onClick={onDiscard}>

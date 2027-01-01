@@ -170,9 +170,11 @@ function savePersistedLayout(next: PersistedLayoutV2): void {
 }
 
 export interface ReturnContext {
-  from: 'helm' | 'flow'
+  from: 'helm' | 'flow' | 'mindtree'
   cardId?: string
   taskKey?: string
+  treeId?: string
+  nodeId?: string
   title?: string
 }
 
@@ -183,6 +185,7 @@ interface LayoutState extends PersistedLayoutV2 {
   commandPaletteOpen: boolean
   sessionsModalOpen: boolean
   dagDrawerOpen: boolean
+  mindTreeOverlayOpen: boolean
   settingsOpen: boolean
   settingsTab: SettingsTab
   worktreeDialogMode: WorktreeDialogMode
@@ -234,6 +237,8 @@ interface LayoutState extends PersistedLayoutV2 {
   toggleSessionsModal: () => void
   setDagDrawerOpen: (open: boolean) => void
   toggleDagDrawer: () => void
+  setMindTreeOverlayOpen: (open: boolean) => void
+  toggleMindTreeOverlay: () => void
   openSettings: (tab?: SettingsTab) => void
   setSettingsOpen: (open: boolean) => void
   setSettingsTab: (tab: SettingsTab) => void
@@ -285,6 +290,7 @@ export const useLayoutStore = create<LayoutState>((set, get) => ({
   commandPaletteOpen: false,
   sessionsModalOpen: false,
   dagDrawerOpen: false,
+  mindTreeOverlayOpen: false,
   settingsOpen: false,
   settingsTab: 'project',
   worktreeDialogMode: 'none',
@@ -459,6 +465,8 @@ export const useLayoutStore = create<LayoutState>((set, get) => ({
   },
   setDagDrawerOpen: (dagDrawerOpen) => set({ dagDrawerOpen }),
   toggleDagDrawer: () => set((s) => ({ dagDrawerOpen: !s.dagDrawerOpen })),
+  setMindTreeOverlayOpen: (mindTreeOverlayOpen) => set({ mindTreeOverlayOpen }),
+  toggleMindTreeOverlay: () => set((s) => ({ mindTreeOverlayOpen: !s.mindTreeOverlayOpen })),
 
   openSettings: (tab) =>
     set((s) => ({

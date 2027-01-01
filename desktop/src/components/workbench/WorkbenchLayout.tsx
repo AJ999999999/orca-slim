@@ -1,6 +1,6 @@
 import { Suspense, lazy, useEffect, useState, type ReactNode } from 'react'
 import { Group, Panel, Separator, useDefaultLayout } from 'react-resizable-panels'
-import { ArrowLeft, Compass, FileCode2, GitCompare, Layers, MessagesSquare, TerminalSquare, X } from 'lucide-react'
+import { ArrowLeft, Compass, FileCode2, GitBranch, GitCompare, Layers, MessagesSquare, TerminalSquare, X } from 'lucide-react'
 import { useLayoutStore } from '../../stores/layoutStore'
 import { useV2Store } from '../../stores/v2Store'
 import { ConfirmDialog } from '../ui/ConfirmDialog'
@@ -10,6 +10,7 @@ import { HelmCommandWorkspace } from '../v2/HelmCommandWorkspace'
 import {
   LazyDiffPanel,
   LazyFileEditorPanel,
+  LazyMindTreeOverlay,
   LazyVisibleTerminalPanel,
   LazyWorktreeCreateDialog,
   loadDiffPanel,
@@ -49,6 +50,7 @@ export function WorkbenchLayout({
   const terminalDockOpen = useLayoutStore((s) => s.terminalDockOpen)
   const terminalDockMaximized = useLayoutStore((s) => s.terminalDockMaximized)
   const dagDrawerOpen = useLayoutStore((s) => s.dagDrawerOpen)
+  const mindTreeOverlayOpen = useLayoutStore((s) => s.mindTreeOverlayOpen)
   const worktreeDialogMode = useLayoutStore((s) => s.worktreeDialogMode)
   const returnContext = useLayoutStore((s) => s.returnContext)
   const setReturnContext = useLayoutStore((s) => s.setReturnContext)
@@ -59,6 +61,7 @@ export function WorkbenchLayout({
   const setTerminalDockOpen = useLayoutStore((s) => s.setTerminalDockOpen)
   const toggleTerminalDockMaximized = useLayoutStore((s) => s.toggleTerminalDockMaximized)
   const setDagDrawerOpen = useLayoutStore((s) => s.setDagDrawerOpen)
+  const setMindTreeOverlayOpen = useLayoutStore((s) => s.setMindTreeOverlayOpen)
   const openSettings = useLayoutStore((s) => s.openSettings)
   const openFlowCard = useV2Store((s) => s.openFlowCard)
   const needsYouCount = useV2Store((s) =>
@@ -126,6 +129,8 @@ export function WorkbenchLayout({
     setReturnContext(null)
     if (ctx.from === 'flow' && ctx.cardId) {
       openFlowCard(ctx.cardId)
+    } else if (ctx.from === 'mindtree') {
+      setMindTreeOverlayOpen(true)
     } else {
       setActiveWorkspace(ctx.from)
     }
@@ -186,7 +191,13 @@ export function WorkbenchLayout({
                     >
                       <ArrowLeft size={13} />
                       <span className="mono">
-                        Back to {returnContext.taskKey || (returnContext.from === 'helm' ? 'Helm' : 'Flow Deck')}
+                        Back to{' '}
+                        {returnContext.taskKey ||
+                          (returnContext.from === 'helm'
+                            ? 'Helm'
+                            : returnContext.from === 'mindtree'
+                              ? 'MindTree'
+                              : 'Flow Deck')}
                       </span>
                       {returnContext.title && (
                         <span className="truncate muted-xs">· {returnContext.title}</span>
@@ -475,18 +486,31 @@ export function WorkbenchLayout({
           onClick={() => setDagDrawerOpen(false)}
         >
           <div className="fd-dag-drawer lg-glass-overlay" onClick={(e) => e.stopPropagation()}>
-            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 'var(--space-2)' }}>
               <h2 className="modal-title" style={{ margin: 0 }}>
                 Campaign Live DAG
               </h2>
-              <button
-                type="button"
-                className="icon-btn"
-                onClick={() => setDagDrawerOpen(false)}
-                aria-label="Close Campaign DAG drawer"
-              >
-                <X size={16} />
-              </button>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 'var(--space-1-5)' }}>
+                <button
+                  type="button"
+                  className="fd-btn-ghost"
+                  onClick={() => {
+                    setDagDrawerOpen(false)
+                    setMindTreeOverlayOpen(true)
+                  }}
+                >
+                  <GitBranch size={13} />
+                  <span>MindTree</span>
+                </button>
+                <button
+                  type="button"
+                  className="icon-btn"
+                  onClick={() => setDagDrawerOpen(false)}
+                  aria-label="Close Campaign DAG drawer"
+                >
+                  <X size={16} />
+                </button>
+              </div>
             </div>
             <PanelErrorBoundary label="Campaign Live DAG">
               <Suspense fallback={<PanelSkeleton variant="workspace" label="Loading DAG" />}>
@@ -498,6 +522,12 @@ export function WorkbenchLayout({
       )}
 
       <StatusBar />
+
+      {mindTreeOverlayOpen && (
+        <Suspense fallback={null}>
+          <LazyMindTreeOverlay />
+        </Suspense>
+      )}
 
       {worktreeDialogMode !== 'none' && (
         <Suspense fallback={null}>

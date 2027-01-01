@@ -408,6 +408,7 @@ export type NotificationTopic =
   | 'work_item.changed'
   | 'work_item.progress'
   | 'scheduler.state'
+  | 'v2.mindtree.updated'
 
 export interface SubscriptionFilters {
   pty_ids?: string[]
@@ -562,6 +563,14 @@ export interface SchedulerMetricsResponse {
   }
 }
 
+export interface MindTreeUpdatedNotification {
+  tree_id: string
+  project_id: string
+  node_id?: string | null
+  reason: string
+  timestamp: number
+}
+
 export interface MenuCommandNotification {
   id: string
 }
@@ -578,6 +587,7 @@ export type DaemonNotification =
   | { method: 'work_item.changed'; params: WorkItemChangedNotification }
   | { method: 'work_item.progress'; params: WorkItemProgressNotification }
   | { method: 'scheduler.state'; params: SchedulerStateNotification }
+  | { method: 'v2.mindtree.updated'; params: MindTreeUpdatedNotification }
 
 export interface DialogFilter {
   name: string
@@ -1524,3 +1534,139 @@ export const sessionGetOrStartProjectMain = (params: {
     is_project_main: boolean
     created: boolean
   }>('session.get_or_start_project_main', params)
+
+// Native MindTree RPC wrappers (`v2.mindtree.*`)
+export const v2MindTreeList = (params: { project_id?: string; include_archived?: boolean } = {}) =>
+  daemonRpc<{ trees: import('./types/v2').MindTreeRecord[] }>('v2.mindtree.list', params)
+
+export const v2MindTreeGet = (tree_id: string) =>
+  daemonRpc<import('./types/v2').MindTreeSnapshot>('v2.mindtree.get', { tree_id })
+
+export const v2MindTreeCreate = (params: {
+  project_id?: string
+  title: string
+  prompt?: string
+  main_plan_md?: string
+  campaign_id?: string
+}) => daemonRpc<import('./types/v2').MindTreeSnapshot>('v2.mindtree.create', params)
+
+export const v2MindTreeUpdate = (params: {
+  tree_id: string
+  title?: string
+  main_plan_md?: string
+  main_plan_summary?: string
+  main_session_id?: string
+}) => daemonRpc<import('./types/v2').MindTreeSnapshot>('v2.mindtree.update', params)
+
+export const v2MindTreeArchive = (tree_id: string, archived = true) =>
+  daemonRpc<import('./types/v2').MindTreeSnapshot>('v2.mindtree.archive', { tree_id, archived })
+
+export const v2MindTreeForkFromCard = (card_id: string) =>
+  daemonRpc<import('./types/v2').MindTreeSnapshot>('v2.mindtree.fork_from_card', { card_id })
+
+export const v2MindTreeNodeAdd = (params: {
+  tree_id: string
+  parent_id?: string
+  role?: import('./types/v2').MindNodeRole
+  title: string
+  prompt?: string
+  bot_id?: string
+  difficulty?: import('./types/v2').V2Difficulty
+}) => daemonRpc<import('./types/v2').MindTreeSnapshot>('v2.mindtree.node.add', params)
+
+export const v2MindTreeNodeSplitOptions = (params: {
+  tree_id: string
+  parent_id?: string
+  role?: import('./types/v2').MindNodeRole
+  raw_text?: string
+  options?: Array<string | { title: string; prompt?: string; role?: import('./types/v2').MindNodeRole }>
+}) => daemonRpc<import('./types/v2').MindTreeSnapshot>('v2.mindtree.node.split_options', params)
+
+export const v2MindTreeNodeUpdate = (params: {
+  tree_id: string
+  node_id: string
+  title?: string
+  prompt?: string
+  role?: import('./types/v2').MindNodeRole
+  bot_id?: string
+  difficulty?: import('./types/v2').V2Difficulty
+  conclusion?: string
+  ref_node_ids?: string[]
+}) => daemonRpc<import('./types/v2').MindTreeSnapshot>('v2.mindtree.node.update', params)
+
+export const v2MindTreeNodeReparent = (params: {
+  tree_id: string
+  node_id: string
+  new_parent_id: string
+  sort_order?: number
+}) => daemonRpc<import('./types/v2').MindTreeSnapshot>('v2.mindtree.node.reparent', params)
+
+export const v2MindTreeNodeDelete = (tree_id: string, node_id: string) =>
+  daemonRpc<import('./types/v2').MindTreeSnapshot>('v2.mindtree.node.delete', { tree_id, node_id })
+
+export const v2MindTreeNodeDispatch = (params: {
+  tree_id: string
+  node_id: string
+  bot_id?: string
+  difficulty?: import('./types/v2').V2Difficulty
+  prompt_override?: string
+}) => daemonRpc<import('./types/v2').MindTreeSnapshot>('v2.mindtree.node.dispatch', params)
+
+export const v2MindTreeNodeContinue = (params: {
+  tree_id: string
+  node_id: string
+  message: string
+  bot_id?: string
+  difficulty?: import('./types/v2').V2Difficulty
+}) => daemonRpc<import('./types/v2').MindTreeSnapshot>('v2.mindtree.node.continue', params)
+
+export const v2MindTreeNodeFinalize = (params: {
+  tree_id: string
+  node_id: string
+  status: 'decided' | 'rejected'
+  conclusion?: string
+  reject_reason?: string
+}) => daemonRpc<import('./types/v2').MindTreeSnapshot>('v2.mindtree.node.finalize', params)
+
+export const v2MindTreeNodeReset = (tree_id: string, node_id: string) =>
+  daemonRpc<import('./types/v2').MindTreeSnapshot>('v2.mindtree.node.reset', { tree_id, node_id })
+
+export const v2MindTreeNodeAdoptPending = (tree_id: string, node_id: string) =>
+  daemonRpc<import('./types/v2').MindTreeSnapshot>('v2.mindtree.node.adopt_pending', {
+    tree_id,
+    node_id,
+  })
+
+export const v2MindTreeNodeDismissPending = (tree_id: string, node_id: string) =>
+  daemonRpc<import('./types/v2').MindTreeSnapshot>('v2.mindtree.node.dismiss_pending', {
+    tree_id,
+    node_id,
+  })
+
+export const v2MindTreeNodeRedestill = (tree_id: string, node_id: string) =>
+  daemonRpc<import('./types/v2').MindTreeSnapshot>('v2.mindtree.node.redestill', {
+    tree_id,
+    node_id,
+  })
+
+export const v2MindTreeMergeToMain = (params: {
+  tree_id: string
+  main_plan_md?: string
+  send_to_session?: boolean
+}) =>
+  daemonRpc<{
+    ok: boolean
+    tree_id: string
+    project_id: string
+    session_id: string
+    worktree_id: string
+    markdown: string
+  }>('v2.mindtree.merge_to_main', params)
+
+export const v2MindTreePromoteCampaign = (tree_id: string, node_ids?: string[]) =>
+  daemonRpc<{
+    ok: boolean
+    campaign_id: string
+    dispatched_node_ids: string[]
+    snapshot: import('./types/v2').MindTreeSnapshot
+  }>('v2.mindtree.promote_campaign', { tree_id, node_ids })

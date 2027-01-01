@@ -17,6 +17,7 @@ mod flow_hydration;
 mod gate;
 mod ledger;
 mod memory_lifecycle;
+mod mindtree;
 mod native_sync;
 mod project_main_loop;
 mod run;

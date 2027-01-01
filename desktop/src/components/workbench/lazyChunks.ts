@@ -8,6 +8,7 @@ export const loadCommandPalette = () => import('./CommandPalette')
 export const loadSettingsModal = () => import('../settings/SettingsModal')
 export const loadHandoffDispatchModal = () => import('../acp/HandoffDispatchModal')
 export const loadWorktreeCreateDialog = () => import('./WorktreeCreateDialog')
+export const loadMindTreeOverlay = () => import('../v2/MindTreeOverlay')
 
 export const LazyDiffPanel = lazy(async () => ({
   default: (await loadDiffPanel()).DiffPanel,
@@ -35,6 +36,10 @@ export const LazyHandoffDispatchModal = lazy(async () => ({
 
 export const LazyWorktreeCreateDialog = lazy(async () => ({
   default: (await loadWorktreeCreateDialog()).WorktreeCreateDialog,
+}))
+
+export const LazyMindTreeOverlay = lazy(async () => ({
+  default: (await loadMindTreeOverlay()).MindTreeOverlay,
 }))
 
 const prefetched = new Set<string>()

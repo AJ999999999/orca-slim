@@ -658,6 +658,9 @@ async fn dispatch_inner(
     if method == "v2.ops.worktree_audit" {
         return handle_v2_ops_worktree_audit(state, &params).await;
     }
+    if method.starts_with("v2.mindtree.") {
+        return crate::mindtree::handle_mindtree_rpc(state, method, &params).await;
+    }
     if let Some(v2_res) = crate::v2_rpc::try_handle_v2_rpc(&state.v2, method, &params).await {
         return v2_res.map_err(internal);
     }
@@ -3655,7 +3658,7 @@ fn pick_primary_project_worktree(db: &CoreDb, project: &ProjectRecord) -> Option
         .cloned()
 }
 
-async fn ensure_project_main_session(
+pub(crate) async fn ensure_project_main_session(
     state: &Arc<DaemonState>,
     project: &ProjectRecord,
     requested_model: Option<&str>,
@@ -4234,7 +4237,7 @@ fn load_helm_bot_persona_block(config_root: &Path, bot_id: &str) -> Option<Strin
     Some(format!("\n\n[Bot Persona: @{bot_id}]\n{capped}"))
 }
 
-async fn handle_v2_helm_dispatch_live(
+pub(crate) async fn handle_v2_helm_dispatch_live(
     state: &Arc<DaemonState>,
     params: &Value,
 ) -> Result<Value, (i32, String)> {
@@ -4679,6 +4682,11 @@ async fn handle_v2_helm_dispatch_live(
     let bg_read_only = read_only;
     let bg_pinned_skills = pinned_skills.clone();
     let bg_bot_id = requested_bot_id.clone();
+    let bg_mindtree_ctx = params
+        .get("mindtree_context_block")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .unwrap_or_default();
 
     tokio::spawn(async move {
         let main_lock_handle = if bg_use_project_main {
@@ -4771,7 +4779,7 @@ async fn handle_v2_helm_dispatch_live(
             )
             .unwrap_or_default();
             format!(
-                "{bg_prompt}{persona_part}{wt_directive}{skill_part}{mem_part}{}",
+                "{bg_prompt}{persona_part}{wt_directive}{skill_part}{mem_part}{bg_mindtree_ctx}{}",
                 crate::card_synthesis::summary_contract_footer()
             )
         };
@@ -5018,6 +5026,7 @@ async fn handle_v2_helm_dispatch_live(
             updated_at: sealed_at,
         };
         let _ = bg_state.v2.store.upsert_card(&card);
+        crate::mindtree::sync_node_on_card_ready(&bg_state, &card);
     });
 
     Ok(json!({
@@ -5275,6 +5284,7 @@ async fn resynthesize_card_in_place(
     next_card.payload_json = serde_json::to_string(&payload).map_err(internal)?;
     next_card.updated_at = Utc::now().to_rfc3339();
     state.v2.store.upsert_card(&next_card).map_err(internal)?;
+    crate::mindtree::sync_node_on_card_ready(state, &next_card);
 
     Ok(Some(json!({
         "id": next_card.id,
@@ -5459,7 +5469,7 @@ async fn start_recovery_session_for_card(
     Ok((new_session_id, acp, nid, ctx_prefix))
 }
 
-fn spawn_card_followup_turn(
+pub(crate) fn spawn_card_followup_turn(
     state: Arc<DaemonState>,
     card_id: String,
     session_id_opt: Option<String>,
@@ -6144,6 +6154,9 @@ async fn handle_v2_cards_action_live(
                 )
                 .map_err(internal)?;
             let updated = state.v2.store.get_card(&id).map_err(internal)?;
+            if let Some(ref uc) = updated {
+                crate::mindtree::sync_node_on_card_ready(state, uc);
+            }
             Ok(json!({
                 "ok": true,
                 "precedent_id": precedent_id,
@@ -6205,6 +6218,9 @@ async fn handle_v2_cards_action_live(
                 )
                 .map_err(internal)?;
             let updated = state.v2.store.get_card(&id).map_err(internal)?;
+            if let Some(ref uc) = updated {
+                crate::mindtree::sync_node_on_card_ready(state, uc);
+            }
             Ok(json!({ "ok": true, "card": updated, "resolution": resolution }))
         }
         "revert" => {

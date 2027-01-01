@@ -89,6 +89,49 @@ CREATE TABLE IF NOT EXISTS v2_cards (
     updated_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_v2_cards_mailbox ON v2_cards(mailbox_folder, status, is_flagged DESC, severity, updated_at DESC);
+
+CREATE TABLE IF NOT EXISTS v2_mind_trees (
+    id TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL,
+    campaign_id TEXT,
+    title TEXT NOT NULL,
+    root_node_id TEXT NOT NULL,
+    main_plan_md TEXT NOT NULL DEFAULT '',
+    main_plan_summary TEXT NOT NULL DEFAULT '',
+    main_session_id TEXT,
+    status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active','archived')),
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_v2_mind_trees_proj ON v2_mind_trees(project_id, status, updated_at DESC);
+
+CREATE TABLE IF NOT EXISTS v2_mind_nodes (
+    id TEXT PRIMARY KEY,
+    tree_id TEXT NOT NULL REFERENCES v2_mind_trees(id) ON DELETE CASCADE,
+    parent_id TEXT,
+    sort_order INTEGER NOT NULL DEFAULT 0,
+    role TEXT NOT NULL CHECK (role IN ('root','explore','decision','implement')),
+    status TEXT NOT NULL DEFAULT 'todo' CHECK (status IN ('todo','queued','running','waiting','decided','rejected')),
+    title TEXT NOT NULL,
+    prompt TEXT NOT NULL DEFAULT '',
+    bot_id TEXT,
+    difficulty TEXT NOT NULL DEFAULT 'medium' CHECK (difficulty IN ('easy','medium','difficult')),
+    conclusion TEXT NOT NULL DEFAULT '',
+    conclusion_edited_by_user INTEGER NOT NULL DEFAULT 0,
+    pending_auto_conclusion TEXT,
+    reject_reason TEXT NOT NULL DEFAULT '',
+    ref_node_ids_json TEXT NOT NULL DEFAULT '[]',
+    run_id TEXT,
+    card_id TEXT,
+    session_id TEXT,
+    worktree_id TEXT,
+    dispatch_count INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_v2_mind_nodes_tree ON v2_mind_nodes(tree_id, parent_id, sort_order);
+CREATE INDEX IF NOT EXISTS idx_v2_mind_nodes_run ON v2_mind_nodes(run_id);
+CREATE INDEX IF NOT EXISTS idx_v2_mind_nodes_card ON v2_mind_nodes(card_id);
 "#;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -283,6 +326,101 @@ pub struct CardRow {
     pub updated_at: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MindTreeRow {
+    pub id: String,
+    pub project_id: String,
+    pub campaign_id: Option<String>,
+    pub title: String,
+    pub root_node_id: String,
+    pub main_plan_md: String,
+    pub main_plan_summary: String,
+    pub main_session_id: Option<String>,
+    pub status: String,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+impl From<MindTreeRow> for orca_protocol::MindTreeRecord {
+    fn from(r: MindTreeRow) -> Self {
+        Self {
+            id: r.id,
+            project_id: r.project_id,
+            campaign_id: r.campaign_id,
+            title: r.title,
+            root_node_id: r.root_node_id,
+            main_plan_md: r.main_plan_md,
+            main_plan_summary: r.main_plan_summary,
+            main_session_id: r.main_session_id,
+            status: r.status,
+            created_at: r.created_at,
+            updated_at: r.updated_at,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MindNodeRow {
+    pub id: String,
+    pub tree_id: String,
+    pub parent_id: Option<String>,
+    pub sort_order: i64,
+    pub role: String,
+    pub status: String,
+    pub title: String,
+    pub prompt: String,
+    pub bot_id: Option<String>,
+    pub difficulty: String,
+    pub conclusion: String,
+    pub conclusion_edited_by_user: i64,
+    pub pending_auto_conclusion: Option<String>,
+    pub reject_reason: String,
+    pub ref_node_ids_json: String,
+    pub run_id: Option<String>,
+    pub card_id: Option<String>,
+    pub session_id: Option<String>,
+    pub worktree_id: Option<String>,
+    pub dispatch_count: i64,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+impl MindNodeRow {
+    pub fn ref_node_ids(&self) -> Vec<String> {
+        serde_json::from_str::<Vec<String>>(&self.ref_node_ids_json).unwrap_or_default()
+    }
+}
+
+impl From<MindNodeRow> for orca_protocol::MindNodeRecord {
+    fn from(r: MindNodeRow) -> Self {
+        let ref_node_ids = r.ref_node_ids();
+        Self {
+            id: r.id,
+            tree_id: r.tree_id,
+            parent_id: r.parent_id,
+            sort_order: r.sort_order,
+            role: r.role,
+            status: r.status,
+            title: r.title,
+            prompt: r.prompt,
+            bot_id: r.bot_id,
+            difficulty: r.difficulty,
+            conclusion: r.conclusion,
+            conclusion_edited_by_user: r.conclusion_edited_by_user != 0,
+            pending_auto_conclusion: r.pending_auto_conclusion,
+            reject_reason: r.reject_reason,
+            ref_node_ids,
+            run_id: r.run_id,
+            card_id: r.card_id,
+            session_id: r.session_id,
+            worktree_id: r.worktree_id,
+            dispatch_count: r.dispatch_count,
+            created_at: r.created_at,
+            updated_at: r.updated_at,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum V2Event {
@@ -314,6 +452,17 @@ pub enum V2Event {
     },
     PrecedentCreated { note: NoteRow },
     PrecedentRevoked { id: String, valid_to: String },
+    MindTreeUpserted { tree: MindTreeRow },
+    MindTreeArchived {
+        id: String,
+        status: String,
+        updated_at: String,
+    },
+    MindNodeUpserted { node: MindNodeRow },
+    MindNodeDeleted {
+        tree_id: String,
+        node_ids: Vec<String>,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -331,6 +480,10 @@ pub struct RebuildReport {
     pub runs_count: usize,
     pub notes_count: usize,
     pub cards_count: usize,
+    #[serde(default)]
+    pub mind_trees_count: usize,
+    #[serde(default)]
+    pub mind_nodes_count: usize,
     pub db_path: String,
 }
 
@@ -605,6 +758,139 @@ impl V2Store {
         let cards: i64 = conn.query_row("SELECT COUNT(*) FROM v2_cards", [], |r| r.get(0))?;
         Ok((runs as usize, notes as usize, cards as usize))
     }
+
+    pub fn upsert_mind_tree(&self, tree: &MindTreeRow) -> Result<()> {
+        let env = self.append_event(
+            &tree.project_id,
+            V2Event::MindTreeUpserted { tree: tree.clone() },
+        )?;
+        let conn = self.conn.lock().map_err(|_| anyhow!("orca-core.db lock poisoned"))?;
+        apply_event(&conn, &env.event)?;
+        Ok(())
+    }
+
+    pub fn archive_mind_tree(&self, project_id: &str, tree_id: &str, archived: bool) -> Result<()> {
+        let status = if archived { "archived" } else { "active" }.to_string();
+        let updated_at = Utc::now().to_rfc3339();
+        let env = self.append_event(
+            project_id,
+            V2Event::MindTreeArchived {
+                id: tree_id.to_string(),
+                status,
+                updated_at,
+            },
+        )?;
+        let conn = self.conn.lock().map_err(|_| anyhow!("orca-core.db lock poisoned"))?;
+        apply_event(&conn, &env.event)?;
+        Ok(())
+    }
+
+    pub fn upsert_mind_node(&self, project_id: &str, node: &MindNodeRow) -> Result<()> {
+        let env = self.append_event(
+            project_id,
+            V2Event::MindNodeUpserted { node: node.clone() },
+        )?;
+        let conn = self.conn.lock().map_err(|_| anyhow!("orca-core.db lock poisoned"))?;
+        apply_event(&conn, &env.event)?;
+        Ok(())
+    }
+
+    pub fn delete_mind_nodes(&self, project_id: &str, tree_id: &str, node_ids: &[String]) -> Result<()> {
+        let env = self.append_event(
+            project_id,
+            V2Event::MindNodeDeleted {
+                tree_id: tree_id.to_string(),
+                node_ids: node_ids.to_vec(),
+            },
+        )?;
+        let conn = self.conn.lock().map_err(|_| anyhow!("orca-core.db lock poisoned"))?;
+        apply_event(&conn, &env.event)?;
+        Ok(())
+    }
+
+    pub fn list_mind_trees(&self, project_id: Option<&str>, include_archived: bool) -> Result<Vec<MindTreeRow>> {
+        let conn = self.conn.lock().map_err(|_| anyhow!("orca-core.db lock poisoned"))?;
+        let mut sql = String::from(
+            "SELECT id, project_id, campaign_id, title, root_node_id, main_plan_md,
+                    main_plan_summary, main_session_id, status, created_at, updated_at
+             FROM v2_mind_trees WHERE 1=1",
+        );
+        let mut params_vec: Vec<rusqlite::types::Value> = Vec::new();
+        if let Some(pid) = project_id {
+            sql.push_str(" AND project_id = ?");
+            params_vec.push(pid.to_string().into());
+        }
+        if !include_archived {
+            sql.push_str(" AND status = 'active'");
+        }
+        sql.push_str(" ORDER BY updated_at DESC");
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(params_vec), map_mind_tree_row)?;
+        rows.collect::<rusqlite::Result<Vec<_>>>().map_err(Into::into)
+    }
+
+    pub fn get_mind_tree(&self, tree_id: &str) -> Result<Option<MindTreeRow>> {
+        let conn = self.conn.lock().map_err(|_| anyhow!("orca-core.db lock poisoned"))?;
+        let mut stmt = conn.prepare(
+            "SELECT id, project_id, campaign_id, title, root_node_id, main_plan_md,
+                    main_plan_summary, main_session_id, status, created_at, updated_at
+             FROM v2_mind_trees WHERE id = ?",
+        )?;
+        let mut rows = stmt.query_map([tree_id], map_mind_tree_row)?;
+        match rows.next() {
+            Some(r) => Ok(Some(r?)),
+            None => Ok(None),
+        }
+    }
+
+    pub fn list_mind_nodes(&self, tree_id: &str) -> Result<Vec<MindNodeRow>> {
+        let conn = self.conn.lock().map_err(|_| anyhow!("orca-core.db lock poisoned"))?;
+        let mut stmt = conn.prepare(
+            "SELECT id, tree_id, parent_id, sort_order, role, status, title, prompt,
+                    bot_id, difficulty, conclusion, conclusion_edited_by_user,
+                    pending_auto_conclusion, reject_reason, ref_node_ids_json,
+                    run_id, card_id, session_id, worktree_id, dispatch_count,
+                    created_at, updated_at
+             FROM v2_mind_nodes
+             WHERE tree_id = ?
+             ORDER BY sort_order ASC, created_at ASC",
+        )?;
+        let rows = stmt.query_map([tree_id], map_mind_node_row)?;
+        rows.collect::<rusqlite::Result<Vec<_>>>().map_err(Into::into)
+    }
+
+    pub fn find_mind_node_by_run_or_card(&self, run_id: Option<&str>, card_id: Option<&str>) -> Result<Option<MindNodeRow>> {
+        let conn = self.conn.lock().map_err(|_| anyhow!("orca-core.db lock poisoned"))?;
+        if let Some(cid) = card_id.filter(|s| !s.is_empty()) {
+            let mut stmt = conn.prepare(
+                "SELECT id, tree_id, parent_id, sort_order, role, status, title, prompt,
+                        bot_id, difficulty, conclusion, conclusion_edited_by_user,
+                        pending_auto_conclusion, reject_reason, ref_node_ids_json,
+                        run_id, card_id, session_id, worktree_id, dispatch_count,
+                        created_at, updated_at
+                 FROM v2_mind_nodes WHERE card_id = ? ORDER BY updated_at DESC LIMIT 1",
+            )?;
+            let mut rows = stmt.query_map([cid], map_mind_node_row)?;
+            if let Some(r) = rows.next() {
+                return Ok(Some(r?));
+            }
+        }
+        if let Some(rid) = run_id.filter(|s| !s.is_empty()) {
+            let mut stmt = conn.prepare(
+                "SELECT id, tree_id, parent_id, sort_order, role, status, title, prompt,
+                        bot_id, difficulty, conclusion, conclusion_edited_by_user,
+                        pending_auto_conclusion, reject_reason, ref_node_ids_json,
+                        run_id, card_id, session_id, worktree_id, dispatch_count,
+                        created_at, updated_at
+                 FROM v2_mind_nodes WHERE run_id = ? ORDER BY updated_at DESC LIMIT 1",
+            )?;
+            let mut rows = stmt.query_map([rid], map_mind_node_row)?;
+            if let Some(r) = rows.next() {
+                return Ok(Some(r?));
+            }
+        }
+        Ok(None)
+    }
 }
 
 /// One-time idempotent migration copying legacy `orca.db` (`runs`/`notes`/`cards`) into
@@ -697,7 +983,9 @@ pub fn rebuild_db(data_dir: &Path) -> Result<RebuildReport> {
     let conn = open_configured_db(&db_path)?;
     let tx = conn.unchecked_transaction()?;
     tx.execute_batch(
-        "DELETE FROM v2_cards;
+        "DELETE FROM v2_mind_nodes;
+         DELETE FROM v2_mind_trees;
+         DELETE FROM v2_cards;
          DELETE FROM notes_fts;
          DELETE FROM v2_notes;
          DELETE FROM v2_runs;",
@@ -711,12 +999,16 @@ pub fn rebuild_db(data_dir: &Path) -> Result<RebuildReport> {
     let runs_count: i64 = conn.query_row("SELECT COUNT(*) FROM v2_runs", [], |r| r.get(0))?;
     let notes_count: i64 = conn.query_row("SELECT COUNT(*) FROM v2_notes", [], |r| r.get(0))?;
     let cards_count: i64 = conn.query_row("SELECT COUNT(*) FROM v2_cards", [], |r| r.get(0))?;
+    let mind_trees_count: i64 = conn.query_row("SELECT COUNT(*) FROM v2_mind_trees", [], |r| r.get(0))?;
+    let mind_nodes_count: i64 = conn.query_row("SELECT COUNT(*) FROM v2_mind_nodes", [], |r| r.get(0))?;
 
     Ok(RebuildReport {
         events_replayed,
         runs_count: runs_count as usize,
         notes_count: notes_count as usize,
         cards_count: cards_count as usize,
+        mind_trees_count: mind_trees_count as usize,
+        mind_nodes_count: mind_nodes_count as usize,
         db_path: db_path.to_string_lossy().to_string(),
     })
 }
@@ -957,6 +1249,96 @@ fn apply_event(conn: &Connection, event: &V2Event) -> Result<()> {
                 conn.execute("UPDATE v2_cards SET payload_json = ?1, updated_at = ?2 WHERE id = ?3", params![v, updated_at, id])?;
             }
         }
+        V2Event::MindTreeUpserted { tree } => {
+            conn.execute(
+                "INSERT INTO v2_mind_trees (
+                    id, project_id, campaign_id, title, root_node_id, main_plan_md,
+                    main_plan_summary, main_session_id, status, created_at, updated_at
+                ) VALUES (
+                    ?1, ?2, ?3, ?4, ?5, ?6,
+                    ?7, ?8, ?9, ?10, ?11
+                )
+                ON CONFLICT(id) DO UPDATE SET
+                    project_id = excluded.project_id,
+                    campaign_id = excluded.campaign_id,
+                    title = excluded.title,
+                    root_node_id = excluded.root_node_id,
+                    main_plan_md = excluded.main_plan_md,
+                    main_plan_summary = excluded.main_plan_summary,
+                    main_session_id = excluded.main_session_id,
+                    status = excluded.status,
+                    updated_at = excluded.updated_at",
+                params![
+                    tree.id, tree.project_id, tree.campaign_id, tree.title,
+                    tree.root_node_id, tree.main_plan_md, tree.main_plan_summary,
+                    tree.main_session_id, tree.status, tree.created_at, tree.updated_at
+                ],
+            )?;
+        }
+        V2Event::MindTreeArchived {
+            id,
+            status,
+            updated_at,
+        } => {
+            conn.execute(
+                "UPDATE v2_mind_trees SET status = ?1, updated_at = ?2 WHERE id = ?3",
+                params![status, updated_at, id],
+            )?;
+        }
+        V2Event::MindNodeUpserted { node } => {
+            conn.execute(
+                "INSERT INTO v2_mind_nodes (
+                    id, tree_id, parent_id, sort_order, role, status, title, prompt,
+                    bot_id, difficulty, conclusion, conclusion_edited_by_user,
+                    pending_auto_conclusion, reject_reason, ref_node_ids_json,
+                    run_id, card_id, session_id, worktree_id, dispatch_count,
+                    created_at, updated_at
+                ) VALUES (
+                    ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8,
+                    ?9, ?10, ?11, ?12,
+                    ?13, ?14, ?15,
+                    ?16, ?17, ?18, ?19, ?20,
+                    ?21, ?22
+                )
+                ON CONFLICT(id) DO UPDATE SET
+                    tree_id = excluded.tree_id,
+                    parent_id = excluded.parent_id,
+                    sort_order = excluded.sort_order,
+                    role = excluded.role,
+                    status = excluded.status,
+                    title = excluded.title,
+                    prompt = excluded.prompt,
+                    bot_id = excluded.bot_id,
+                    difficulty = excluded.difficulty,
+                    conclusion = excluded.conclusion,
+                    conclusion_edited_by_user = excluded.conclusion_edited_by_user,
+                    pending_auto_conclusion = excluded.pending_auto_conclusion,
+                    reject_reason = excluded.reject_reason,
+                    ref_node_ids_json = excluded.ref_node_ids_json,
+                    run_id = excluded.run_id,
+                    card_id = excluded.card_id,
+                    session_id = excluded.session_id,
+                    worktree_id = excluded.worktree_id,
+                    dispatch_count = excluded.dispatch_count,
+                    updated_at = excluded.updated_at",
+                params![
+                    node.id, node.tree_id, node.parent_id, node.sort_order,
+                    node.role, node.status, node.title, node.prompt,
+                    node.bot_id, node.difficulty, node.conclusion, node.conclusion_edited_by_user,
+                    node.pending_auto_conclusion, node.reject_reason, node.ref_node_ids_json,
+                    node.run_id, node.card_id, node.session_id, node.worktree_id, node.dispatch_count,
+                    node.created_at, node.updated_at
+                ],
+            )?;
+        }
+        V2Event::MindNodeDeleted { tree_id, node_ids } => {
+            for nid in node_ids {
+                conn.execute(
+                    "DELETE FROM v2_mind_nodes WHERE tree_id = ?1 AND id = ?2",
+                    params![tree_id, nid],
+                )?;
+            }
+        }
     }
     Ok(())
 }
@@ -1036,6 +1418,49 @@ fn map_card_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<CardRow> {
         status: row.get(16)?,
         created_at: row.get(17)?,
         updated_at: row.get(18)?,
+    })
+}
+
+fn map_mind_tree_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<MindTreeRow> {
+    Ok(MindTreeRow {
+        id: row.get(0)?,
+        project_id: row.get(1)?,
+        campaign_id: row.get(2)?,
+        title: row.get(3)?,
+        root_node_id: row.get(4)?,
+        main_plan_md: row.get(5)?,
+        main_plan_summary: row.get(6)?,
+        main_session_id: row.get(7)?,
+        status: row.get(8)?,
+        created_at: row.get(9)?,
+        updated_at: row.get(10)?,
+    })
+}
+
+fn map_mind_node_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<MindNodeRow> {
+    Ok(MindNodeRow {
+        id: row.get(0)?,
+        tree_id: row.get(1)?,
+        parent_id: row.get(2)?,
+        sort_order: row.get(3)?,
+        role: row.get(4)?,
+        status: row.get(5)?,
+        title: row.get(6)?,
+        prompt: row.get(7)?,
+        bot_id: row.get(8)?,
+        difficulty: row.get(9)?,
+        conclusion: row.get(10)?,
+        conclusion_edited_by_user: row.get(11)?,
+        pending_auto_conclusion: row.get(12)?,
+        reject_reason: row.get(13)?,
+        ref_node_ids_json: row.get(14)?,
+        run_id: row.get(15)?,
+        card_id: row.get(16)?,
+        session_id: row.get(17)?,
+        worktree_id: row.get(18)?,
+        dispatch_count: row.get(19)?,
+        created_at: row.get(20)?,
+        updated_at: row.get(21)?,
     })
 }
 

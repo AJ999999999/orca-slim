@@ -551,3 +551,77 @@ export interface OrcaEnvelope {
   droppable_after_final: boolean
   payload: string
 }
+
+// ============================================================================
+// Native MindTree Contracts (mirrors orca-protocol/mindtree.rs)
+// ============================================================================
+
+export type MindNodeRole = 'root' | 'explore' | 'decision' | 'implement'
+
+export type MindNodeStatus =
+  | 'todo'
+  | 'queued'
+  | 'running'
+  | 'waiting'
+  | 'decided'
+  | 'rejected'
+
+export interface MindTreeRecord {
+  id: string
+  project_id: string
+  campaign_id?: string | null
+  title: string
+  root_node_id: string
+  main_plan_md: string
+  main_plan_summary: string
+  main_session_id?: string | null
+  status: 'active' | 'archived' | string
+  created_at: string
+  updated_at: string
+}
+
+export interface MindNodeRecord {
+  id: string
+  tree_id: string
+  parent_id?: string | null
+  sort_order: number
+  role: MindNodeRole
+  status: MindNodeStatus
+  title: string
+  prompt: string
+  bot_id?: string | null
+  difficulty: V2Difficulty
+  conclusion: string
+  conclusion_edited_by_user: boolean
+  pending_auto_conclusion?: string | null
+  reject_reason: string
+  ref_node_ids: string[]
+  run_id?: string | null
+  card_id?: string | null
+  session_id?: string | null
+  worktree_id?: string | null
+  dispatch_count: number
+  created_at: string
+  updated_at: string
+}
+
+export interface MindTreeLinkedCardSummary {
+  id: string
+  title: string
+  kind: string
+  status: string
+  card_status: string
+  isolated_worktree: boolean
+  task_branch?: string | null
+  done: string
+  proof: string
+  can_quick_approve: boolean
+  session_id?: string | null
+  worktree_id?: string | null
+}
+
+export interface MindTreeSnapshot {
+  tree: MindTreeRecord
+  nodes: MindNodeRecord[]
+  linked_cards?: Record<string, MindTreeLinkedCardSummary>
+}

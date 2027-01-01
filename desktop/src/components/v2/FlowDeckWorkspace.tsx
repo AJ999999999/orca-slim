@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { ArrowLeft, Compass } from 'lucide-react'
 import { useLayoutStore } from '../../stores/layoutStore'
+import { useMindTreeStore } from '../../stores/mindTreeStore'
 import { useV2Store } from '../../stores/v2Store'
 import { useWorkspaceStore } from '../../stores/workspaceStore'
 import type { FlowCard, PinnedAnnotation, V2CardRecord } from '../../types/v2'
@@ -166,6 +167,7 @@ export function FlowDeckWorkspace() {
   const activeProjectId = useWorkspaceStore((s) => s.activeProjectId)
   const activeProject = useWorkspaceStore((s) => s.projects.find((p) => p.id === activeProjectId) ?? null)
   const setDagDrawerOpen = useLayoutStore((s) => s.setDagDrawerOpen)
+  const setMindTreeOverlayOpen = useLayoutStore((s) => s.setMindTreeOverlayOpen)
   const focusHelmComposer = useLayoutStore((s) => s.focusHelmComposer)
   const activeWorkspace = useLayoutStore((s) => s.activeWorkspace)
   const setActiveWorkspace = useLayoutStore((s) => s.setActiveWorkspace)
@@ -507,6 +509,12 @@ export function FlowDeckWorkspace() {
             onReclassifyCard={(targetKind) => void reclassifyCard(activeCard.id, targetKind)}
             onReply={(text) => replyToCard(activeCard.id, text)}
             onOpenLiveChat={() => openLiveChatForCard(activeCard.id)}
+            onForkToMindTree={() => {
+              const rec = cards.find((c) => c.id === activeCard.id)
+              if (!rec) return
+              void useMindTreeStore.getState().forkFromCard(rec)
+              setMindTreeOverlayOpen(true)
+            }}
             onInspectDag={() => setDagDrawerOpen(true)}
             onEscapeHatch={() => setDagDrawerOpen(true)}
             selectedOptionIndex={selectedOptionIndex}

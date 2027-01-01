@@ -791,7 +791,8 @@ fn strip_turn_memory_envelope(content: &str) -> String {
 
 pub(crate) fn strip_orca_kernel_prefix(content: &str) -> String {
     let without_mem = strip_turn_memory_envelope(content);
-    let content = without_mem.as_str();
+    let without_mt = crate::mindtree::strip_mindtree_context_block(&without_mem);
+    let content = without_mt.as_str();
     if !content.starts_with("## Orca Workspace Context") {
         return content.to_string();
     }

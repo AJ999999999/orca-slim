@@ -14,6 +14,7 @@ import { registerCommands, useCommandRegistry } from './stores/commandRegistry'
 import { useEditorStore } from './stores/editorStore'
 import { useGitStore } from './stores/gitStore'
 import { initLayoutBridgeSync, useLayoutStore } from './stores/layoutStore'
+import { initMindTreeEventSync, useMindTreeStore } from './stores/mindTreeStore'
 import { initSchedulerEventSync, useSchedulerStore } from './stores/schedulerStore'
 import { useTerminalStore } from './stores/terminalStore'
 import { useV2Store } from './stores/v2Store'
@@ -46,6 +47,13 @@ export function App() {
       if (qs.get('drawer') === 'dag') {
         useLayoutStore.getState().setDagDrawerOpen(true)
       }
+      if (qs.get('overlay') === 'mindtree') {
+        if (qs.get('mtview') === 'outline') {
+          useMindTreeStore.getState().setViewMode('outline')
+        }
+        useMindTreeStore.getState().applySeedIfStandalone()
+        useLayoutStore.getState().setMindTreeOverlayOpen(true)
+      }
       if (qs.get('modal') === 'settings') {
         useLayoutStore.getState().openSettings('project')
       }
@@ -76,6 +84,7 @@ export function App() {
     const stopWorkspaceSync = initWorkspaceEventSync()
     const stopSchedulerSync = initSchedulerEventSync()
     const stopAmbientSync = initAmbientSync()
+    const stopMindTreeSync = initMindTreeEventSync()
     const stopMenuSync = eventBus.subscribe('menu.command', ({ id }) => {
       void useCommandRegistry.getState().execute(id)
     })
@@ -87,7 +96,7 @@ export function App() {
       void useV2Store.getState().refreshFromDaemon().then(() => {
         // Put Helm Command in the driver seat on empty-queue startup (no explicit URL seed).
         const qs = new URLSearchParams(window.location.search)
-        if (qs.get('card') || qs.get('workspace') || qs.get('drawer') || qs.get('modal')) return
+        if (qs.get('card') || qs.get('workspace') || qs.get('drawer') || qs.get('modal') || qs.get('overlay')) return
         const ls = useLayoutStore.getState()
         if (ls.hasUserSelectedWorkspace || ls.activeWorkspace !== 'flow') return
         const pending = useV2Store.getState().cards.filter((c) => {
@@ -131,6 +140,7 @@ export function App() {
       stopWorkspaceSync()
       stopSchedulerSync()
       stopAmbientSync()
+      stopMindTreeSync()
       stopMenuSync()
     }
   }, [refresh])
@@ -181,6 +191,15 @@ export function App() {
         shortcut: 'Ctrl+3',
         keywords: ['dag', 'campaign', 'pipeline', 'graph', 'drawer'],
         run: () => useLayoutStore.getState().toggleDagDrawer(),
+      },
+      {
+        id: 'workbench.toggleMindTree',
+        title: 'Open MindTree',
+        subtitle: 'Branching Explore / Decision / Implement workspace with 1-line rollups',
+        category: 'Workspace',
+        shortcut: 'Ctrl+Shift+T',
+        keywords: ['mindtree', 'tree', 'branch', 'plan', 'explore', 'decision'],
+        run: () => useLayoutStore.getState().toggleMindTreeOverlay(),
       },
       {
         id: 'workbench.toggleCommandPalette',
@@ -399,6 +418,8 @@ export function App() {
             ls.setReturnContext(null)
             if (ctx.from === 'flow' && ctx.cardId) {
               useV2Store.getState().openFlowCard(ctx.cardId)
+            } else if (ctx.from === 'mindtree') {
+              useLayoutStore.getState().setMindTreeOverlayOpen(true)
             } else {
               ls.setActiveWorkspace(ctx.from)
             }
@@ -476,6 +497,9 @@ export function App() {
         } else if (key === 'p') {
           e.preventDefault()
           useLayoutStore.getState().toggleCommandPalette()
+        } else if (key === 't') {
+          e.preventDefault()
+          useLayoutStore.getState().toggleMindTreeOverlay()
         }
       }
     }

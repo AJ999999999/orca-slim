@@ -9,6 +9,7 @@ import {
   type GitChangedNotification,
   type MailboxEventNotification,
   type MenuCommandNotification,
+  type MindTreeUpdatedNotification,
   type NotificationTopic,
   type PtyOutputNotification,
   type SchedulerStateNotification,
@@ -32,6 +33,7 @@ export interface EventPayloadMap {
   'work_item.changed': WorkItemChangedNotification
   'work_item.progress': WorkItemProgressNotification
   'scheduler.state': SchedulerStateNotification
+  'v2.mindtree.updated': MindTreeUpdatedNotification
 }
 
 export type EventMethod = keyof EventPayloadMap
@@ -54,6 +56,7 @@ const DAEMON_TOPICS = new Set<EventMethod>([
   TOPIC_WORK_ITEM_CHANGED,
   TOPIC_WORK_ITEM_PROGRESS,
   'scheduler.state',
+  'v2.mindtree.updated',
 ])
 
 function matchesFilter(topic: EventMethod, params: unknown, filters?: SubscriptionFilters): boolean {

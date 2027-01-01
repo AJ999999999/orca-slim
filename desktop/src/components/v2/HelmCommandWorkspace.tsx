@@ -18,6 +18,7 @@ import {
 } from 'lucide-react'
 import { skillList } from '../../rpc'
 import { useLayoutStore } from '../../stores/layoutStore'
+import { useMindTreeStore } from '../../stores/mindTreeStore'
 import { useV2Store } from '../../stores/v2Store'
 import { useWorkspaceStore } from '../../stores/workspaceStore'
 import type { V2CardRecord, V2RunRecord } from '../../types/v2'
@@ -95,6 +96,7 @@ export function HelmCommandWorkspace() {
   const settingsOpen = useLayoutStore((s) => s.settingsOpen)
   const openSettings = useLayoutStore((s) => s.openSettings)
   const setActiveWorkspace = useLayoutStore((s) => s.setActiveWorkspace)
+  const setMindTreeOverlayOpen = useLayoutStore((s) => s.setMindTreeOverlayOpen)
 
   const [draft, setDraft] = useState('')
   const [pinnedProjectId, setPinnedProjectId] = useState<string | null>(null)
@@ -143,6 +145,7 @@ export function HelmCommandWorkspace() {
     Array<
       | { kind: 'bot'; id: HelmBotId; label: string; name: string; detail: string; insert: string }
       | { kind: 'project'; id: string; label: string; name: string; detail: string; insert: string }
+      | { kind: 'command'; id: string; label: string; name: string; detail: string; insert: string }
     >
   >(() => {
     const bots = botCandidates.map((b) => ({
@@ -161,7 +164,23 @@ export function HelmCommandWorkspace() {
       detail: c.project.root_path,
       insert: `/${c.shortSlug} `,
     }))
-    return draft.trimStart().startsWith('@') ? [...bots, ...projs] : projs
+    const trimmedStart = draft.trimStart()
+    const cmds =
+      trimmedStart.startsWith('/') &&
+      !/\s/.test(trimmedStart) &&
+      'tree'.startsWith(trimmedStart.slice(1).toLowerCase())
+        ? [
+            {
+              kind: 'command' as const,
+              id: 'tree',
+              label: '/tree',
+              name: 'MindTree',
+              detail: 'Open or create a branching decision tree',
+              insert: '/tree ',
+            },
+          ]
+        : []
+    return trimmedStart.startsWith('@') ? [...bots, ...projs] : [...cmds, ...projs]
   }, [botCandidates, slashCandidates, draft])
   const routeMatch = useMemo(
     () => detectProjectTarget(draft, projects, pinnedProject ?? activeProject),
@@ -406,6 +425,25 @@ export function HelmCommandWorkspace() {
   }
 
   const handleSubmit = () => {
+    const trimmedDraft = draft.trim()
+    const treeMatch = /^\/tree(?:\s+([\s\S]*))?$/i.exec(trimmedDraft)
+    if (treeMatch) {
+      const topic = (treeMatch[1] ?? '').trim()
+      const mt = useMindTreeStore.getState()
+      setLocalHint(null)
+      setDraft('')
+      if (topic) {
+        void mt.createTree({
+          project_id: routeMatch.project?.id ?? activeProjectId ?? undefined,
+          title: topic,
+        })
+      } else {
+        void mt.refreshList(routeMatch.project?.id ?? activeProjectId ?? undefined)
+      }
+      setMindTreeOverlayOpen(true)
+      return
+    }
+
     const rawPrompt = routeMatch.cleanedPrompt
     const prompt = pending.withTextFiles(rawPrompt)
     const images = pending.dispatchImages()

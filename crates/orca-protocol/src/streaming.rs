@@ -12,6 +12,7 @@ pub const TOPIC_MAILBOX_EVENT: &str = "mailbox.event";
 pub const TOPIC_WORK_ITEM_CHANGED: &str = "work_item.changed";
 pub const TOPIC_WORK_ITEM_PROGRESS: &str = "work_item.progress";
 pub const TOPIC_SCHEDULER_STATE: &str = "scheduler.state";
+pub const TOPIC_MINDTREE_UPDATED: &str = "v2.mindtree.updated";
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SubscriptionFilters {
@@ -162,6 +163,8 @@ pub enum DaemonNotification {
     WorkItemProgress(WorkItemProgressNotification),
     #[serde(rename = "scheduler.state")]
     SchedulerState(SchedulerStateNotification),
+    #[serde(rename = "v2.mindtree.updated")]
+    MindTreeUpdated(crate::MindTreeUpdatedNotification),
 }
 
 impl DaemonNotification {
@@ -176,6 +179,7 @@ impl DaemonNotification {
             Self::WorkItemChanged { .. } => TOPIC_WORK_ITEM_CHANGED,
             Self::WorkItemProgress(_) => TOPIC_WORK_ITEM_PROGRESS,
             Self::SchedulerState(_) => TOPIC_SCHEDULER_STATE,
+            Self::MindTreeUpdated(_) => TOPIC_MINDTREE_UPDATED,
         }
     }
 
@@ -209,6 +213,7 @@ impl DaemonNotification {
             }),
             Self::WorkItemProgress(p) => serde_json::to_value(p).unwrap_or(Value::Null),
             Self::SchedulerState(p) => serde_json::to_value(p).unwrap_or(Value::Null),
+            Self::MindTreeUpdated(p) => serde_json::to_value(p).unwrap_or(Value::Null),
         };
         RpcNotification::new(self.topic(), params)
     }
@@ -301,6 +306,7 @@ impl SubscriptionFilter {
                     || self.filters.work_item_ids.iter().any(|x| x == &p.work_item_id)
             }
             DaemonNotification::SchedulerState(_) => true,
+            DaemonNotification::MindTreeUpdated(_) => true,
         }
     }
 }
