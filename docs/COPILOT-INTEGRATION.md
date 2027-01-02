@@ -38,7 +38,7 @@ flowchart TB
   subgraph OrcaHome["Orca Slim Runtime State (~/.orca-slim/)"]
     CORE_DB[("orca-core.db (WAL SSOT + v2_runs, v2_notes, v2_cards <- events.jsonl)")]
     IDX_DB[("orca-index.db (Rebuildable Vault FTS5 + signals)")]
-    MEM["memory/ (lessons.md, proposals/, rules/, projects/*/STATE.md)"]
+    MEM["memory/ (lessons.md, envs/<domain>.md, proposals/, rules/, projects/*/STATE.md)"]
   end
 
   DEPLOY -->|"--apply (merge-safe + manifest + backup + canary)"| CopilotHome
@@ -61,7 +61,7 @@ flowchart TB
 | **`d:\Workspace\copilot`** | Version-controlled base Copilot v7 setup: core instructions, 7 daily-job skills + 3 orthogonal packs, Layer-0 hook guard, tuned `settings.json`, `lsp-config.json`, `platform/1.0.129/` (plus historical `1.0.121/`) contract snapshots, `evals/`, and `tools/validate_setup.py` / `tools/deploy.py`. | Runtime logs, session state, machine-local `hooks/orca.json`, or Orca's local `orca-memory` entry in `~/.copilot/mcp-config.json`. |
 | **`~/.copilot/`** | Live Copilot CLI runtime home populated by `deploy.py`: deployed setup files + `setup-manifest.json`, live `session-state/`, `session-store.db`, plugin data, Orca's `<!-- orca-soul -->` tail block, and machine-local `mcp-config.json`. | Orca's runtime SQLite databases or task worktrees. |
 | **`d:\Workspace\orca-slim`** | Orca Slim v2.2 application code: 9-crate Rust workspace, `desktop/` Electron + React UI, `orca-daemon.toml`, `bots/{lead,worker,ea}/`, `skills/`, `evals/`, and `scripts/visual-check.mjs` / `guardrails.mjs` / `build.ps1`. | Personal session transcripts or secret tokens. |
-| **`~/.orca-slim/`** | Local runtime state (**2-DB split**): `orca-core.db` (runtime SSOT including `v2_runs`/`v2_notes`/`v2_cards` projected from `projects/*/events.jsonl`), `orca-index.db` (rebuildable FTS5 + signals), scrollback checkpoints, and `memory/` (`lessons.md`, `proposals/`, `rules/`, `projects/*/STATE.md`). | Source-controlled setup files. |
+| **`~/.orca-slim/`** | Local runtime state (**2-DB split**): `orca-core.db` (runtime SSOT including `v2_runs`/`v2_notes`/`v2_cards` projected from `projects/*/events.jsonl`), `orca-index.db` (rebuildable FTS5 + signals), scrollback checkpoints, `heuristics/<slug>/` compiled System-1 solvers, and `memory/` (`lessons.md`, `envs/<domain>.md`, `proposals/`, `rules/`, `projects/*/STATE.md`). | Source-controlled setup files. |
 
 ---
 
@@ -89,8 +89,9 @@ Replaces blanket `high`-effort burn with tiered effort and enables `1.0.123–1.
 ### 2.3 Layer-0 Guardrails & Fast Execution
 
 * **Mutating-tool `matcher`:** Both `PreToolUse` and `PostToolUse` scope execution to mutating tools (`Bash|Edit|Write|NotebookEdit|powershell|bash|shell|edit|create|apply_patch|edit_file|write_file`); read-only calls skip spawning Python (0 ms overhead).
+* **`SessionStart`/`Stop` 0ms Fast-Exit for Stateless JSON Roles:** `guardrails.json` and `copilot_hook_guard.py` short-circuit immediately with `{}` when `ORCA_BOT_ROLE` is `critic`, `clerk`, or `first_mate`, eliminating Python startup latency and injected prose on stateless JSON-only calls.
 * **`PostToolUse` Bot Short-Circuit:** Headless Orca workers (`ORCA_BOT_ROLE` set) skip `PostToolUse` overhead while interactive CLI sessions keep full `Stop` verification gates (`npm/pnpm/yarn --prefix ... build|test|lint`, `cargo build|check|test|clippy`, `dotnet build|test`, `pytest`, `visual-check.mjs`).
-* **Platform-Boundary Attribution:** Approval tokens (`ORCA_APPROVAL_FILE`) and `action_outbox` executions require an authenticated local IPC call over `\\.\pipe\orca-slim-daemon` — spoofed approval strings inside untrusted Jira/MR text never execute (verified continuously by `orca-cli chaos-drill`).
+* **Platform-Boundary Attribution & Named Pipe Capability Token:** `orca-daemon` consumes `ORCA_UI_CAPABILITY_TOKEN` once on boot (removing it immediately from process env so ACP workers, PTYs, and heuristic scripts never inherit it; generating a 256-bit in-memory token if unset). Protected mutating/approval RPCs (`v2.cards.action`, `outbox.decide`/`outbox.approve`, `memory.{approve_soul_rule,promote_env,promote_to_repo,graduate}`, `v2.heuristics.{approve,deprecate,recompile}`, `daemon.shutdown`, and human/global/`trusted_kernel` `knowledge.promote`) require constant-time validation of `cap_token` — spoofed approval strings inside untrusted Jira/MR text or sandboxed scripts never execute. Electron probes `system.verify_cap` on startup and cleanly replaces any orphaned daemon holding a stale token.
 
 | Rule | Default Mode | Behavior |
 | :--- | :--- | :--- |
@@ -108,7 +109,7 @@ Dispatching from **Helm Command** (`v2.helm.dispatch`; legacy `v2.first_mate.dis
 * **`PermissionMode::FullAccess`** (no interactive stalls; Layer-0 guardrails in `guardrails.json` stay active).
 * **Tier-mapped effort:** `Easy → low`, `Medium → medium`, `Difficult → high`.
 * **Native `@bot` routing in Helm:** `@ea`, `@lead`, and `@worker` load persona blocks directly from `bots/{id}/SOUL.md` (`@ea` enforces `read_only = true` and skips worktree creation).
-* **Profile-scoped `--available-tools`:** Read-only `/ask` queries, `@ea` audits, and isolated critic runs strip write/shell tools (preserving `run_program` when programmatic tool calling is active).
+* **Profile-scoped `--available-tools` & Non-Serializing Concurrency:** Parallel dispatches (`N > 1`) and read-only tasks (`@ea` / `/ask`) always run on isolated pooled ACP sessions instead of serializing on the single `FullAccess` project main-session lock. Read-only workers enforce `PermissionMode::Ask` and **`copilot_strict_readonly_tools()`** (`view`, `grep`, `glob` — explicitly excluding `web_fetch`, shell, and write/edit tools). Stateless `first_mate` turns run with hard zero-tool isolation (`--no-custom-instructions`, `--disable-builtin-mcps`, `--disable-mcp-server orca-memory`, `--trust-folder`, `--excluded-tools`, `--deny-tool`, `COPILOT_PLUGIN_DIR_ONLY=true`, `ORCA_BOT_ROLE=clerk`).
 * **Structured intake prefixes:**
   * **`/jira KEY ...`** — Tags ticket payload as `UntrustedExternal` and auto-pins `issue-triage` + `sre-diagnostics`.
   * **`/all ...`** — Triggers cross-project worktree audit (`v2.ops.worktree_audit`).
