@@ -141,6 +141,19 @@ pub fn record_workflow_signature(
             let _ = state
                 .index_db
                 .mark_synaptic_promoted(&tag.insight.id, "workflow_seen>=2", now_ms);
+            crate::heuristics::record_workflow_fixture_candidate(
+                state.v2.store.data_dir(),
+                trimmed,
+                app_id,
+                json!({
+                    "prompt": summary,
+                    "app_id": app_id,
+                    "bot_id": bot_id,
+                    "signature": trimmed,
+                }),
+                Some(work_item_id),
+                now_ms,
+            );
         }
     }
     Some(tag)

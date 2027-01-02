@@ -28,6 +28,8 @@ pub struct RpcRequest {
     pub method: String,
     #[serde(default)]
     pub params: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cap_token: Option<String>,
 }
 
 impl RpcRequest {
@@ -37,7 +39,13 @@ impl RpcRequest {
             id: id.into(),
             method: method.into(),
             params,
+            cap_token: None,
         }
+    }
+
+    pub fn with_cap_token(mut self, token: Option<String>) -> Self {
+        self.cap_token = token.filter(|t| !t.trim().is_empty());
+        self
     }
 }
 

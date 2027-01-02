@@ -308,7 +308,11 @@ where
 }
 
 async fn call_daemon(endpoint: &str, method: &str, params: Value) -> Result<Value> {
-    let req = RpcRequest::new(1, method, params);
+    let cap_token = std::env::var("ORCA_UI_CAPABILITY_TOKEN")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let req = RpcRequest::new(1, method, params).with_cap_token(cap_token);
     let resp = {
         #[cfg(windows)]
         {

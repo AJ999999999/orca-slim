@@ -2216,9 +2216,8 @@ async fn run_claimed_work_item_inner(
         None,
     );
 
-    // Deterministic solver tier: a work item that declares a known `payload.solver` kind is
-    // solved in-process, bypassing both the writer and critic LLM turns. Unknown or failing
-    // solvers fall back to the normal LLM pipeline.
+    // Deterministic solver tier: built-in `payload.solver` first, then dynamic active heuristics.
+    // Unknown or failing solvers fall back to the normal LLM pipeline (recording a regression fixture).
     let solver_outcome = match crate::solver::select(&item) {
         Some(spec) => match crate::solver::solve(&spec, &item, &cwd) {
             Ok(outcome) => Some(outcome),
@@ -2232,12 +2231,65 @@ async fn run_claimed_work_item_inner(
         },
         None => {
             if let Some(declared) = crate::solver::declared_solver_kind(&item) {
-                warn!(
-                    "work item {} declares unknown solver '{declared}'; falling back to LLM turns",
-                    item.id
-                );
+                let h_slug = declared.strip_prefix("heuristic:").unwrap_or(&declared);
+                if let Some(loaded) = crate::heuristics::find_active_by_slug(
+                    state.v2.store.data_dir(),
+                    Some(&cwd),
+                    h_slug,
+                ) {
+                    let h_input = serde_json::json!({
+                        "prompt": item.title,
+                        "work_item_id": item.id,
+                        "app_id": item.app_id,
+                        "payload": item.payload,
+                    });
+                    match crate::heuristics::verify_and_execute_heuristic(
+                        &loaded,
+                        &h_input,
+                        &cwd,
+                        false,
+                    ) {
+                        Ok(res) => Some(crate::solver::SolverOutcome {
+                            kind: res.slug,
+                            version: res.version.to_string(),
+                            output: res.output,
+                            claims: res
+                                .claims
+                                .into_iter()
+                                .map(|c| orca_protocol::ClaimCheck {
+                                    claim: c,
+                                    verdict: orca_protocol::ClaimVerdict::Pass,
+                                    evidence: Some(res.evidence.clone()),
+                                })
+                                .collect(),
+                            output_sha256: res.output_sha256,
+                        }),
+                        Err(err) => {
+                            if !matches!(err, crate::heuristics::HeuristicExecError::Tampered(_)) {
+                                let _ = crate::heuristics::append_regression_fixture(
+                                    &loaded.dir,
+                                    &h_input,
+                                    Some(&item.id),
+                                    &err.to_string(),
+                                );
+                            }
+                            warn!(
+                                "dynamic heuristic '{}' failed for {}: {err}; falling back to LLM turns",
+                                h_slug, item.id
+                            );
+                            None
+                        }
+                    }
+                } else {
+                    warn!(
+                        "work item {} declares unknown solver '{declared}'; falling back to LLM turns",
+                        item.id
+                    );
+                    None
+                }
+            } else {
+                None
             }
-            None
         }
     };
 
@@ -3448,6 +3500,7 @@ mod tests {
             acp_pool: Arc::new(orca_acp::WarmAcpPool::default()),
             suspended_sessions: Arc::new(orca_acp::SuspendedSessionRegistry::default()),
             first_mate: Arc::new(crate::first_mate::FirstMateRuntime::disabled()),
+            ui_capability_token: None,
             v2: {
                 let v2_dir = std::env::temp_dir().join(format!("orca-v2-test-{}", uuid::Uuid::new_v4().simple()));
                 Arc::new(crate::v2_rpc::V2Runtime::init(&v2_dir, &v2_dir, &v2_dir.join("ledger")).unwrap())

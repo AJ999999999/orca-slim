@@ -14,6 +14,7 @@ import { useSettingsStore } from '../../stores/settingsStore'
 import { useWorkspaceStore } from '../../stores/workspaceStore'
 import { CopilotSessionsCatalog } from '../acp/CopilotSessionsModal'
 import { BotStudioPanel } from '../v2/BotStudioPanel'
+import { HeuristicsTab } from './HeuristicsTab'
 import { HooksTab } from './HooksTab'
 import { McpServersTab } from './McpServersTab'
 import { ModelRoutingTab } from './ModelRoutingTab'
@@ -34,7 +35,7 @@ export function SettingsModal() {
   const activeProject = projects.find((p) => p.id === activeProjectId) ?? null
 
   const [mcpExpanded, setMcpExpanded] = useState(false)
-  const [skillsSubTab, setSkillsSubTab] = useState<'skills' | 'bots' | 'schedules'>('skills')
+  const [skillsSubTab, setSkillsSubTab] = useState<'skills' | 'heuristics' | 'bots' | 'schedules'>('skills')
 
   useEffect(() => {
     if (!open) return
@@ -198,6 +199,15 @@ export function SettingsModal() {
                     <button
                       type="button"
                       role="tab"
+                      aria-selected={skillsSubTab === 'heuristics'}
+                      className={`fd-mode-btn ${skillsSubTab === 'heuristics' ? 'active' : ''}`}
+                      onClick={() => setSkillsSubTab('heuristics')}
+                    >
+                      Heuristics
+                    </button>
+                    <button
+                      type="button"
+                      role="tab"
                       aria-selected={skillsSubTab === 'bots'}
                       className={`fd-mode-btn ${skillsSubTab === 'bots' ? 'active' : ''}`}
                       onClick={() => setSkillsSubTab('bots')}
@@ -217,6 +227,8 @@ export function SettingsModal() {
 
                   {skillsSubTab === 'skills' ? (
                     <SkillsTab project={activeProject} />
+                  ) : skillsSubTab === 'heuristics' ? (
+                    <HeuristicsTab project={activeProject} />
                   ) : skillsSubTab === 'bots' ? (
                     <BotStudioPanel />
                   ) : (

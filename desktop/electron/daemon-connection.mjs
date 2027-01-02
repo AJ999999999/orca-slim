@@ -1,10 +1,11 @@
 import net from 'node:net'
 
 export class DaemonConnection {
-  constructor({ endpoint, ensureDaemonRunning = async () => true, onEvent = () => {} }) {
+  constructor({ endpoint, ensureDaemonRunning = async () => true, onEvent = () => {}, capToken = null }) {
     this.endpoint = endpoint
     this.ensureDaemonRunning = ensureDaemonRunning
     this.onEvent = onEvent
+    this.capToken = typeof capToken === 'string' && capToken.trim() ? capToken.trim() : null
     this.sock = null
     this.buf = ''
     this.nextId = 1
@@ -126,7 +127,9 @@ export class DaemonConnection {
       }, timeoutMs)
       this.pending.set(id, { resolve, reject, timer })
       try {
-        this.sock.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n')
+        const frame = { jsonrpc: '2.0', id, method, params }
+        if (this.capToken) frame.cap_token = this.capToken
+        this.sock.write(JSON.stringify(frame) + '\n')
       } catch (err) {
         this.pending.delete(id)
         clearTimeout(timer)

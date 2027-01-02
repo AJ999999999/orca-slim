@@ -83,6 +83,7 @@ export function SkillsTab({ project }: Props) {
       secret_connectors: project.config?.secret_connectors ?? {},
       symlink_paths: project.config?.symlink_paths ?? [],
       instructions_path: project.config?.instructions_path ?? null,
+      workspace_domain: project.config?.workspace_domain ?? null,
       mcp_servers: project.config?.mcp_servers ?? [],
       formatter: project.config?.formatter ?? null,
       disabled_skills: nextDisabled,

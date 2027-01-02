@@ -325,6 +325,19 @@ failure_boundary: Verify every artifact path on disk before claiming completion;
                         report.skill_proposals_drafted += 1;
                     }
                 }
+                let heuristic_root = ledger_dir.parent().unwrap_or(ledger_dir);
+                crate::heuristics::record_workflow_fixture_candidate(
+                    heuristic_root,
+                    &format!("{proj_display}-{wf_sig}"),
+                    &proj_display,
+                    serde_json::json!({
+                        "prompt": one_line(&first.quote, 220),
+                        "project": proj_display,
+                        "signature": wf_sig,
+                    }),
+                    Some(&first.evidence_ref),
+                    now_ms,
+                );
             }
             continue;
         }

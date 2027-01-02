@@ -1691,3 +1691,100 @@ export const v2MindTreePromoteCampaign = (tree_id: string, node_ids?: string[]) 
     dispatched_node_ids: string[]
     snapshot: import('./types/v2').MindTreeSnapshot
   }>('v2.mindtree.promote_campaign', { tree_id, node_ids })
+
+export interface HeuristicEvalReport {
+  version: number
+  tested_sha256: string
+  passed: number
+  total: number
+  pass_rate: number
+  median_ms: number
+  failures: Array<{ fixture_id: string; reason: string }>
+  evaluated_at: string
+}
+
+export interface HeuristicSummary {
+  id: string
+  version: number
+  scope: string
+  runtime: 'python' | 'node' | string
+  entry: string
+  description: string
+  triggers: string[]
+  timeout_ms: number
+  max_memory_mb: number
+  sha256: string
+  live_sha256: string
+  sha256_valid: boolean
+  status: 'draft' | 'active' | 'deprecated' | string
+  approved_at?: string | null
+  approved_by?: string | null
+  fixture_count: number
+  failing_fixture_count: number
+  eval_report?: HeuristicEvalReport | null
+  dir_path: string
+  source_layer: string
+  script_preview: string
+}
+
+export interface HeuristicListResponse {
+  heuristics: HeuristicSummary[]
+  runtimes: { python?: string | null; node?: string | null }
+}
+
+export const v2HeuristicsList = (project_id?: string | null) =>
+  daemonRpc<HeuristicListResponse>('v2.heuristics.list', project_id ? { project_id } : {})
+
+export const v2HeuristicsPropose = (params: {
+  slug: string
+  runtime: 'python' | 'node'
+  description?: string
+  triggers?: string[]
+  scope?: string
+  script?: string
+  project_id?: string
+}) => daemonRpc<{ ok: boolean; heuristic: HeuristicSummary }>('v2.heuristics.propose', params)
+
+export const v2HeuristicsCompile = (params: {
+  slug: string
+  script?: string
+  bump_version?: boolean
+  project_id?: string
+}) =>
+  daemonRpc<{
+    ok: boolean
+    heuristic: HeuristicSummary
+    eval_report: HeuristicEvalReport
+    review_card_id?: string | null
+  }>('v2.heuristics.compile', params)
+
+export const v2HeuristicsApprove = (params: {
+  slug: string
+  approved_by?: string
+  project_id?: string
+}) => daemonRpc<{ ok: boolean; heuristic: HeuristicSummary }>('v2.heuristics.approve', params)
+
+export const v2HeuristicsDeprecate = (params: { slug: string; project_id?: string }) =>
+  daemonRpc<{ ok: boolean; heuristic: HeuristicSummary }>('v2.heuristics.deprecate', params)
+
+export const v2HeuristicsRun = (params: {
+  slug: string
+  prompt?: string
+  input?: Record<string, unknown>
+  allow_draft?: boolean
+  project_id?: string
+}) =>
+  daemonRpc<{
+    ok: boolean
+    result: {
+      slug: string
+      version: number
+      sha256: string
+      output_sha256: string
+      evidence: string
+      summary: string
+      details: string[]
+      output: string
+      latency_ms: number
+    }
+  }>('v2.heuristics.run', params)

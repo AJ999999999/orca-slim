@@ -16,6 +16,7 @@ mod events;
 mod first_mate;
 mod flow_hydration;
 mod gate;
+mod heuristics;
 mod ledger;
 mod memory_lifecycle;
 mod mindtree;
@@ -115,6 +116,20 @@ async fn main() -> Result<()> {
         .map(PathBuf::from)
         .unwrap_or_else(|_| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
     let first_mate = Arc::new(first_mate::FirstMateRuntime::init(&data_dir, &config_root));
+    // Read UI capability token once and remove it immediately from process env so no child
+    // (ACP worker, PTY shell, or heuristic script) can ever inherit it.
+    let ui_capability_token = std::env::var("ORCA_UI_CAPABILITY_TOKEN")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| {
+            format!(
+                "{}{}",
+                uuid::Uuid::new_v4().simple(),
+                uuid::Uuid::new_v4().simple()
+            )
+        });
+    std::env::remove_var("ORCA_UI_CAPABILITY_TOKEN");
     let v2 = Arc::new(v2_rpc::V2Runtime::init(&data_dir, &config_root, &ledger_dir)?);
 
     let state = Arc::new(DaemonState {
@@ -141,6 +156,7 @@ async fn main() -> Result<()> {
         acp_pool: Arc::new(orca_acp::WarmAcpPool::default()),
         suspended_sessions: Arc::new(orca_acp::SuspendedSessionRegistry::default()),
         first_mate,
+        ui_capability_token: Some(ui_capability_token),
         v2,
         shutdown: Arc::new(Notify::new()),
     });

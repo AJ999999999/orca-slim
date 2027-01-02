@@ -1,5 +1,6 @@
 import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, nativeTheme, session, shell } from 'electron'
 import { spawn } from 'node:child_process'
+import crypto from 'node:crypto'
 import fs from 'node:fs'
 import net from 'node:net'
 import os from 'node:os'
@@ -19,6 +20,9 @@ const endpoint =
     : path.join(process.env.XDG_RUNTIME_DIR || os.tmpdir(), 'orca-slim-daemon.sock'))
 
 let daemonProc = null
+// In-memory 256-bit local UI capability token; never written to disk or leaked to workers/scripts.
+const uiCapabilityToken =
+  process.env.ORCA_UI_CAPABILITY_TOKEN?.trim() || crypto.randomBytes(32).toString('hex')
 
 const devServerUrl = process.env.VITE_DEV_SERVER_URL || ''
 const prodIndexUrl = pathToFileURL(path.join(__dirname, '../dist/index.html')).href
@@ -81,7 +85,7 @@ function spawnDaemonProcess() {
   if (daemonProc && daemonProc.exitCode === null && !daemonProc.killed) return
   const args = ['--endpoint', endpoint]
   if (process.env.ORCA_SLIM_DATA_DIR) args.push('--data-dir', process.env.ORCA_SLIM_DATA_DIR)
-  const env = { ...process.env }
+  const env = { ...process.env, ORCA_UI_CAPABILITY_TOKEN: uiCapabilityToken }
   if (app.isPackaged && process.resourcesPath) {
     const configRoot = path.join(process.resourcesPath, 'config')
     if (!env.ORCA_CONFIG_ROOT && fs.existsSync(configRoot)) env.ORCA_CONFIG_ROOT = configRoot
@@ -100,28 +104,99 @@ function spawnDaemonProcess() {
   daemonProc.once('exit', () => { daemonProc = null })
 }
 
-function probeDaemonOnce() {
+function probeDaemonCapStatus() {
   return new Promise((resolve) => {
     const sock = net.createConnection(endpoint)
     let done = false
-    const finish = (ok) => { if (!done) { done = true; sock.destroy(); resolve(ok) } }
-    sock.setTimeout(500, () => finish(false))
-    sock.once('connect', () => finish(true))
-    sock.once('error', () => finish(false))
+    let buf = ''
+    let valid = null
+    let pid = null
+    const finish = (res) => {
+      if (!done) {
+        done = true
+        sock.destroy()
+        resolve(res)
+      }
+    }
+    sock.setTimeout(600, () => finish({ alive: false, valid: false, pid: null }))
+    sock.once('error', () => finish({ alive: false, valid: false, pid: null }))
+    sock.once('connect', () => {
+      sock.write(
+        JSON.stringify({
+          jsonrpc: '2.0',
+          id: 1,
+          method: 'system.verify_cap',
+          params: {},
+          cap_token: uiCapabilityToken,
+        }) + '\n',
+      )
+    })
+    sock.on('data', (chunk) => {
+      buf += chunk.toString('utf8')
+      for (let idx = buf.indexOf('\n'); idx !== -1; idx = buf.indexOf('\n')) {
+        const line = buf.slice(0, idx).trim()
+        buf = buf.slice(idx + 1)
+        if (!line) continue
+        let msg
+        try {
+          msg = JSON.parse(line)
+        } catch {
+          continue
+        }
+        if (msg.id === 1) {
+          if (msg.error) {
+            valid = false
+          } else {
+            valid = Boolean(msg.result?.valid)
+          }
+          if (valid) {
+            finish({ alive: true, valid: true, pid: null })
+            return
+          }
+          sock.write(
+            JSON.stringify({
+              jsonrpc: '2.0',
+              id: 2,
+              method: 'system.health',
+              params: {},
+            }) + '\n',
+          )
+        } else if (msg.id === 2) {
+          pid = typeof msg.result?.pid === 'number' ? msg.result.pid : null
+          finish({ alive: true, valid: false, pid })
+          return
+        }
+      }
+    })
   })
 }
 
 async function ensureDaemonRunning() {
-  if (await probeDaemonOnce()) return true
+  const probe = await probeDaemonCapStatus()
+  if (probe.alive && probe.valid) return true
+  if (probe.alive && !probe.valid) {
+    if (Number.isInteger(probe.pid) && probe.pid > 0 && probe.pid !== process.pid) {
+      try {
+        process.kill(probe.pid)
+      } catch {}
+    }
+    await new Promise((r) => setTimeout(r, 300))
+  }
   spawnDaemonProcess()
   for (let i = 0; i < 30; i++) {
     await new Promise((r) => setTimeout(r, 100))
-    if (await probeDaemonOnce()) return true
+    const recheck = await probeDaemonCapStatus()
+    if (recheck.alive && recheck.valid) return true
   }
   return false
 }
 
-const daemon = new DaemonConnection({ endpoint, ensureDaemonRunning, onEvent: broadcastEvent })
+const daemon = new DaemonConnection({
+  endpoint,
+  ensureDaemonRunning,
+  onEvent: broadcastEvent,
+  capToken: uiCapabilityToken,
+})
 
 function buildAppMenu() {
   const runCmd = (id) => () => broadcastEvent('menu.command', { id })

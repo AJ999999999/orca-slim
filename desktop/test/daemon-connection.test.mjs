@@ -135,4 +135,42 @@ describe('DaemonConnection duplex NDJSON framing', () => {
       await closeServer(server)
     }
   })
+
+  it('attaches cap_token on outbound frames when provided and omits it when unset', async () => {
+    const endpoint = uniqueEndpoint('cap')
+    const seen = []
+    let serverSock = null
+
+    const server = await startMockServer(endpoint, (sock) => {
+      serverSock = sock
+      let buf = ''
+      sock.on('data', (chunk) => {
+        buf += chunk.toString('utf8')
+        for (let i = buf.indexOf('\n'); i !== -1; i = buf.indexOf('\n')) {
+          const line = buf.slice(0, i).trim()
+          buf = buf.slice(i + 1)
+          if (!line) continue
+          const req = JSON.parse(line)
+          seen.push(req)
+          sock.write(JSON.stringify({ jsonrpc: '2.0', id: req.id, result: { ok: true } }) + '\n')
+        }
+      })
+    })
+
+    const withCap = new DaemonConnection({ endpoint, capToken: 'secret-cap-token-123' })
+    const withoutCap = new DaemonConnection({ endpoint })
+    try {
+      await withCap.connect()
+      await withCap.call('system.verify_cap', {}, 5000)
+      await withoutCap.connect()
+      await withoutCap.call('system.verify_cap', {}, 5000)
+      assert.equal(seen[0].cap_token, 'secret-cap-token-123')
+      assert.equal('cap_token' in seen[1], false)
+    } finally {
+      withCap.dispose()
+      withoutCap.dispose()
+      serverSock?.destroy()
+      await closeServer(server)
+    }
+  })
 })

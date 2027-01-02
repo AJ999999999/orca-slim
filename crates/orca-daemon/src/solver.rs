@@ -45,7 +45,7 @@ pub struct SolverSpec {
 #[derive(Debug, Clone, PartialEq)]
 pub struct SolverOutcome {
     pub kind: String,
-    pub version: &'static str,
+    pub version: String,
     pub output: String,
     pub claims: Vec<ClaimCheck>,
     pub output_sha256: String,
@@ -105,7 +105,7 @@ pub fn solve(spec: &SolverSpec, item: &WorkItem, cwd: &Path) -> Result<SolverOut
     }
     Ok(SolverOutcome {
         kind: spec.kind.clone(),
-        version: SOLVER_VERSION,
+        version: SOLVER_VERSION.to_string(),
         output,
         claims,
         output_sha256,
