@@ -223,13 +223,13 @@ impl CardSummary {
     /// Enforce hard character limits, explicit `"none"` for empty unproven, and anti-rubber-stamp lock.
     pub fn normalize(mut self) -> Self {
         self.header.title = truncate_chars(&self.header.title, 72);
-        self.ten_second_box.done = truncate_chars(&self.ten_second_box.done, 120);
-        self.ten_second_box.proof = truncate_chars(&self.ten_second_box.proof, 140);
+        self.ten_second_box.done = truncate_chars(&self.ten_second_box.done, 240);
+        self.ten_second_box.proof = truncate_chars(&self.ten_second_box.proof, 200);
         self.ten_second_box.unproven = self
             .ten_second_box
             .unproven
             .into_iter()
-            .map(|s| truncate_chars(&s, 100))
+            .map(|s| truncate_chars(&s, 180))
             .filter(|s| !s.is_empty())
             .take(3)
             .collect();
@@ -240,11 +240,11 @@ impl CardSummary {
             .ten_second_box
             .silent_decisions
             .into_iter()
-            .map(|s| truncate_chars(&s, 100))
+            .map(|s| truncate_chars(&s, 180))
             .filter(|s| !s.is_empty())
             .take(3)
             .collect();
-        if self.gates.kripke == "ungrounded" || !self.gates.danger_flags.is_empty() {
+        if self.gates.kripke != "true" || !self.gates.danger_flags.is_empty() {
             self.gates.can_quick_approve = false;
         }
         self
@@ -1607,8 +1607,8 @@ mod tests {
                 difficulty: "medium".into(),
             },
             ten_second_box: TenSecondBox {
-                done: "d".repeat(160),
-                proof: "p".repeat(180),
+                done: "d".repeat(280),
+                proof: "p".repeat(260),
                 unproven: vec![],
                 silent_decisions: vec!["a".into(), "b".into(), "c".into(), "d".into()],
             },
@@ -1625,11 +1625,19 @@ mod tests {
         .normalize();
 
         assert!(s.header.title.chars().count() <= 72);
-        assert!(s.ten_second_box.done.chars().count() <= 120);
-        assert!(s.ten_second_box.proof.chars().count() <= 140);
+        assert!(s.ten_second_box.done.chars().count() <= 240);
+        assert!(s.ten_second_box.proof.chars().count() <= 200);
         assert_eq!(s.ten_second_box.unproven, vec!["none"]);
         assert_eq!(s.ten_second_box.silent_decisions.len(), 3);
         assert!(!s.gates.can_quick_approve);
+
+        // Failed runs (kripke = "false") must also lock out quick approve.
+        let mut failed = s;
+        failed.gates.kripke = "false".into();
+        failed.gates.danger_flags = vec![];
+        failed.gates.can_quick_approve = true;
+        let failed = failed.normalize();
+        assert!(!failed.gates.can_quick_approve);
     }
 
     #[test]

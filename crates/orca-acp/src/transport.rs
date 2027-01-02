@@ -485,21 +485,31 @@ pub(crate) fn resolve_spawn_plan(
     include_session_id_in_env: bool,
 ) -> (AcpProviderProfile, String, Vec<String>, BTreeMap<String, String>) {
     let profile = profile_for(opts.agent);
-    let isolate_critic = opts.bot_role.as_deref() == Some("critic");
+    let isolate_first_mate = opts.pool_role.as_deref() == Some("first_mate")
+        || opts.bot_role.as_deref() == Some("first_mate");
+    let isolate_critic = opts.bot_role.as_deref() == Some("critic") || isolate_first_mate;
     let (bin, args) = match &opts.command_override {
         Some((b, a)) => (b.clone(), a.clone()),
         None => (
             profile.binary.to_string(),
-            profile.build_spawn_args_for_options(
+            profile.build_spawn_args_for_options_isolated(
                 opts.permission_mode,
                 &opts.additional_dirs,
                 isolate_critic,
+                isolate_first_mate,
                 &opts.available_tools,
             ),
         ),
     };
 
     let base_env: BTreeMap<String, String> = std::env::vars().collect();
+    // Map `first_mate` to `clerk` in ORCA_BOT_ROLE so existing deployed copilot_hook_guard.py
+    // short-circuits SessionStart prose injection without requiring a base-copilot redeploy.
+    let hook_bot_role = if isolate_first_mate {
+        Some("clerk".to_string())
+    } else {
+        opts.bot_role.clone()
+    };
     let mut sealed_env = build_sealed_child_env(&SealedEnvRequest {
         base_env,
         project_env: opts.project_env.clone(),
@@ -513,7 +523,7 @@ pub(crate) fn resolve_spawn_plan(
         } else {
             None
         },
-        bot_role: opts.bot_role.clone(),
+        bot_role: hook_bot_role,
         role: ChildEnvRole::StructuredAgent,
         case_insensitive_keys: cfg!(windows),
     });
@@ -2247,5 +2257,44 @@ rl.on('line', (line) => {
             caps["_meta"]["github.com/copilot"]["events"],
             json!(["assistant.turn_start", "assistant.idle", "session.idle"])
         );
+    }
+
+    #[test]
+    fn first_mate_isolation_strips_tools_mcps_and_persona() {
+        let opts = AcpLaunchOptions {
+            session_id: "fm-1".into(),
+            agent: AgentKind::Copilot,
+            cwd: PathBuf::from("."),
+            additional_dirs: vec![],
+            skill_dirs: vec![],
+            permission_mode: PermissionMode::Ask,
+            model: Some("hy4.1-flash".into()),
+            effort: Some("low".into()),
+            context_window: None,
+            instructions_text: None,
+            resume_native_id: None,
+            project_env: BTreeMap::new(),
+            mcp_servers: vec![],
+            require_pinned_model: false,
+            pool_role: Some("first_mate".into()),
+            bot_role: Some("first_mate".into()),
+            tool_profile: Some("none".into()),
+            available_tools: vec![],
+            command_override: None,
+        };
+        let (_, _, args, env) = resolve_spawn_plan(&opts, false);
+        assert!(args.iter().any(|a| a == "--no-custom-instructions"));
+        assert!(args.iter().any(|a| a == "--disable-builtin-mcps"));
+        assert!(args.iter().any(|a| a == "--trust-folder"));
+        let mcp_idx = args.iter().position(|a| a == "--disable-mcp-server").unwrap();
+        assert_eq!(args[mcp_idx + 1], "orca-memory");
+        assert!(args.iter().any(|a| a == "--excluded-tools"));
+        assert!(args.iter().any(|a| a == "web_fetch"));
+        assert!(args.iter().any(|a| a == "--deny-tool"));
+        assert_eq!(
+            env.get("COPILOT_PLUGIN_DIR_ONLY").map(String::as_str),
+            Some("true")
+        );
+        assert_eq!(env.get("ORCA_BOT_ROLE").map(String::as_str), Some("clerk"));
     }
 }

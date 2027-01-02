@@ -132,6 +132,9 @@ pub fn is_noise_harvest_cwd(cwd: &str) -> bool {
     if norm.ends_with("/testorca") || norm.contains("/testorca/") {
         return true;
     }
+    if norm.ends_with("/.orca-slim") || norm.contains("/.orca-slim/") {
+        return true;
+    }
     [
         "/appdata/local/temp/",
         "/tmp/",

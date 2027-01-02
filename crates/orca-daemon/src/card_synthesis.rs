@@ -89,13 +89,10 @@ pub struct SynthesizedCard {
     pub milestones: Vec<CompressedMilestone>,
 }
 
-/// Harmony-style canonical footer embedding the compact TypeScript `namespace orca_card` contract
-/// from `orca-protocol` (~140 tokens vs. verbose JSON Schema).
+/// Lightweight optional artifact-pointer footer: First Mate authors human-readable
+/// Flow Card prose, so workers respond naturally without rigid prose word caps.
 pub fn summary_contract_footer() -> String {
-    format!(
-        "\n\n---\nWhen finished, end with a concise summary and one fenced ```orca-card JSON capsule matching:\n```ts\n{}\n```",
-        orca_protocol::render_capsule_ts_contract()
-    )
+    "\n\n---\nRespond naturally and clearly in the user's language with real evidence, caveats, and concrete options only if a human choice is required. If you generated benchmark JSONs, visual-check reports, or staged outbox payloads, optionally end with one compact fenced ```orca-card JSON capsule naming those artifact paths.".to_string()
 }
 
 const MAX_RAW_LOG_BYTES: usize = 24_576;

@@ -504,7 +504,7 @@ export function FlowDeckWorkspace() {
               void executeOutboxCard(activeCard.id, cmd, msg, edited)
             }
             onRerunBench={() => void rerunBenchCard(activeCard.id)}
-            onResynthesize={() => void resynthesizeCard(activeCard.id)}
+            onResynthesize={() => resynthesizeCard(activeCard.id)}
             onVerifyCard={() => void verifyCard(activeCard.id)}
             onReclassifyCard={(targetKind) => void reclassifyCard(activeCard.id, targetKind)}
             onReply={(text) => replyToCard(activeCard.id, text)}

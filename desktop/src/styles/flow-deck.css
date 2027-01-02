@@ -4550,3 +4550,24 @@ button.fd-bg-worker-row.clickable:hover {
     transition: none;
   }
 }
+
+/* First Mate vs Fallback authoring badge (matte single layer, zero blur) */
+.fd-author-pill {
+  display: inline-flex;
+  align-items: center;
+  height: var(--control-h-xs);
+  padding-inline: var(--space-1-5);
+  border-radius: var(--radius-pill);
+  border: var(--lg-hairline-width) solid var(--lg-hairline);
+  background: var(--lg-status-pill);
+  color: var(--muted-foreground);
+  font-size: var(--text-3xs);
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  white-space: nowrap;
+}
+
+.fd-author-pill.is-first-mate {
+  color: var(--lg-accent-blue);
+  border-color: var(--ring);
+}

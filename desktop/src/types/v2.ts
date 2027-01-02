@@ -488,6 +488,9 @@ export interface FlowCardHydrated {
     reviewSec: number
     credits: number
     criticBadge?: string
+    cardAuthor?: string
+    firstMateModel?: string
+    synthesisLatencyMs?: number
   }
   outboxId?: string
   payloadSha256?: string

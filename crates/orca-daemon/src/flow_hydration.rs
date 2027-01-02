@@ -792,6 +792,7 @@ pub fn build_flow_card_from_synthesis(
             review_sec: 0,
             credits: 0.0,
             critic_badge: ctx.critic_badge,
+            ..FlowTelemetry::default()
         }),
         raw_log_ref: ctx.raw_log_ref,
         ..FlowCardHydrated::default()
@@ -918,7 +919,7 @@ pub fn reclassify_card_to_briefing(card: &mut FlowCard, headline_override: Optio
         recommendation: None,
         suggested_next,
     }
-    .sanitize_word_caps();
+    .sanitize_char_caps();
     card.kind = "briefing".into();
 }
 

@@ -51,12 +51,59 @@ impl AcpProviderProfile {
         isolate_critic: bool,
         available_tools: &[String],
     ) -> Vec<String> {
+        self.build_spawn_args_for_options_isolated(
+            permission_mode,
+            additional_dirs,
+            isolate_critic,
+            false,
+            available_tools,
+        )
+    }
+
+    pub fn build_spawn_args_for_options_isolated(
+        &self,
+        permission_mode: PermissionMode,
+        additional_dirs: &[PathBuf],
+        isolate_critic: bool,
+        isolate_first_mate: bool,
+        available_tools: &[String],
+    ) -> Vec<String> {
         let mut args: Vec<String> = self.base_args.iter().map(|s| (*s).to_string()).collect();
-        if self.agent == AgentKind::Copilot && isolate_critic {
-            // Keep Copilot's global v7 craft kernel ON for lead/worker/ea; isolate only stateless JSON Critic.
+        if self.agent == AgentKind::Copilot && (isolate_critic || isolate_first_mate) {
+            // Keep Copilot's global v7 craft kernel ON for lead/worker/ea; isolate stateless Critic & First Mate.
             args.push("--no-custom-instructions".into());
         }
-        if self.agent == AgentKind::Copilot {
+        if self.agent == AgentKind::Copilot && isolate_first_mate {
+            args.push("--disable-builtin-mcps".into());
+            args.push("--disable-mcp-server".into());
+            args.push("orca-memory".into());
+            args.push("--trust-folder".into());
+            args.push("--excluded-tools".into());
+            for tool in [
+                "shell",
+                "write",
+                "edit",
+                "create",
+                "delete",
+                "view",
+                "grep",
+                "glob",
+                "web_fetch",
+                "web_search",
+                "task",
+                "agent",
+                "powershell",
+                "bash",
+                "run_program",
+                "memory",
+            ] {
+                args.push(tool.into());
+            }
+            for deny in ["shell", "write", "url", "memory"] {
+                args.push("--deny-tool".into());
+                args.push(deny.into());
+            }
+        } else if self.agent == AgentKind::Copilot {
             let scoped: Vec<&str> = available_tools
                 .iter()
                 .map(String::as_str)

@@ -1,6 +1,6 @@
 # AI-Native First Mate, 3-Axis Memory & Heuristic Learning Spec (`orca-slim`)
 
-> **Status:** Draft Architecture Spec v2 (hardened after **Gemini Carbon (High)** codebase audit — ready for user sign-off before Phase 1 coding)  
+> **Status:** Phase 1 SHIPPED on `orca-slim-v2`; Phases 2–4 Ready (hardened after **Gemini Carbon (High)** codebase audit)  
 > **Target Branch:** `orca-slim-v2`  
 > **Core Thesis:** Flip the current inverted architecture. Let **Rust own un-fakeable ground-truth facts, artifact pointers & safety redlines** (0 tokens), let an **event-driven, stateless-per-turn First Mate Copilot (System 2)** on a dedicated warm stdio process own semantic understanding, human-readable Flow Cards, 3-axis memory classification, and Helm orchestration, and let a **Heuristic Learning Compiler (System 1)** distill proven recurring work into audited, fixture-tested, sandboxed 0-token code with automatic fallback.
 

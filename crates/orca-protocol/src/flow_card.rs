@@ -1,5 +1,27 @@
 use serde::{Deserialize, Serialize};
 
+fn truncate_chars_cap(s: &str, max_chars: usize) -> String {
+    let trimmed = s.trim();
+    if trimmed.chars().count() <= max_chars {
+        return trimmed.to_string();
+    }
+    let keep = max_chars.saturating_sub(1);
+    let mut out: String = trimmed.chars().take(keep).collect();
+    out.push('…');
+    out
+}
+
+fn truncate_opt_chars(opt: Option<String>, max_chars: usize) -> Option<String> {
+    opt.and_then(|s| {
+        let trimmed = s.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(truncate_chars_cap(trimmed, max_chars))
+        }
+    })
+}
+
 fn truncate_words(s: &str, max_words: usize) -> String {
     let words: Vec<&str> = s.split_whitespace().collect();
     if words.len() <= max_words {
@@ -230,6 +252,125 @@ impl WorkerCardCapsule {
             },
         }
     }
+
+    /// CJK-safe character-budget sanitization for AI-authored (First Mate) Flow Cards.
+    pub fn sanitize_char_caps(self) -> Self {
+        match self {
+            Self::MergeLite {
+                impact,
+                silent_decision,
+                unchecked,
+                after_merge,
+            } => Self::MergeLite {
+                impact: truncate_chars_cap(&impact, 280),
+                silent_decision: truncate_opt_chars(silent_decision, 220),
+                unchecked: truncate_opt_chars(unchecked, 220),
+                after_merge: truncate_opt_chars(after_merge, 200),
+            },
+            Self::DecisionFork {
+                anchor,
+                discovery,
+                options,
+            } => Self::DecisionFork {
+                anchor: anchor.trim().to_string(),
+                discovery: truncate_chars_cap(&discovery, 280),
+                options: options
+                    .into_iter()
+                    .take(4)
+                    .map(|mut o| {
+                        o.title = truncate_chars_cap(&o.title, 90);
+                        o.gets = truncate_chars_cap(&o.gets, 160);
+                        o.trade_off = truncate_chars_cap(&o.trade_off, 160);
+                        o.risk = match o.risk.trim().to_ascii_lowercase().as_str() {
+                            "high" => "high".into(),
+                            "med" | "medium" => "med".into(),
+                            _ => "low".into(),
+                        };
+                        o.reversible = match o.reversible.trim().to_ascii_lowercase().as_str() {
+                            "no" => "no".into(),
+                            "partial" => "partial".into(),
+                            _ => "yes".into(),
+                        };
+                        o
+                    })
+                    .collect(),
+            },
+            Self::BenchmarkPerf {
+                baseline_path,
+                candidate_path,
+                change_chips,
+                unchecked,
+            } => Self::BenchmarkPerf {
+                baseline_path: baseline_path.trim().to_string(),
+                candidate_path: candidate_path.trim().to_string(),
+                change_chips: change_chips
+                    .into_iter()
+                    .take(3)
+                    .map(|c| truncate_chars_cap(&c, 48))
+                    .filter(|c| !c.is_empty())
+                    .collect(),
+                unchecked: truncate_opt_chars(unchecked, 220),
+            },
+            Self::VisualUi {
+                report_path,
+                unchecked,
+            } => Self::VisualUi {
+                report_path: report_path.trim().to_string(),
+                unchecked: truncate_opt_chars(unchecked, 220),
+            },
+            Self::OutboxAction {
+                targets,
+                command,
+                message_md,
+                likely_failure_point,
+                rollback_cmd,
+                edited_by_human,
+            } => Self::OutboxAction {
+                targets,
+                command,
+                message_md,
+                likely_failure_point: truncate_chars_cap(&likely_failure_point, 220),
+                rollback_cmd: rollback_cmd.trim().to_string(),
+                edited_by_human,
+            },
+            Self::Briefing {
+                headline,
+                highlights,
+                recommendation,
+                suggested_next,
+            } => Self::Briefing {
+                headline: truncate_chars_cap(&headline, 280),
+                highlights: highlights
+                    .into_iter()
+                    .map(|h| h.trim().to_string())
+                    .filter(|h| !h.is_empty())
+                    .take(6)
+                    .map(|h| truncate_chars_cap(&h, 240))
+                    .collect(),
+                recommendation: truncate_opt_chars(recommendation, 280),
+                suggested_next: suggested_next
+                    .into_iter()
+                    .map(|n| n.trim().to_string())
+                    .filter(|n| !n.is_empty())
+                    .take(4)
+                    .map(|n| truncate_chars_cap(&n, 140))
+                    .collect(),
+            },
+            Self::Watchdog {
+                severity,
+                trigger,
+                recommended_action,
+            } => Self::Watchdog {
+                severity: match severity.trim().to_ascii_lowercase().as_str() {
+                    "critical" => "critical".into(),
+                    "warn" | "warning" => "warn".into(),
+                    _ => "info".into(),
+                },
+                trigger: truncate_chars_cap(&trigger, 240),
+                recommended_action: truncate_chars_cap(&recommended_action, 200),
+            },
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -429,6 +570,12 @@ pub struct FlowTelemetry {
     pub credits: f64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub critic_badge: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub card_author: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_mate_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub synthesis_latency_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

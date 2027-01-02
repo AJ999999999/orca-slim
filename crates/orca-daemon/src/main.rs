@@ -13,6 +13,7 @@ mod dispatch_work;
 mod dream_court;
 mod eval_toolchain;
 mod events;
+mod first_mate;
 mod flow_hydration;
 mod gate;
 mod ledger;
@@ -113,6 +114,7 @@ async fn main() -> Result<()> {
     let config_root = std::env::var("ORCA_CONFIG_ROOT")
         .map(PathBuf::from)
         .unwrap_or_else(|_| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+    let first_mate = Arc::new(first_mate::FirstMateRuntime::init(&data_dir, &config_root));
     let v2 = Arc::new(v2_rpc::V2Runtime::init(&data_dir, &config_root, &ledger_dir)?);
 
     let state = Arc::new(DaemonState {
@@ -138,6 +140,7 @@ async fn main() -> Result<()> {
         consult_counts: Mutex::new(HashMap::new()),
         acp_pool: Arc::new(orca_acp::WarmAcpPool::default()),
         suspended_sessions: Arc::new(orca_acp::SuspendedSessionRegistry::default()),
+        first_mate,
         v2,
         shutdown: Arc::new(Notify::new()),
     });
@@ -202,6 +205,7 @@ async fn main() -> Result<()> {
     memory_lifecycle::spawn_lifecycle_gc_loop(Arc::clone(&state));
 
     let res = server::run_rpc_server(Arc::clone(&state)).await;
+    state.first_mate.shutdown().await;
     state.acp_pool.shutdown().await;
     res
 }

@@ -52,6 +52,7 @@ pub struct DaemonState {
     pub consult_counts: Mutex<HashMap<String, u32>>,
     pub acp_pool: Arc<WarmAcpPool>,
     pub suspended_sessions: Arc<SuspendedSessionRegistry>,
+    pub first_mate: Arc<crate::first_mate::FirstMateRuntime>,
     pub v2: Arc<crate::v2_rpc::V2Runtime>,
     pub shutdown: Arc<Notify>,
 }
@@ -657,6 +658,9 @@ async fn dispatch_inner(
     }
     if method == "v2.ops.worktree_audit" {
         return handle_v2_ops_worktree_audit(state, &params).await;
+    }
+    if method == "v2.first_mate.status" {
+        return Ok(state.first_mate.status_json().await);
     }
     if method.starts_with("v2.mindtree.") {
         return crate::mindtree::handle_mindtree_rpc(state, method, &params).await;
@@ -3139,7 +3143,7 @@ async fn dispatch_inner(
                 let now_ms = Utc::now().timestamp_millis();
                 if let Ok(entry) = state.core_db.promote_knowledge_entry(
                     kid,
-                    "project",
+                    "app",
                     Some(&project.id),
                     "advisory",
                     Some("human"),
@@ -4748,7 +4752,7 @@ pub(crate) async fn handle_v2_helm_dispatch_live(
         let wire_prompt = {
             let now = Utc::now().timestamp_millis();
             let wt_directive = if bg_read_only {
-                "\n\n[Read-Only Mode]\nDo NOT edit repository files or run mutating commands. Provide a thorough read-only analysis and end with a \"briefing\" orca-card capsule.".to_string()
+                "\n\n[Read-Only Mode]\nDo NOT edit repository files or run mutating commands. Provide a clear read-only analysis in the user's language.".to_string()
             } else if bg_use_project_main && bg_isolated_worktree {
                 format!(
                     "\n\n[Isolated Task Worktree]\nRun ID: {}\nWorktree path: {}\nBranch: {}\nPerform ALL edits, git commands, and verification inside this isolated worktree, NOT in {}.",
@@ -4927,7 +4931,7 @@ pub(crate) async fn handle_v2_helm_dispatch_live(
         .normalize();
 
         let card_id = format!("card-{}", bg_run.id);
-        let (flow_card, used_prose_rescue) = crate::flow_hydration::build_flow_card_from_synthesis(
+        let (mut flow_card, used_prose_rescue) = crate::flow_hydration::build_flow_card_from_synthesis(
             crate::flow_hydration::FlowCardBuildCtx {
                 card_id: card_id.clone(),
                 task_key: format!(
@@ -4966,6 +4970,26 @@ pub(crate) async fn handle_v2_helm_dispatch_live(
             },
             &synth,
         );
+        let mut summary = summary;
+        let fm_facts = crate::first_mate::FactBundle {
+            user_prompt: bg_prompt.clone(),
+            project_name: bg_project.name.clone(),
+            isolated_worktree: bg_isolated_worktree,
+            task_branch: bg_task_branch.clone(),
+            base_branch: bg_base_branch.clone(),
+            changed_file_stats: synth.changed_file_stats.clone(),
+            diff_excerpt: truncate_utf8_bytes(&raw_diff, 4_096),
+            verification_rows: synth.verification_rows.clone(),
+            visual_proof: synth.visual_proof.clone(),
+            danger_flags: matzinger.danger_flags.clone(),
+            kripke: kripke.into(),
+            worker_final_answer: synth.final_report.clone(),
+            existing_capsule: flow_card.capsule.clone(),
+        };
+        let fm_used = bg_state
+            .first_mate
+            .author_flow_card(&bg_state, &fm_facts, &mut summary, &mut flow_card)
+            .await;
 
         let card = crate::store::CardRow {
             id: card_id,
@@ -5002,7 +5026,8 @@ pub(crate) async fn handle_v2_helm_dispatch_live(
                 "choices": synth.choices,
                 "obligations": synth.story.obligations,
                 "time_breakdown": synth.time_breakdown,
-                "capsule_mode": if used_prose_rescue { "prose_rescue" } else { "structured" },
+                "capsule_mode": if fm_used { "first_mate" } else if used_prose_rescue { "prose_rescue" } else { "structured" },
+                "card_author": if fm_used { "first_mate" } else { "deterministic_fallback" },
                 "journal_since_seq": turn_since_seq,
                 "journal_until_seq": turn_until_seq,
                 "journal_ranges": [[turn_since_seq, turn_until_seq]],
@@ -5049,6 +5074,7 @@ async fn resynthesize_card_in_place(
     state: &Arc<DaemonState>,
     card_id: &str,
     mark_revised: bool,
+    use_first_mate: bool,
 ) -> Result<Option<Value>, (i32, String)> {
     let Some(card) = state.v2.store.get_card(card_id).map_err(internal)? else {
         return Ok(None);
@@ -5253,9 +5279,41 @@ async fn resynthesize_card_in_place(
         if prev_verification_review.is_some() {
             flow_card.hydrated.verification_review = prev_verification_review;
         }
+        let fm_used = if use_first_mate {
+            let proj_name_for_fm = obj
+                .get("project_name")
+                .and_then(Value::as_str)
+                .unwrap_or("project")
+                .to_string();
+            let fm_facts = crate::first_mate::FactBundle {
+                user_prompt: card.title.clone(),
+                project_name: proj_name_for_fm,
+                isolated_worktree: isolated_wt,
+                task_branch: branch.clone(),
+                base_branch: obj.get("base_branch").and_then(Value::as_str).map(str::to_string),
+                changed_file_stats: synth.changed_file_stats.clone(),
+                diff_excerpt: truncate_utf8_bytes(&raw_diff, 4_096),
+                verification_rows: synth.verification_rows.clone(),
+                visual_proof: synth.visual_proof.clone(),
+                danger_flags: matzinger.danger_flags.clone(),
+                kripke: kripke.into(),
+                worker_final_answer: synth.final_report.clone(),
+                existing_capsule: flow_card.capsule.clone(),
+            };
+            state
+                .first_mate
+                .author_flow_card(state, &fm_facts, &mut summary, &mut flow_card)
+                .await
+        } else {
+            false
+        };
         obj.insert(
             "capsule_mode".into(),
-            json!(if used_rescue { "prose_rescue" } else { "structured" }),
+            json!(if fm_used { "first_mate" } else if used_rescue { "prose_rescue" } else { "structured" }),
+        );
+        obj.insert(
+            "card_author".into(),
+            json!(if fm_used { "first_mate" } else { "deterministic_fallback" }),
         );
         obj.insert("flow_card".into(), serde_json::to_value(&flow_card).unwrap_or(Value::Null));
         if mark_revised {
@@ -5678,7 +5736,7 @@ pub(crate) fn spawn_card_followup_turn(
         }
         drop(_main_turn_guard);
 
-        if let Err(err) = resynthesize_card_in_place(&state, &card_id, true).await {
+        if let Err(err) = resynthesize_card_in_place(&state, &card_id, true, true).await {
             record_followup_error(&state, &card_id, &err.1).await;
         }
     });
@@ -7488,9 +7546,10 @@ async fn handle_v2_cards_resynthesize(
             .map_err(internal)?,
     };
 
+    let single_card = target_id.is_some();
     let mut updated = Vec::new();
     for card in cards {
-        if let Some(info) = resynthesize_card_in_place(state, &card.id, false).await? {
+        if let Some(info) = resynthesize_card_in_place(state, &card.id, false, single_card).await? {
             updated.push(info);
         }
     }
@@ -8544,6 +8603,7 @@ mod v2_helm_worktree_tests {
             consult_counts: Mutex::new(HashMap::new()),
             acp_pool: Arc::new(WarmAcpPool::default()),
             suspended_sessions: Arc::new(SuspendedSessionRegistry::default()),
+            first_mate: Arc::new(crate::first_mate::FirstMateRuntime::disabled()),
             v2,
             shutdown: Arc::new(Notify::new()),
         });
@@ -8695,6 +8755,7 @@ mod v2_helm_worktree_tests {
             consult_counts: Mutex::new(HashMap::new()),
             acp_pool: Arc::new(WarmAcpPool::default()),
             suspended_sessions: Arc::new(SuspendedSessionRegistry::default()),
+            first_mate: Arc::new(crate::first_mate::FirstMateRuntime::disabled()),
             v2,
             shutdown: Arc::new(Notify::new()),
         });

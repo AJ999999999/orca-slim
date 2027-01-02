@@ -48,7 +48,7 @@ interface Props {
   onSavePins: (pins: PinnedAnnotation[]) => void
   onExecuteOutbox: (editedCommand?: string, editedMessageMd?: string, editedByHuman?: boolean) => void
   onRerunBench: () => void
-  onResynthesize?: () => void
+  onResynthesize?: () => Promise<void> | void
   onVerifyCard?: () => void
   onReclassifyCard?: (targetKind: 'briefing') => void
   onReply: (text: string) => void
@@ -383,6 +383,18 @@ export function FlowCardRenderer({
                   {!card.isolatedWorktree && capsule.kind !== 'outbox_action' && capsule.kind !== 'watchdog' && (
                     <span className="fd-proof-pill">Folder Workspace</span>
                   )}
+                  {card.hydrated.telemetry?.cardAuthor && (
+                    <span
+                      className={`fd-author-pill ${card.hydrated.telemetry.cardAuthor === 'first_mate' ? 'is-first-mate' : ''}`}
+                      title={
+                        card.hydrated.telemetry.cardAuthor === 'first_mate'
+                          ? `Authored by First Mate${card.hydrated.telemetry.firstMateModel ? ` (${card.hydrated.telemetry.firstMateModel})` : ''}${card.hydrated.telemetry.synthesisLatencyMs ? ` · ${card.hydrated.telemetry.synthesisLatencyMs}ms` : ''}`
+                          : 'Synthesized by deterministic fallback'
+                      }
+                    >
+                      {card.hydrated.telemetry.cardAuthor === 'first_mate' ? 'First Mate' : 'Fallback'}
+                    </span>
+                  )}
                 </div>
                 <div className="fd-card-head-actions">
                   {showViewToggle && (
@@ -435,10 +447,11 @@ export function FlowCardRenderer({
                       disabled={resynthesizing}
                       onClick={() => {
                         setResynthesizing(true)
-                        onResynthesize()
-                        window.setTimeout(() => setResynthesizing(false), 800)
+                        void Promise.resolve(onResynthesize()).finally(() => {
+                          setResynthesizing(false)
+                        })
                       }}
-                      title="Re-synthesize card from latest journal & diff"
+                      title="Re-author card with First Mate from latest journal & diff"
                       aria-label="Re-synthesize card"
                     >
                       <RefreshCw size={13} className={resynthesizing ? 'acp-spin' : undefined} />

@@ -687,6 +687,7 @@ mod tests {
             consult_counts: Mutex::new(HashMap::new()),
             acp_pool: Arc::new(orca_acp::WarmAcpPool::default()),
             suspended_sessions: Arc::new(orca_acp::SuspendedSessionRegistry::default()),
+            first_mate: Arc::new(crate::first_mate::FirstMateRuntime::disabled()),
             v2: {
                 let v2_dir = std::env::temp_dir().join(format!("orca-v2-test-{}", uuid::Uuid::new_v4().simple()));
                 Arc::new(crate::v2_rpc::V2Runtime::init(&v2_dir, &v2_dir, &v2_dir.join("ledger")).unwrap())
