@@ -14,6 +14,7 @@ import {
   memoryConsolidate,
   memoryGraduate,
   memoryHarvest,
+  memoryPromoteEnv,
   memoryPromoteToRepo,
   memoryWeeklyDigest,
   type WeeklyDigestCandidate,
@@ -24,6 +25,28 @@ import { useV2Store } from '../../stores/v2Store'
 import { useWorkspaceStore } from '../../stores/workspaceStore'
 
 type OutcomeFilter = 'all' | 'merged' | 'briefing' | 'outbox' | 'discarded' | 'open'
+type AxisFilter = 'all' | 'personal' | 'env' | 'project'
+
+function getCandidateAxis(cand: WeeklyDigestCandidate): 'personal' | 'env' | 'project' {
+  if (cand.axis === 'personal' || cand.axis === 'env' || cand.axis === 'project') {
+    return cand.axis
+  }
+  if (cand.scope === 'global') {
+    if (cand.scope_id && cand.scope_id.trim().toLowerCase().startsWith('env:')) {
+      return 'env'
+    }
+    return 'personal'
+  }
+  return 'project'
+}
+
+function getCandidateDomain(cand: WeeklyDigestCandidate): string | null {
+  if (cand.domain) return cand.domain
+  if (cand.scope === 'global' && cand.scope_id?.trim().toLowerCase().startsWith('env:')) {
+    return cand.scope_id.trim().slice(4).toLowerCase() || null
+  }
+  return null
+}
 
 interface Props {
   onOpenCard: (cardId: string) => void
@@ -70,7 +93,9 @@ function buildPreviewDigest(days: number): WeeklyDigestResponse {
   const candidates: WeeklyDigestCandidate[] = [
     {
       id: 'cand-preview-1',
-      scope: 'project',
+      axis: 'project',
+      domain: null,
+      scope: 'app',
       scope_id: items[0]?.project_id ?? 'orca-slim',
       status: 'candidate',
       title: 'Skip git worktree creation on read-only status inquiries',
@@ -81,12 +106,28 @@ function buildPreviewDigest(days: number): WeeklyDigestResponse {
       is_graduation_ready: false,
     },
     {
+      id: 'cand-preview-env',
+      axis: 'env',
+      domain: 'corp',
+      scope: 'global',
+      scope_id: 'env:corp',
+      status: 'candidate',
+      title: 'Route Jira and GitLab CLI calls through the corporate TLS proxy',
+      quote: 'All Jira tickets must go through the corporate TLS proxy first.',
+      helped_count: 4,
+      distinct_projects: ['billing-api'],
+      is_soul_candidate: false,
+      is_graduation_ready: false,
+    },
+    {
       id: 'cand-preview-2',
+      axis: 'personal',
+      domain: null,
       scope: 'global',
       scope_id: null,
       status: 'candidate',
-      title: 'Always quote hyphenated identifiers and file paths in FTS5 vault queries',
-      quote: 'Unquoted orca-slim and sidekick/README.md trigger SQLite fts5 syntax errors.',
+      title: 'Keep UI minimalist Duoasa Liquid Glass with zero glass-on-glass',
+      quote: 'Always keep reading containers matte single-layer and quote hyphenated FTS5 terms.',
       helped_count: 5,
       distinct_projects: ['orca-slim', 'Trademind2.0', 'SideJob'],
       is_soul_candidate: true,
@@ -106,6 +147,9 @@ function buildPreviewDigest(days: number): WeeklyDigestResponse {
       open,
       candidates: candidates.length,
       soul_candidates: 1,
+      personal_candidates: 1,
+      env_candidates: 1,
+      project_candidates: 1,
       graduation_ready: 1,
     },
     projects: Array.from(projMap.entries()).map(([id, name]) => ({ id, name })),
@@ -119,6 +163,7 @@ export function WeeklyReviewPanel({ onOpenCard }: Props) {
   const [days, setDays] = useState<number>(7)
   const [projectFilter, setProjectFilter] = useState<string>('all')
   const [outcomeFilter, setOutcomeFilter] = useState<OutcomeFilter>('all')
+  const [axisFilter, setAxisFilter] = useState<AxisFilter>('all')
   const [jiraOnly, setJiraOnly] = useState(false)
   const [digest, setDigest] = useState<WeeklyDigestResponse | null>(null)
   const [loading, setLoading] = useState(false)
@@ -241,9 +286,29 @@ export function WeeklyReviewPanel({ onOpenCard }: Props) {
     }
   }
 
+  const filteredCandidates = useMemo(() => {
+    const list = digest?.candidates ?? []
+    if (axisFilter === 'all') return list
+    return list.filter((cand) => getCandidateAxis(cand) === axisFilter)
+  }, [digest, axisFilter])
+
+  const axisCounts = useMemo(() => {
+    const list = digest?.candidates ?? []
+    let personal = 0
+    let env = 0
+    let project = 0
+    for (const c of list) {
+      const a = getCandidateAxis(c)
+      if (a === 'personal') personal += 1
+      else if (a === 'env') env += 1
+      else project += 1
+    }
+    return { all: list.length, personal, env, project }
+  }, [digest])
+
   const promoteCandidate = async (
     cand: WeeklyDigestCandidate,
-    tier: 'archive' | 'repo' | 'soul' | 'guardrail',
+    tier: 'archive' | 'repo' | 'env' | 'soul' | 'guardrail',
   ) => {
     setBusy(true)
     try {
@@ -259,6 +324,15 @@ export function WeeklyReviewPanel({ onOpenCard }: Props) {
       if (tier === 'archive') {
         await knowledgeRetire({ id: cand.id, is_human: true })
         flash('Archived (Vault FTS5 only · 0 prompt tokens).')
+      } else if (tier === 'env') {
+        const domain = getCandidateDomain(cand) || 'corp'
+        const res = await memoryPromoteEnv({
+          knowledge_id: cand.id,
+          domain,
+          title: cand.title,
+          rule_text: cand.quote || cand.title,
+        })
+        flash(`Promoted to Work Env (${res.target_path}).`)
       } else if (tier === 'repo') {
         const targetPid = cand.scope_id || ruleProjectId || projectOptions[0]?.id
         if (!targetPid) {
@@ -499,73 +573,156 @@ export function WeeklyReviewPanel({ onOpenCard }: Props) {
             </div>
           </div>
 
-          <div className="fd-eyebrow lg-tabular">
-            Harvested Candidates ({digest?.candidates.length ?? 0})
+          <div className="fd-card-head-row">
+            <div className="fd-eyebrow lg-tabular">
+              Harvested Candidates ({filteredCandidates.length})
+            </div>
+            <div className="wr-chip-group" role="tablist" aria-label="Memory axis filter">
+              {(
+                [
+                  ['all', `All ${axisCounts.all}`],
+                  ['personal', `Personal ${axisCounts.personal}`],
+                  ['env', `Work Env ${axisCounts.env}`],
+                  ['project', `Project ${axisCounts.project}`],
+                ] as const
+              ).map(([axis, label]) => (
+                <button
+                  key={axis}
+                  type="button"
+                  role="tab"
+                  aria-selected={axisFilter === axis}
+                  className={`fd-filter-chip lg-tabular ${axisFilter === axis ? 'active' : ''}`}
+                  onClick={() => setAxisFilter(axis)}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
           </div>
           <div className="wr-scroll">
-            {(digest?.candidates.length ?? 0) === 0 ? (
+            {filteredCandidates.length === 0 ? (
               <div className="lg-inset-card fd-card-subtitle">
-                No pending promotion candidates. Click Harvest &amp; Consolidate after a workday.
+                No pending {axisFilter === 'all' ? '' : `${axisFilter} `}candidates. Click Harvest &amp; Consolidate after a workday.
               </div>
             ) : (
-              digest!.candidates.map((cand) => (
-                <article key={cand.id} className="lg-inset-card wr-item">
-                  <div className="fd-card-head-row">
-                    <div className="wr-item-badges">
-                      <span className="fd-proof-pill">
-                        {cand.scope === 'global' ? 'Global' : cand.scope_id || 'Project'}
-                      </span>
-                      {cand.is_soul_candidate && (
-                        <span className="fd-kind-pill fd-kind-briefing">Soul Candidate</span>
-                      )}
-                      {cand.is_graduation_ready && (
-                        <span className="fd-kind-pill fd-kind-merge_lite">Guardrail Ready</span>
+              filteredCandidates.map((cand) => {
+                const axis = getCandidateAxis(cand)
+                const envDomain = getCandidateDomain(cand)
+                return (
+                  <article key={cand.id} className="lg-inset-card wr-item">
+                    <div className="fd-card-head-row">
+                      <div className="wr-item-badges">
+                        <span
+                          className={`fd-kind-pill ${
+                            axis === 'personal'
+                              ? 'fd-kind-briefing'
+                              : axis === 'env'
+                                ? 'fd-kind-outbox_action'
+                                : 'fd-kind-merge_lite'
+                          }`}
+                        >
+                          {axis === 'personal'
+                            ? 'Personal'
+                            : axis === 'env'
+                              ? `Env: ${envDomain || 'corp'}`
+                              : `Project`}
+                        </span>
+                        {axis === 'project' && cand.scope_id && (
+                          <span className="fd-proof-pill">{cand.scope_id}</span>
+                        )}
+                        {axis !== 'env' && cand.is_soul_candidate && (
+                          <span className="fd-proof-pill">Soul Eligible</span>
+                        )}
+                        {cand.is_graduation_ready && (
+                          <span className="fd-proof-pill passed">Guardrail Ready</span>
+                        )}
+                      </div>
+                      <span className="fd-card-subtitle lg-tabular">helped {cand.helped_count}</span>
+                    </div>
+                    <div className="wr-item-title">{cand.title}</div>
+                    {cand.quote && <div className="wr-item-sub">“{cand.quote}”</div>}
+                    <div className="wr-tier-row">
+                      <button
+                        type="button"
+                        className="fd-filter-chip"
+                        disabled={busy}
+                        onClick={() => void promoteCandidate(cand, 'archive')}
+                      >
+                        <Archive size={11} />
+                        <span>Archive</span>
+                      </button>
+                      {axis === 'env' ? (
+                        <button
+                          type="button"
+                          className="fd-filter-chip active"
+                          disabled={busy}
+                          onClick={() => void promoteCandidate(cand, 'env')}
+                        >
+                          <Shield size={11} />
+                          <span>Env Memory</span>
+                        </button>
+                      ) : axis === 'personal' ? (
+                        <>
+                          <button
+                            type="button"
+                            className="fd-filter-chip active"
+                            disabled={busy}
+                            onClick={() => void promoteCandidate(cand, 'soul')}
+                          >
+                            <Sparkles size={11} />
+                            <span>Global Soul</span>
+                          </button>
+                          {cand.is_graduation_ready && (
+                            <button
+                              type="button"
+                              className="fd-filter-chip"
+                              disabled={busy}
+                              onClick={() => void promoteCandidate(cand, 'guardrail')}
+                            >
+                              <Shield size={11} />
+                              <span>Guardrail</span>
+                            </button>
+                          )}
+                        </>
+                      ) : (
+                        <>
+                          <button
+                            type="button"
+                            className="fd-filter-chip"
+                            disabled={busy}
+                            onClick={() => void promoteCandidate(cand, 'repo')}
+                          >
+                            <BookMarked size={11} />
+                            <span>Repo Memory</span>
+                          </button>
+                          {cand.is_soul_candidate && (
+                            <button
+                              type="button"
+                              className="fd-filter-chip"
+                              disabled={busy}
+                              onClick={() => void promoteCandidate(cand, 'soul')}
+                            >
+                              <Sparkles size={11} />
+                              <span>Global Soul</span>
+                            </button>
+                          )}
+                          {cand.is_graduation_ready && (
+                            <button
+                              type="button"
+                              className="fd-filter-chip"
+                              disabled={busy}
+                              onClick={() => void promoteCandidate(cand, 'guardrail')}
+                            >
+                              <Shield size={11} />
+                              <span>Guardrail</span>
+                            </button>
+                          )}
+                        </>
                       )}
                     </div>
-                    <span className="fd-card-subtitle lg-tabular">helped {cand.helped_count}</span>
-                  </div>
-                  <div className="wr-item-title">{cand.title}</div>
-                  {cand.quote && <div className="wr-item-sub">“{cand.quote}”</div>}
-                  <div className="wr-tier-row">
-                    <button
-                      type="button"
-                      className="fd-filter-chip"
-                      disabled={busy}
-                      onClick={() => void promoteCandidate(cand, 'archive')}
-                    >
-                      <Archive size={11} />
-                      <span>Archive</span>
-                    </button>
-                    <button
-                      type="button"
-                      className="fd-filter-chip"
-                      disabled={busy}
-                      onClick={() => void promoteCandidate(cand, 'repo')}
-                    >
-                      <BookMarked size={11} />
-                      <span>Repo Memory</span>
-                    </button>
-                    <button
-                      type="button"
-                      className="fd-filter-chip"
-                      disabled={busy}
-                      onClick={() => void promoteCandidate(cand, 'soul')}
-                    >
-                      <Sparkles size={11} />
-                      <span>Global Soul</span>
-                    </button>
-                    <button
-                      type="button"
-                      className="fd-filter-chip"
-                      disabled={busy}
-                      onClick={() => void promoteCandidate(cand, 'guardrail')}
-                    >
-                      <Shield size={11} />
-                      <span>Guardrail</span>
-                    </button>
-                  </div>
-                </article>
-              ))
+                  </article>
+                )
+              })
             )}
           </div>
         </section>

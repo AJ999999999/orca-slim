@@ -40,6 +40,7 @@ export function ProjectConfigTab({ project }: Props) {
   const [secretPairs, setSecretPairs] = useState<KvPair[]>([])
   const [symlinksText, setSymlinksText] = useState('')
   const [instructionsPath, setInstructionsPath] = useState('')
+  const [workspaceDomain, setWorkspaceDomain] = useState('')
   const [disabledSkillsText, setDisabledSkillsText] = useState('')
   const [formatterCmd, setFormatterCmd] = useState('')
   const [formatterInclude, setFormatterInclude] = useState('**/*.{ts,tsx,js,jsx,json,css,md,yaml,yml,rs}')
@@ -52,6 +53,7 @@ export function ProjectConfigTab({ project }: Props) {
     setSecretPairs(recordToPairs(cfg?.secret_connectors))
     setSymlinksText((cfg?.symlink_paths ?? []).join('\n'))
     setInstructionsPath(cfg?.instructions_path ?? '')
+    setWorkspaceDomain(cfg?.workspace_domain ?? '')
     setDisabledSkillsText((cfg?.disabled_skills ?? []).join('\n'))
     setFormatterCmd(cfg?.formatter?.command ?? '')
     setFormatterInclude(
@@ -76,6 +78,13 @@ export function ProjectConfigTab({ project }: Props) {
         .map((s) => s.trim())
         .filter(Boolean),
       instructions_path: instructionsPath.trim() || null,
+      workspace_domain:
+        workspaceDomain
+          .trim()
+          .toLowerCase()
+          .replace(/^env:/, '')
+          .replace(/[^a-z0-9-_]+/g, '-')
+          .replace(/^[-_]+|[-_]+$/g, '') || null,
       disabled_skills: disabledSkillsText
         .split(/\r?\n/)
         .map((s) => s.trim())
@@ -101,6 +110,39 @@ export function ProjectConfigTab({ project }: Props) {
 
   return (
     <div className="settings-tab-body" data-testid="project-config-tab">
+      <div className="settings-field">
+        <label className="field-label">Workspace Domain (Memory Isolation)</label>
+        <div className="row-tight">
+          <input
+            className="mono"
+            style={{ flex: 1 }}
+            placeholder="Blank = Personal · e.g. corp, client-a"
+            value={workspaceDomain}
+            onChange={(e) => setWorkspaceDomain(e.target.value)}
+            aria-label="Workspace domain for env memory isolation"
+          />
+          <button
+            className="secondary"
+            type="button"
+            onClick={() => setWorkspaceDomain('')}
+          >
+            Personal
+          </button>
+          <button
+            className="secondary"
+            type="button"
+            onClick={() => setWorkspaceDomain('corp')}
+          >
+            corp
+          </button>
+        </div>
+        <div className="dc-settings-hint">
+          {workspaceDomain.trim()
+            ? `Isolated to env:${workspaceDomain.trim().toLowerCase().replace(/^env:/, '')} — corporate rules never leak into Personal repos or Global Soul.`
+            : 'Personal/untagged — receives Personal Taste & Project Decisions only (never env:<domain> corporate rules).'}
+        </div>
+      </div>
+
       <div className="settings-field">
         <label className="field-label">Instructions Path</label>
         <div className="row-tight">

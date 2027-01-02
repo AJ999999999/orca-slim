@@ -489,10 +489,27 @@ fn resolve_permission_mode(bot: Option<&BotDefinition>, is_critic: bool) -> Perm
 const KNOWLEDGE_RETRIEVAL_LIMIT: usize = 5;
 const KNOWLEDGE_BLOCK_MAX_BYTES: usize = 8 * 1024;
 
-fn knowledge_hit_in_scope(hit: &KnowledgeFtsHit, item: &WorkItem) -> bool {
+fn knowledge_hit_in_scope(
+    hit: &KnowledgeFtsHit,
+    item: &WorkItem,
+    project: Option<&orca_protocol::ProjectRecord>,
+) -> bool {
     match hit.scope.as_str() {
-        "global" => true,
-        "app" => hit.scope_id.as_deref() == Some(item.app_id.as_str()),
+        "global" => crate::dispatch::knowledge_entry_matches_project(
+            &hit.scope,
+            hit.scope_id.as_deref(),
+            project,
+            None,
+            Some(&item.app_id),
+        ),
+        "app" => hit.scope_id.as_deref() == Some(item.app_id.as_str())
+            || crate::dispatch::knowledge_entry_matches_project(
+                &hit.scope,
+                hit.scope_id.as_deref(),
+                project,
+                None,
+                Some(&item.app_id),
+            ),
         "bot" => hit.scope_id.as_deref() == Some(item.owner_bot.as_str()),
         _ => false,
     }
@@ -562,12 +579,13 @@ fn build_knowledge_turn_delta_blocks(
     };
     let mut trusted = Vec::new();
     let mut advisory = Vec::new();
+    let project_rec = state.core_db.get_project(&item.app_id).ok().flatten();
     let mut count = 0usize;
     for hit in hits {
         if count >= KNOWLEDGE_RETRIEVAL_LIMIT {
             break;
         }
-        if !knowledge_hit_in_scope(&hit, item) {
+        if !knowledge_hit_in_scope(&hit, item, project_rec.as_ref()) {
             continue;
         }
         let Ok(Some(entry)) = state.core_db.get_knowledge_entry(&hit.id) else {

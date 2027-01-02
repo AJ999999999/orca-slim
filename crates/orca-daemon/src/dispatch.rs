@@ -2948,20 +2948,36 @@ async fn dispatch_inner(
                 .search_knowledge_fts_terms(&query, true, limit * 3)
                 .map_err(internal)?;
             let slug_filter = project_name.map(crate::working_state::project_slug);
+            let matched_project = project_name.and_then(|pn| {
+                let target_slug = crate::working_state::project_slug(pn);
+                state
+                    .core_db
+                    .list_projects()
+                    .ok()
+                    .and_then(|rows| {
+                        rows.into_iter().find(|p| {
+                            p.id.eq_ignore_ascii_case(pn)
+                                || p.name.eq_ignore_ascii_case(pn)
+                                || crate::working_state::project_slug(&p.name)
+                                    .eq_ignore_ascii_case(&target_slug)
+                        })
+                    })
+            });
             let mut results = Vec::new();
             for hit in hits {
                 if results.len() >= limit {
                     break;
                 }
-                if let Some(ref slug) = slug_filter {
-                    let matches_scope = hit.scope == "global"
-                        || hit
-                            .scope_id
-                            .as_deref()
-                            .is_some_and(|sid| sid.eq_ignore_ascii_case(slug));
-                    if !matches_scope {
-                        continue;
-                    }
+                if project_name.is_some()
+                    && !knowledge_entry_matches_project(
+                        &hit.scope,
+                        hit.scope_id.as_deref(),
+                        matched_project.as_ref(),
+                        project_name,
+                        None,
+                    )
+                {
+                    continue;
                 }
                 if let Ok(Some(entry)) = state.core_db.get_knowledge_entry(&hit.id) {
                     if entry.status != "active"
@@ -2969,6 +2985,8 @@ async fn dispatch_inner(
                     {
                         continue;
                     }
+                    let (axis, domain) =
+                        classify_memory_axis(&entry.scope, entry.scope_id.as_deref());
                     let _ = state.core_db.record_knowledge_event(
                         &entry.id,
                         None,
@@ -2980,6 +2998,8 @@ async fn dispatch_inner(
                     );
                     results.push(json!({
                         "id": entry.id,
+                        "axis": axis,
+                        "domain": domain,
                         "scope": entry.scope,
                         "scope_id": entry.scope_id,
                         "kind": entry.kind,
@@ -3165,6 +3185,159 @@ async fn dispatch_inner(
             }
             Ok(serde_json::to_value(receipt).map_err(internal)?)
         }
+        "memory.promote_env" => {
+            let raw_domain = req_str(&params, "domain")?;
+            let domain = orca_protocol::normalize_workspace_domain(&raw_domain)
+                .ok_or_else(|| (-32602, format!("invalid workspace_domain: '{raw_domain}'")))?;
+            let rule_text = req_str(&params, "rule_text")?;
+            let title = params
+                .get("title")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+                .unwrap_or_else(|| truncate_utf8_bytes(&rule_text, 120));
+            let knowledge_id = params
+                .get("knowledge_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned);
+
+            let ledger_dir = state.ledger_dir.clone();
+            let self_writes = Arc::clone(&state.self_writes);
+            let dom_for_io = domain.clone();
+            let title_for_io = title.clone();
+            let body_for_io = rule_text.clone();
+            let target_path = tokio::task::spawn_blocking(move || {
+                crate::ledger::write_env_rule_to_ledger(
+                    &ledger_dir,
+                    &self_writes,
+                    &dom_for_io,
+                    &title_for_io,
+                    &body_for_io,
+                )
+            })
+            .await
+            .map_err(internal)?
+            .map_err(|e| (-32000, e))?;
+
+            let now_ms = Utc::now().timestamp_millis();
+            let scope_id = format!("env:{domain}");
+            let env_trait = scope_id.clone();
+            let entry_id = knowledge_id
+                .clone()
+                .unwrap_or_else(|| format!("env-{domain}-{}", &Uuid::new_v4().simple().to_string()[..8]));
+            let saved = if let Some(existing) = knowledge_id
+                .as_deref()
+                .and_then(|kid| state.core_db.get_knowledge_entry(kid).ok().flatten())
+            {
+                let mut traits = existing.trigger_traits;
+                if !traits.iter().any(|t| t == "axis:env") {
+                    traits.push("axis:env".into());
+                }
+                if !traits.iter().any(|t| t == &env_trait) {
+                    traits.push(env_trait.clone());
+                }
+                let input = orca_storage::NewKnowledgeEntryInput {
+                    id: existing.id,
+                    scope: "global".into(),
+                    scope_id: Some(scope_id.clone()),
+                    kind: "ruling".into(),
+                    status: "active".into(),
+                    trust_tier: "advisory".into(),
+                    title: if title.trim().is_empty() {
+                        existing.title
+                    } else {
+                        title
+                    },
+                    body: rule_text,
+                    applies_when: Some(format!("Projects tagged workspace_domain={domain}")),
+                    failure_boundary: existing.failure_boundary,
+                    provenance_json: existing.provenance_json,
+                    evidence_status: "verified".into(),
+                    evidence_ref: existing
+                        .evidence_ref
+                        .or_else(|| Some(format!("envs/{domain}.md"))),
+                    conflict_with: None,
+                    manual_override: true,
+                    expires_at: None,
+                    now_ms,
+                    source_file: Some(format!("envs/{domain}.md")),
+                    source_hash: None,
+                    trigger_traits: traits,
+                    authority_level: "stack_rule".into(),
+                    superseded_by: None,
+                    invalidates_when: None,
+                    last_verified_at: Some(now_ms),
+                    material_facts: existing.material_facts,
+                    narrowing_clauses: existing.narrowing_clauses,
+                };
+                state
+                    .core_db
+                    .upsert_ledger_knowledge_entry(&input, true)
+                    .map_err(internal)?
+            } else {
+                let input = orca_storage::NewKnowledgeEntryInput {
+                    id: entry_id,
+                    scope: "global".into(),
+                    scope_id: Some(scope_id.clone()),
+                    kind: "ruling".into(),
+                    status: "active".into(),
+                    trust_tier: "advisory".into(),
+                    title,
+                    body: rule_text.clone(),
+                    applies_when: Some(format!("Projects tagged workspace_domain={domain}")),
+                    failure_boundary: None,
+                    provenance_json: json!({
+                        "source": "human_env_promote",
+                        "axis": "env",
+                        "domain": domain,
+                    })
+                    .to_string(),
+                    evidence_status: "verified".into(),
+                    evidence_ref: Some(format!("envs/{domain}.md")),
+                    conflict_with: None,
+                    manual_override: true,
+                    expires_at: None,
+                    now_ms,
+                    source_file: Some(format!("envs/{domain}.md")),
+                    source_hash: None,
+                    trigger_traits: vec!["axis:env".into(), env_trait],
+                    authority_level: "stack_rule".into(),
+                    superseded_by: None,
+                    invalidates_when: None,
+                    last_verified_at: Some(now_ms),
+                    material_facts: vec![orca_protocol::MaterialFact::new(
+                        rule_text.clone(),
+                        rule_text,
+                        format!("envs/{domain}.md"),
+                    )],
+                    narrowing_clauses: vec![],
+                };
+                state
+                    .core_db
+                    .upsert_ledger_knowledge_entry(&input, true)
+                    .map_err(internal)?
+            };
+            let _ = state.index_db.upsert_knowledge_fts(
+                &saved.id,
+                &saved.scope,
+                saved.scope_id.as_deref(),
+                &saved.kind,
+                &saved.status,
+                &saved.trust_tier,
+                &saved.title,
+                &saved.body,
+                saved.updated_at,
+            );
+            Ok(json!({
+                "ok": true,
+                "domain": domain,
+                "target_path": target_path.display().to_string(),
+                "entry": saved,
+            }))
+        }
         "memory.weekly_digest" => {
             let days = params
                 .get("days")
@@ -3301,24 +3474,42 @@ async fn dispatch_inner(
                 }));
             }
 
+            let filter_project = filter_pid
+                .and_then(|pid| state.core_db.get_project(pid).ok().flatten());
             let raw_entries = state
                 .core_db
                 .list_knowledge_entries(None, None, None, 200)
                 .unwrap_or_default();
             let mut soul_candidates = 0usize;
+            let mut personal_candidates = 0usize;
+            let mut env_candidates = 0usize;
+            let mut project_candidates = 0usize;
             let mut graduation_ready = 0usize;
             let mut candidate_items = Vec::new();
             for e in raw_entries {
                 if e.status == "retired" {
                     continue;
                 }
-                if let Some(pid) = filter_pid {
-                    if e.scope == "project" && e.scope_id.as_deref() != Some(pid) {
-                        continue;
-                    }
+                if filter_pid.is_some()
+                    && !knowledge_entry_matches_project(
+                        &e.scope,
+                        e.scope_id.as_deref(),
+                        filter_project.as_ref(),
+                        filter_project.as_ref().map(|p| p.name.as_str()),
+                        filter_pid,
+                    )
+                {
+                    continue;
                 }
-                let is_soul = e.scope == "global" || e.distinct_projects.len() >= 2;
+                let (axis, domain) = classify_memory_axis(&e.scope, e.scope_id.as_deref());
+                let is_soul = axis == "personal"
+                    || (axis == "project" && e.distinct_projects.len() >= 2);
                 let is_grad = e.helped_count >= crate::memory_lifecycle::GRADUATE_MIN_HELPED;
+                match axis {
+                    "personal" => personal_candidates += 1,
+                    "env" => env_candidates += 1,
+                    _ => project_candidates += 1,
+                }
                 if is_soul {
                     soul_candidates += 1;
                 }
@@ -3327,6 +3518,8 @@ async fn dispatch_inner(
                 }
                 candidate_items.push(json!({
                     "id": e.id,
+                    "axis": axis,
+                    "domain": domain,
                     "scope": e.scope,
                     "scope_id": e.scope_id,
                     "status": e.status,
@@ -3356,6 +3549,9 @@ async fn dispatch_inner(
                     "open": open,
                     "candidates": candidate_items.len(),
                     "soul_candidates": soul_candidates,
+                    "personal_candidates": personal_candidates,
+                    "env_candidates": env_candidates,
+                    "project_candidates": project_candidates,
                     "graduation_ready": graduation_ready,
                 },
                 "projects": projects_list,
@@ -3389,12 +3585,13 @@ async fn dispatch_inner(
                 .list_knowledge_entries(None, None, None, 300)
                 .unwrap_or_default();
             let in_scope = |e: &orca_storage::KnowledgeEntryRecord| -> bool {
-                e.scope == "global"
-                    || e.scope_id.as_deref().is_some_and(|sid| {
-                        sid.eq_ignore_ascii_case(name)
-                            || sid.eq_ignore_ascii_case(&slug)
-                            || pid == Some(sid)
-                    })
+                knowledge_entry_matches_project(
+                    &e.scope,
+                    e.scope_id.as_deref(),
+                    resolved_proj.as_ref(),
+                    Some(name),
+                    pid,
+                )
             };
             let mut active_count = 0usize;
             let mut pinned_count = 0usize;
@@ -3409,8 +3606,10 @@ async fn dispatch_inner(
                         pinned_count += 1;
                     }
                 } else if e.status == "candidate" && pending_candidates.len() < 12 {
-                    let is_soul = e.scope == "global" && e.kind == "judgment";
-                    if !is_soul {
+                    let (axis, domain) = classify_memory_axis(&e.scope, e.scope_id.as_deref());
+                    let is_soul = axis == "personal" && e.kind == "judgment";
+                    let is_env = axis == "env";
+                    if !is_soul && !is_env {
                         continue;
                     }
                     let quote = e
@@ -3420,6 +3619,8 @@ async fn dispatch_inner(
                         .unwrap_or_default();
                     pending_candidates.push(json!({
                         "id": e.id,
+                        "axis": axis,
+                        "domain": domain,
                         "kind": e.kind,
                         "scope": e.scope,
                         "scope_id": e.scope_id,
@@ -3512,10 +3713,13 @@ async fn dispatch_inner(
                 .map(|rows| {
                     rows.into_iter()
                         .filter(|e| {
-                            e.scope == "global"
-                                || e.scope_id
-                                    .as_deref()
-                                    .is_some_and(|sid| sid.eq_ignore_ascii_case(name) || pid == Some(sid))
+                            knowledge_entry_matches_project(
+                                &e.scope,
+                                e.scope_id.as_deref(),
+                                resolved_proj.as_ref(),
+                                Some(name),
+                                pid,
+                            )
                         })
                         .count()
                 })
@@ -3909,20 +4113,97 @@ fn req_str(params: &Value, key: &str) -> Result<String, (i32, String)> {
         .ok_or_else(|| (-32602, format!("missing required string parameter: {key}")))
 }
 
+/// Classifies a `knowledge_entries` row into the 3-Axis Semantic Memory Graph.
+pub(crate) fn classify_memory_axis(
+    scope: &str,
+    scope_id: Option<&str>,
+) -> (&'static str, Option<String>) {
+    if scope == "global" {
+        let trimmed = scope_id.map(str::trim).unwrap_or("");
+        if trimmed.is_empty() {
+            return ("personal", None);
+        }
+        if let Some(rest) = trimmed
+            .strip_prefix("env:")
+            .or_else(|| trimmed.strip_prefix("ENV:"))
+        {
+            return ("env", orca_protocol::normalize_workspace_domain(rest));
+        }
+        if trimmed.len() >= 4 && trimmed[..4].eq_ignore_ascii_case("env:") {
+            return ("env", orca_protocol::normalize_workspace_domain(&trimmed[4..]));
+        }
+        return ("env", orca_protocol::normalize_workspace_domain(trimmed));
+    }
+    ("project", scope_id.map(str::to_string))
+}
+
+/// Central 3-axis isolation gate enforced across every memory reader.
+///
+/// - `global` with empty/NULL `scope_id` (`personal`) matches all projects.
+/// - `global` with `env:<domain>` matches ONLY projects whose normalized
+///   `ProjectConfig.workspace_domain` equals `<domain>`. Untagged repos NEVER match.
+/// - `app` matches project id, name, or `project_slug(name)` (case-insensitive).
+pub(crate) fn knowledge_entry_matches_project(
+    scope: &str,
+    scope_id: Option<&str>,
+    project: Option<&ProjectRecord>,
+    fallback_name: Option<&str>,
+    fallback_id: Option<&str>,
+) -> bool {
+    match scope {
+        "global" => {
+            let trimmed = scope_id.map(str::trim).unwrap_or("");
+            if trimmed.is_empty() {
+                return true;
+            }
+            if trimmed.len() >= 4 && trimmed[..4].eq_ignore_ascii_case("env:") {
+                let Some(entry_domain) =
+                    orca_protocol::normalize_workspace_domain(&trimmed[4..])
+                else {
+                    return false;
+                };
+                return project
+                    .and_then(|p| p.config.normalized_workspace_domain())
+                    .is_some_and(|proj_domain| proj_domain == entry_domain);
+            }
+            false
+        }
+        "app" => {
+            let Some(sid) = scope_id.map(str::trim).filter(|s| !s.is_empty()) else {
+                return false;
+            };
+            if let Some(p) = project {
+                let slug = crate::working_state::project_slug(&p.name);
+                if sid.eq_ignore_ascii_case(&p.id)
+                    || sid.eq_ignore_ascii_case(&p.name)
+                    || sid.eq_ignore_ascii_case(&slug)
+                {
+                    return true;
+                }
+            }
+            if let Some(fid) = fallback_id {
+                if sid.eq_ignore_ascii_case(fid) {
+                    return true;
+                }
+            }
+            if let Some(fname) = fallback_name {
+                let slug = crate::working_state::project_slug(fname);
+                if sid.eq_ignore_ascii_case(fname) || sid.eq_ignore_ascii_case(&slug) {
+                    return true;
+                }
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
 fn interactive_entry_in_scope(
     scope: &str,
     scope_id: Option<&str>,
     project: &ProjectRecord,
 ) -> bool {
-    match scope {
-        "global" => true,
-        "app" => scope_id.is_some_and(|sid| {
-            sid.eq_ignore_ascii_case(&project.id)
-                || sid.eq_ignore_ascii_case(&project.name)
-                || sid.eq_ignore_ascii_case(&crate::working_state::project_slug(&project.name))
-        }),
-        _ => false,
-    }
+    knowledge_entry_matches_project(scope, scope_id, Some(project), None, None)
 }
 
 fn build_interactive_pinned_invariants(
@@ -6279,6 +6560,31 @@ async fn handle_v2_cards_action_live(
             if let Some(ref uc) = updated {
                 crate::mindtree::sync_node_on_card_ready(state, uc);
             }
+            if let Some(reason) = params
+                .get("reason")
+                .or_else(|| params.get("custom_text"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let fm_state = Arc::clone(state);
+                let fm_pid = card.project_id.clone();
+                let fm_title = card.title.clone();
+                let fm_reason = reason.to_string();
+                let fm_ref = format!("card://{id}/reject");
+                tokio::spawn(async move {
+                    let _ = fm_state
+                        .first_mate
+                        .extract_memories_from_human_signal(
+                            &fm_state,
+                            &fm_pid,
+                            &fm_reason,
+                            &fm_title,
+                            &fm_ref,
+                        )
+                        .await;
+                });
+            }
             Ok(json!({ "ok": true, "card": updated, "resolution": resolution }))
         }
         "revert" => {
@@ -6629,6 +6935,25 @@ async fn handle_v2_cards_action_live(
                 )
                 .map_err(internal)?;
             spawn_card_followup_turn(Arc::clone(state), id.clone(), session_id_opt, answer_msg, Vec::new());
+            if let Some(custom) = custom_text {
+                let fm_state = Arc::clone(state);
+                let fm_pid = card.project_id.clone();
+                let fm_title = card.title.clone();
+                let fm_text = custom.to_string();
+                let fm_ref = format!("card://{id}/fork_override");
+                tokio::spawn(async move {
+                    let _ = fm_state
+                        .first_mate
+                        .extract_memories_from_human_signal(
+                            &fm_state,
+                            &fm_pid,
+                            &fm_text,
+                            &fm_title,
+                            &fm_ref,
+                        )
+                        .await;
+                });
+            }
             let updated = state.v2.store.get_card(&id).map_err(internal)?;
             Ok(json!({ "ok": true, "resuming": true, "card": updated, "resolution": resolution }))
         }
@@ -7350,12 +7675,29 @@ async fn handle_v2_cards_reply_live(
         .map_err(internal)?;
 
     if !reply_text.is_empty() {
+        let raw_human_reply = reply_text.clone();
         let session_id_opt = res
             .get("payload")
             .and_then(|p| p.get("session_id"))
             .and_then(Value::as_str)
             .map(str::to_string);
         if let Ok(Some(card)) = state.v2.store.get_card(&id) {
+            let fm_state = Arc::clone(state);
+            let fm_pid = card.project_id.clone();
+            let fm_title = card.title.clone();
+            let fm_ref = format!("card://{id}/reply");
+            tokio::spawn(async move {
+                let _ = fm_state
+                    .first_mate
+                    .extract_memories_from_human_signal(
+                        &fm_state,
+                        &fm_pid,
+                        &raw_human_reply,
+                        &fm_title,
+                        &fm_ref,
+                    )
+                    .await;
+            });
             let mut payload: Value =
                 serde_json::from_str(&card.payload_json).unwrap_or_else(|_| json!({}));
             let active_pins: Vec<orca_protocol::PinnedAnnotation> = incoming_pins
@@ -8813,5 +9155,157 @@ mod v2_helm_worktree_tests {
                 .unwrap_or(false),
             "expected non-empty ea SOUL.md persona block"
         );
+    }
+
+    #[test]
+    fn three_axis_memory_isolation_blocks_corp_leak_into_personal_and_soul() {
+        let personal_proj = ProjectRecord {
+            id: "proj-personal".into(),
+            name: "Orca Slim".into(),
+            root_path: "d:/Workspace/orca-slim".into(),
+            config: ProjectConfig::default(),
+            updated_at: 1_000,
+        };
+        let corp_proj = ProjectRecord {
+            id: "proj-corp".into(),
+            name: "Billing API".into(),
+            root_path: "d:/Workspace/billing-api".into(),
+            config: ProjectConfig {
+                workspace_domain: Some("env:Corp".into()),
+                ..ProjectConfig::default()
+            },
+            updated_at: 1_000,
+        };
+        let client_b_proj = ProjectRecord {
+            id: "proj-client-b".into(),
+            name: "Portal".into(),
+            root_path: "d:/Workspace/portal".into(),
+            config: ProjectConfig {
+                workspace_domain: Some("client-b".into()),
+                ..ProjectConfig::default()
+            },
+            updated_at: 1_000,
+        };
+
+        // Personal entry matches every project.
+        assert_eq!(classify_memory_axis("global", None), ("personal", None));
+        assert!(knowledge_entry_matches_project("global", None, Some(&personal_proj), None, None));
+        assert!(knowledge_entry_matches_project("global", None, Some(&corp_proj), None, None));
+
+        // Work Environment entry matches ONLY matching workspace_domain.
+        assert_eq!(
+            classify_memory_axis("global", Some("env:corp")),
+            ("env", Some("corp".into()))
+        );
+        assert!(knowledge_entry_matches_project(
+            "global",
+            Some("env:corp"),
+            Some(&corp_proj),
+            None,
+            None
+        ));
+        assert!(!knowledge_entry_matches_project(
+            "global",
+            Some("env:corp"),
+            Some(&personal_proj),
+            None,
+            None
+        ));
+        assert!(!knowledge_entry_matches_project(
+            "global",
+            Some("env:corp"),
+            Some(&client_b_proj),
+            None,
+            None
+        ));
+
+        // Project entry matches slug, id, or name case-insensitively.
+        assert!(knowledge_entry_matches_project(
+            "app",
+            Some("orca-slim"),
+            Some(&personal_proj),
+            None,
+            None
+        ));
+        assert!(!knowledge_entry_matches_project(
+            "app",
+            Some("orca-slim"),
+            Some(&corp_proj),
+            None,
+            None
+        ));
+
+        // `approve_soul_rule` refuses env:<domain> entries as defense-in-depth.
+        let core_db = CoreDb::open_in_memory().unwrap();
+        let index_db = IndexDb::open_in_memory().unwrap();
+        core_db
+            .upsert_ledger_knowledge_entry(
+                &orca_storage::NewKnowledgeEntryInput {
+                    id: "kn-env-corp".into(),
+                    scope: "global".into(),
+                    scope_id: Some("env:corp".into()),
+                    kind: "ruling".into(),
+                    status: "candidate".into(),
+                    trust_tier: "advisory".into(),
+                    title: "Corp proxy".into(),
+                    body: "Use corp proxy for Maven and npm".into(),
+                    applies_when: None,
+                    failure_boundary: None,
+                    provenance_json: "{}".into(),
+                    evidence_status: "verified".into(),
+                    evidence_ref: None,
+                    conflict_with: None,
+                    manual_override: false,
+                    expires_at: None,
+                    now_ms: 1_000,
+                    source_file: None,
+                    source_hash: None,
+                    trigger_traits: vec!["axis:env".into(), "env:corp".into()],
+                    authority_level: "stack_rule".into(),
+                    superseded_by: None,
+                    invalidates_when: None,
+                    last_verified_at: Some(1_000),
+                    material_facts: vec![],
+                    narrowing_clauses: vec![],
+                },
+                false,
+            )
+            .unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let v2 = Arc::new(
+            crate::v2_rpc::V2Runtime::init(tmp.path(), tmp.path(), &tmp.path().join("ledger"))
+                .unwrap(),
+        );
+        let state = DaemonState {
+            endpoint: "test".into(),
+            core_db,
+            index_db,
+            pty_host: PtyHost::new(tmp.path().join("sb")),
+            active_sessions: Mutex::new(HashMap::new()),
+            compaction: Mutex::new(IdleCompactionController::new(
+                orca_acp::CompactionConfig::default(),
+            )),
+            scheduler: Mutex::new(crate::scheduler_loop::SchedulerRuntime::new(
+                crate::scheduler_loop::SchedulerConfig::default(),
+            )),
+            event_bus: EventBus::new(),
+            mcp_host: SharedMcpHost::new(),
+            pending_prompts: Mutex::new(HashMap::new()),
+            brain_observers: Mutex::new(HashMap::new()),
+            watchers: WorktreeWatcherRegistry::new(),
+            self_writes: Arc::new(SelfWriteRegistry::new()),
+            ledger_dir: tmp.path().join("ledger"),
+            hmac_secret: b"secret".to_vec(),
+            consult_semaphores: [Arc::new(Semaphore::new(2)), Arc::new(Semaphore::new(2))],
+            consult_counts: Mutex::new(HashMap::new()),
+            acp_pool: Arc::new(WarmAcpPool::default()),
+            suspended_sessions: Arc::new(SuspendedSessionRegistry::default()),
+            first_mate: Arc::new(crate::first_mate::FirstMateRuntime::disabled()),
+            v2,
+            shutdown: Arc::new(Notify::new()),
+        };
+        let err = crate::copilot_brain::approve_soul_rule(&state, Some("kn-env-corp"), None)
+            .expect_err("env rule must never promote to Global Soul");
+        assert!(err.contains("Env Memory"));
     }
 }

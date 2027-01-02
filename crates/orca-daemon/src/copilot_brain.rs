@@ -284,6 +284,17 @@ pub fn approve_soul_rule(
 
     if let Some(kid) = knowledge_id {
         if let Ok(Some(entry)) = state.core_db.get_knowledge_entry(kid) {
+            if entry.scope == "global"
+                && entry
+                    .scope_id
+                    .as_deref()
+                    .is_some_and(|sid| sid.trim().to_ascii_lowercase().starts_with("env:"))
+            {
+                return Err(
+                    "Work Environment (env:<domain>) rules cannot be promoted to Global Soul; promote to Env Memory instead."
+                        .into(),
+                );
+            }
             if effective_text.is_none() {
                 let claim = entry
                     .material_facts

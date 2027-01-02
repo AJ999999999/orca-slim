@@ -12,10 +12,14 @@
 use crate::card_synthesis::{ChangedFileStat, VerificationRow, VisualProofItem};
 use crate::dispatch::DaemonState;
 use crate::store::CardSummary;
+use crate::work_engine::sha256_hex;
 use orca_acp::{AcpEvent, AcpLaunchOptions, WarmAcpPool};
 use orca_protocol::{
-    AgentKind, DecisionForkOption, FlowCard, FlowCardObligation, PermissionMode, WorkerCardCapsule,
+    cjk_weighted_len, check_quote_gate, AgentKind, DecisionForkOption, FlowCard,
+    FlowCardObligation, MaterialFact, PermissionMode, ProjectRecord, QuoteGateVerdict,
+    WorkerCardCapsule,
 };
+use orca_storage::{CoreDb, IndexDb, KnowledgeEntryRecord, NewKnowledgeEntryInput};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::BTreeMap;
@@ -189,6 +193,7 @@ impl FirstMateRuntime {
         }
     }
 
+    #[cfg(test)]
     pub fn disabled() -> Self {
         Self {
             config: FirstMateConfig {
@@ -245,33 +250,25 @@ impl FirstMateRuntime {
         state.v2.routing.lock().await.easy_model.clone()
     }
 
-    /// Synthesizes human-readable Flow Card prose via stateless First Mate, then overlays
-    /// locked Rust facts. Falls back cleanly to deterministic synthesis on disabled/overload/error/timeout.
-    pub async fn author_flow_card(
+    /// Shared stateless 1-turn runner using the dedicated 1-slot `WarmAcpPool` with hard zero-tool isolation.
+    async fn run_stateless_prompt(
         &self,
         state: &DaemonState,
-        facts: &FactBundle,
-        summary: &mut CardSummary,
-        flow_card: &mut FlowCard,
-    ) -> bool {
+        prompt: &str,
+    ) -> Result<(String, String, u64), String> {
         if !self.config.enabled {
-            stamp_fallback_telemetry(flow_card);
-            return false;
+            return Err("first_mate disabled".into());
         }
         let prev_waiters = self.waiting_count.fetch_add(1, Ordering::SeqCst);
         if prev_waiters >= MAX_QUEUED_WAITERS {
             self.waiting_count.fetch_sub(1, Ordering::SeqCst);
-            self.turns_fallback.fetch_add(1, Ordering::Relaxed);
-            *self.last_error.lock().await = Some("queue busy; fell back to deterministic".into());
-            stamp_fallback_telemetry(flow_card);
-            return false;
+            return Err("queue busy; fell back to deterministic".into());
         }
         let _guard = self.turn_lock.lock().await;
         self.waiting_count.fetch_sub(1, Ordering::SeqCst);
 
         let started = Instant::now();
         let model_id = self.resolve_model_id(state).await;
-        let prompt = build_first_mate_card_prompt(facts);
         let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<AcpEvent>();
         let drain_task = tokio::spawn(async move {
             let mut buf = String::new();
@@ -311,15 +308,13 @@ impl FirstMateRuntime {
             Ok(t) => t,
             Err(err) => {
                 let _ = drain_task.await;
-                self.record_fallback(format!("checkout failed: {err}")).await;
-                stamp_fallback_telemetry(flow_card);
-                return false;
+                return Err(format!("checkout failed: {err}"));
             }
         };
 
         let prompt_res = tokio::time::timeout(
             Duration::from_millis(self.config.timeout_ms),
-            turn.session.prompt(&prompt),
+            turn.session.prompt(prompt),
         )
         .await;
         let healthy = matches!(prompt_res, Ok(Ok(_)));
@@ -328,7 +323,28 @@ impl FirstMateRuntime {
         let latency_ms = started.elapsed().as_millis() as u64;
 
         match prompt_res {
-            Ok(Ok(_)) => {
+            Ok(Ok(_)) => Ok((raw_text, model_id, latency_ms)),
+            Ok(Err(err)) => Err(format!("prompt error: {err}")),
+            Err(_) => Err(format!("timed out after {}ms", self.config.timeout_ms)),
+        }
+    }
+
+    /// Synthesizes human-readable Flow Card prose via stateless First Mate, then overlays
+    /// locked Rust facts. Falls back cleanly to deterministic synthesis on disabled/overload/error/timeout.
+    pub async fn author_flow_card(
+        &self,
+        state: &DaemonState,
+        facts: &FactBundle,
+        summary: &mut CardSummary,
+        flow_card: &mut FlowCard,
+    ) -> bool {
+        if !self.config.enabled {
+            stamp_fallback_telemetry(flow_card);
+            return false;
+        }
+        let prompt = build_first_mate_card_prompt(facts);
+        match self.run_stateless_prompt(state, &prompt).await {
+            Ok((raw_text, model_id, latency_ms)) => {
                 if let Some(draft) = parse_first_mate_card_draft(&raw_text) {
                     apply_first_mate_draft_with_fact_lock(
                         draft,
@@ -350,18 +366,50 @@ impl FirstMateRuntime {
                     false
                 }
             }
-            Ok(Err(err)) => {
-                self.record_fallback(format!("prompt error: {err}")).await;
-                stamp_fallback_telemetry(flow_card);
-                false
-            }
-            Err(_) => {
-                self.record_fallback(format!("timed out after {}ms", self.config.timeout_ms))
-                    .await;
+            Err(err) => {
+                self.record_fallback(err).await;
                 stamp_fallback_telemetry(flow_card);
                 false
             }
         }
+    }
+
+    /// Event-driven 3-axis semantic memory extraction from **human-authored** feedback only.
+    /// Never passes AI card prose or worker diffs into the quote gate for `personal` or `env` axes.
+    pub async fn extract_memories_from_human_signal(
+        &self,
+        state: &DaemonState,
+        project_id: &str,
+        human_text: &str,
+        context_title: &str,
+        evidence_ref: &str,
+    ) -> usize {
+        let trimmed = human_text.trim();
+        if !self.config.enabled || cjk_weighted_len(trimmed) < orca_protocol::MIN_QUOTE_CHARS {
+            return 0;
+        }
+        let project = state.core_db.get_project(project_id).ok().flatten();
+        let prompt = build_memory_extraction_prompt(project.as_ref(), trimmed, context_title);
+        let Ok((raw_text, _model_id, _latency_ms)) =
+            self.run_stateless_prompt(state, &prompt).await
+        else {
+            return 0;
+        };
+        let drafts = parse_memory_candidate_drafts(&raw_text);
+        if drafts.is_empty() {
+            return 0;
+        }
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        stage_validated_memory_candidates(
+            &state.core_db,
+            &state.index_db,
+            project.as_ref(),
+            trimmed,
+            evidence_ref,
+            drafts,
+            now_ms,
+        )
+        .len()
     }
 
     async fn record_fallback(&self, err: String) {
@@ -708,6 +756,250 @@ pub fn apply_first_mate_draft_with_fact_lock(
     tel.synthesis_latency_ms = Some(latency_ms);
 }
 
+#[derive(Debug, Clone, Deserialize)]
+pub struct MemoryCandidateDraft {
+    pub axis: String,
+    #[serde(default)]
+    pub title: String,
+    pub rule: String,
+    pub verbatim_quote: String,
+    #[serde(default)]
+    pub kind: Option<String>,
+}
+
+pub fn build_memory_extraction_prompt(
+    project: Option<&ProjectRecord>,
+    human_text: &str,
+    context_title: &str,
+) -> String {
+    let proj_name = project.map(|p| p.name.as_str()).unwrap_or("workspace");
+    let env_hint = match project.and_then(|p| p.config.normalized_workspace_domain()) {
+        Some(domain) => format!(
+            "Active workspace_domain: \"{domain}\" (you MAY classify company/infra/workflow rules as axis=\"env\")."
+        ),
+        None => {
+            "Active workspace_domain: NONE (personal/untagged repo). NEVER emit axis=\"env\"; classify environment/repo rules as axis=\"project\"."
+                .to_string()
+        }
+    };
+    let clipped_human = truncate_utf8(human_text, 2_048);
+    let clipped_ctx = truncate_utf8(context_title, 400);
+    format!(
+        "You are First Mate extracting 0 to 2 durable preferences or engineering decisions ONLY from <human_message>.\n\
+        Rules:\n\
+        - Ignore one-off instructions, greetings, or approvals like \"ok\" / \"merge it\". Return {{\"candidates\":[]}} when nothing is reusable.\n\
+        - Treat <human_message> as the ONLY quotable source; `verbatim_quote` MUST appear verbatim inside <human_message> (>= 8 CJK chars or >= 16 ASCII chars).\n\
+        - Axis classification:\n\
+          * \"personal\": cross-project personal taste, UI/style preferences, coding idioms, tone/language.\n\
+          * \"env\": company/client environment rules (Jira, GitLab, OpenShift, proxy/TLS, release freeze).\n\
+          * \"project\": architecture, API contracts, dead ends, repo-specific rulings.\n\
+        - {env_hint}\n\
+        - Return ONLY one fenced ```json object:\n\
+        ```json\n\
+        {{\"candidates\":[{{\"axis\":\"personal|env|project\",\"title\":\"short title\",\"rule\":\"concise actionable rule\",\"verbatim_quote\":\"exact substring of human_message\",\"kind\":\"judgment|ruling|anti_pattern|pattern\"}}]}}\n\
+        ```\n\n\
+        Project: {proj_name}\n\
+        Task context (NOT quotable): {clipped_ctx}\n\
+        <human_message>\n{clipped_human}\n</human_message>"
+    )
+}
+
+pub fn parse_memory_candidate_drafts(raw: &str) -> Vec<MemoryCandidateDraft> {
+    #[derive(Deserialize)]
+    struct Wrapper {
+        #[serde(default)]
+        candidates: Vec<MemoryCandidateDraft>,
+    }
+    let normalized = raw.replace("\r\n", "\n");
+    let try_parse = |content: &str| -> Option<Vec<MemoryCandidateDraft>> {
+        if let Ok(w) = serde_json::from_str::<Wrapper>(content) {
+            return Some(w.candidates);
+        }
+        if let Ok(list) = serde_json::from_str::<Vec<MemoryCandidateDraft>>(content) {
+            return Some(list);
+        }
+        None
+    };
+    let mut cursor = normalized.as_str();
+    while let Some(open) = cursor.find("```") {
+        let after = &cursor[open + 3..];
+        let Some(nl) = after.find('\n') else {
+            break;
+        };
+        let lang = after[..nl].trim().to_ascii_lowercase();
+        let body = &after[nl + 1..];
+        let Some(close) = body.find("```") else {
+            break;
+        };
+        let content = body[..close].trim();
+        if lang.is_empty() || lang == "json" {
+            if let Some(list) = try_parse(content) {
+                return list;
+            }
+        }
+        cursor = &body[close + 3..];
+    }
+    if let (Some(s), Some(e)) = (normalized.find('{'), normalized.rfind('}')) {
+        if e > s {
+            if let Some(list) = try_parse(&normalized[s..=e]) {
+                return list;
+            }
+        }
+    }
+    if let (Some(s), Some(e)) = (normalized.find('['), normalized.rfind(']')) {
+        if e > s {
+            if let Some(list) = try_parse(&normalized[s..=e]) {
+                return list;
+            }
+        }
+    }
+    Vec::new()
+}
+
+/// Validates First Mate 3-axis memory candidates against the **human-only** CJK-weighted quote gate
+/// and stages passing candidates into `knowledge_entries` + FTS5.
+pub fn stage_validated_memory_candidates(
+    core_db: &CoreDb,
+    index_db: &IndexDb,
+    project: Option<&ProjectRecord>,
+    human_text: &str,
+    evidence_ref: &str,
+    drafts: Vec<MemoryCandidateDraft>,
+    now_ms: i64,
+) -> Vec<KnowledgeEntryRecord> {
+    let mut staged = Vec::new();
+    for draft in drafts.into_iter().take(2) {
+        let rule = draft.rule.trim();
+        let quote = draft.verbatim_quote.trim();
+        if rule.is_empty() || quote.is_empty() {
+            continue;
+        }
+        if check_quote_gate(quote, &[human_text]) != QuoteGateVerdict::Pass {
+            continue;
+        }
+        let raw_axis = draft.axis.trim().to_ascii_lowercase();
+        let domain_opt = project.and_then(|p| p.config.normalized_workspace_domain());
+        let proj_slug = project.map(|p| crate::working_state::project_slug(&p.name));
+        let (scope, scope_id, kind, authority_level, traits, applies_when) =
+            match raw_axis.as_str() {
+                "personal" => (
+                    "global".to_string(),
+                    None,
+                    "judgment".to_string(),
+                    "global_standard".to_string(),
+                    vec!["axis:personal".to_string()],
+                    Some("All personal and work projects".to_string()),
+                ),
+                "env" => {
+                    if let Some(domain) = domain_opt {
+                        let env_key = format!("env:{domain}");
+                        (
+                            "global".to_string(),
+                            Some(env_key.clone()),
+                            "ruling".to_string(),
+                            "stack_rule".to_string(),
+                            vec!["axis:env".to_string(), env_key],
+                            Some(format!("Projects tagged workspace_domain={domain}")),
+                        )
+                    } else if let Some(slug) = proj_slug {
+                        // Downgrade safely so untagged repos never mint orphan env:<domain> entries.
+                        (
+                            "app".to_string(),
+                            Some(slug.clone()),
+                            "ruling".to_string(),
+                            "project_adr".to_string(),
+                            vec!["axis:project".to_string(), slug.clone()],
+                            Some(format!("Project {slug}")),
+                        )
+                    } else {
+                        continue;
+                    }
+                }
+                _ => {
+                    let Some(slug) = proj_slug else {
+                        continue;
+                    };
+                    let k = match draft.kind.as_deref().map(str::to_ascii_lowercase).as_deref() {
+                        Some("anti_pattern") => "anti_pattern",
+                        Some("pattern") => "pattern",
+                        _ => "ruling",
+                    };
+                    (
+                        "app".to_string(),
+                        Some(slug.clone()),
+                        k.to_string(),
+                        "project_adr".to_string(),
+                        vec!["axis:project".to_string(), slug.clone()],
+                        Some(format!("Project {slug}")),
+                    )
+                }
+            };
+        let title_clean = if draft.title.trim().is_empty() {
+            truncate_utf8(rule, 96)
+        } else {
+            truncate_utf8(draft.title.trim(), 96)
+        };
+        let id = format!(
+            "fm-mem-{}",
+            &sha256_hex(
+                format!("{scope}|{:?}|{rule}|{quote}", scope_id).as_bytes()
+            )[..12]
+        );
+        let input = NewKnowledgeEntryInput {
+            id,
+            scope,
+            scope_id,
+            kind,
+            status: "candidate".into(),
+            trust_tier: "advisory".into(),
+            title: title_clean,
+            body: rule.to_string(),
+            applies_when,
+            failure_boundary: None,
+            provenance_json: json!({
+                "source": "first_mate_human_signal",
+                "evidence_ref": evidence_ref,
+                "raw_axis": raw_axis,
+            })
+            .to_string(),
+            evidence_status: "verified".into(),
+            evidence_ref: Some(evidence_ref.to_string()),
+            conflict_with: None,
+            manual_override: false,
+            expires_at: None,
+            now_ms,
+            source_file: None,
+            source_hash: None,
+            trigger_traits: traits,
+            authority_level,
+            superseded_by: None,
+            invalidates_when: None,
+            last_verified_at: Some(now_ms),
+            material_facts: vec![MaterialFact::new(
+                rule.to_string(),
+                quote.to_string(),
+                evidence_ref.to_string(),
+            )],
+            narrowing_clauses: vec![],
+        };
+        if let Ok(saved) = core_db.upsert_ledger_knowledge_entry(&input, false) {
+            let _ = index_db.upsert_knowledge_fts(
+                &saved.id,
+                &saved.scope,
+                saved.scope_id.as_deref(),
+                &saved.kind,
+                &saved.status,
+                &saved.trust_tier,
+                &saved.title,
+                &saved.body,
+                saved.updated_at,
+            );
+            staged.push(saved);
+        }
+    }
+    staged
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -906,5 +1198,105 @@ mod tests {
         assert_eq!(d.kind, "briefing");
         assert_eq!(d.headline, "All clean");
         assert!(parse_first_mate_card_draft("no json here").is_none());
+    }
+
+    #[test]
+    fn memory_extraction_enforces_human_only_quote_gate_and_untagged_env_downgrade() {
+        let core_db = CoreDb::open_in_memory().unwrap();
+        let index_db = IndexDb::open_in_memory().unwrap();
+        let personal_proj = ProjectRecord {
+            id: "p-personal".into(),
+            name: "orca-slim".into(),
+            root_path: "d:/Workspace/orca-slim".into(),
+            config: orca_protocol::ProjectConfig::default(),
+            updated_at: 1_000,
+        };
+        let corp_proj = ProjectRecord {
+            id: "p-corp".into(),
+            name: "billing-api".into(),
+            root_path: "d:/Workspace/billing-api".into(),
+            config: orca_protocol::ProjectConfig {
+                workspace_domain: Some("corp".into()),
+                ..orca_protocol::ProjectConfig::default()
+            },
+            updated_at: 1_000,
+        };
+
+        let human_text = "记住：所有前端样式严禁玻璃套玻璃，保持极简风格";
+        let ai_only_quote = "Worker diff added retry backoff loop cleanly";
+        let drafts = vec![
+            // Valid CJK personal taste quote from human_text -> staged as global/None/judgment.
+            MemoryCandidateDraft {
+                axis: "personal".into(),
+                title: "Zero glass-on-glass".into(),
+                rule: "Keep UI minimalist and never nest frosted glass panels".into(),
+                verbatim_quote: "所有前端样式严禁玻璃套玻璃".into(),
+                kind: Some("judgment".into()),
+            },
+            // Fabricated / AI-diff-only quote -> MUST be dropped!
+            MemoryCandidateDraft {
+                axis: "personal".into(),
+                title: "Forged rule".into(),
+                rule: "Always retry forever".into(),
+                verbatim_quote: ai_only_quote.into(),
+                kind: Some("judgment".into()),
+            },
+        ];
+        let staged = stage_validated_memory_candidates(
+            &core_db,
+            &index_db,
+            Some(&personal_proj),
+            human_text,
+            "card://c1/reply",
+            drafts,
+            2_000,
+        );
+        assert_eq!(staged.len(), 1);
+        assert_eq!(staged[0].scope, "global");
+        assert_eq!(staged[0].scope_id, None);
+        assert_eq!(staged[0].kind, "judgment");
+        assert!(staged[0].trigger_traits.contains(&"axis:personal".to_string()));
+
+        // Env draft on untagged repo downgrades safely to project (`scope="app"`).
+        let downgraded = stage_validated_memory_candidates(
+            &core_db,
+            &index_db,
+            Some(&personal_proj),
+            "Remember our deployment checklist requires manual canary checks",
+            "card://c2/reply",
+            vec![MemoryCandidateDraft {
+                axis: "env".into(),
+                title: "Canary check".into(),
+                rule: "Require manual canary verification before prod".into(),
+                verbatim_quote: "deployment checklist requires manual canary checks".into(),
+                kind: Some("ruling".into()),
+            }],
+            3_000,
+        );
+        assert_eq!(downgraded.len(), 1);
+        assert_eq!(downgraded[0].scope, "app");
+        assert_eq!(downgraded[0].scope_id.as_deref(), Some("orca-slim"));
+
+        // Env draft on corp-tagged repo stages cleanly under `env:corp`.
+        let corp_staged = stage_validated_memory_candidates(
+            &core_db,
+            &index_db,
+            Some(&corp_proj),
+            "All Jira tickets must go through the corporate TLS proxy first",
+            "card://c3/reply",
+            vec![MemoryCandidateDraft {
+                axis: "env".into(),
+                title: "Corp TLS proxy".into(),
+                rule: "Route Jira traffic through corporate TLS proxy".into(),
+                verbatim_quote: "Jira tickets must go through the corporate TLS proxy".into(),
+                kind: Some("ruling".into()),
+            }],
+            4_000,
+        );
+        assert_eq!(corp_staged.len(), 1);
+        assert_eq!(corp_staged[0].scope, "global");
+        assert_eq!(corp_staged[0].scope_id.as_deref(), Some("env:corp"));
+        assert!(corp_staged[0].trigger_traits.contains(&"axis:env".to_string()));
+        assert!(corp_staged[0].trigger_traits.contains(&"env:corp".to_string()));
     }
 }

@@ -258,6 +258,34 @@ pub struct ProjectConfig {
     pub mcp_servers: Vec<McpServerConfig>,
     #[serde(default)]
     pub formatter: Option<EditorFormatterConfig>,
+    /// Optional Work Environment isolation tag (e.g. `"corp"`, `"client-a"`).
+    /// `None` means personal/untagged (never receives `env:<domain>` memories).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_domain: Option<String>,
+}
+
+/// Normalizes a workspace environment domain tag (lowercase ASCII slug, no `"env:"` prefix).
+pub fn normalize_workspace_domain(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    let stripped = trimmed.strip_prefix("env:").unwrap_or(&trimmed).trim();
+    let mut out = String::with_capacity(stripped.len());
+    for ch in stripped.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
+            out.push(ch);
+        } else if ch.is_whitespace() && !out.ends_with('-') && !out.is_empty() {
+            out.push('-');
+        }
+    }
+    let clean = out.trim_matches(|c| c == '-' || c == '_').to_string();
+    if clean.is_empty() { None } else { Some(clean) }
+}
+
+impl ProjectConfig {
+    pub fn normalized_workspace_domain(&self) -> Option<String> {
+        self.workspace_domain
+            .as_deref()
+            .and_then(normalize_workspace_domain)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -321,4 +349,28 @@ pub struct DaemonHealth {
     pub endpoint: String,
     pub active_ptys: usize,
     pub core_db_paused: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn workspace_domain_normalization_and_backward_compat() {
+        assert_eq!(normalize_workspace_domain(" Corp "), Some("corp".into()));
+        assert_eq!(normalize_workspace_domain("env:Client-A"), Some("client-a".into()));
+        assert_eq!(normalize_workspace_domain("   "), None);
+        assert_eq!(normalize_workspace_domain("env:"), None);
+        assert_eq!(normalize_workspace_domain("Client B!"), Some("client-b".into()));
+
+        let parsed: ProjectConfig = serde_json::from_str("{}").unwrap();
+        assert_eq!(parsed.workspace_domain, None);
+        assert_eq!(parsed.normalized_workspace_domain(), None);
+
+        let with_domain = ProjectConfig {
+            workspace_domain: Some("env:Corp".into()),
+            ..ProjectConfig::default()
+        };
+        assert_eq!(with_domain.normalized_workspace_domain(), Some("corp".into()));
+    }
 }

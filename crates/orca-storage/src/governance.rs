@@ -1435,6 +1435,41 @@ impl CoreDb {
         Ok(rows)
     }
 
+    /// Returns only Personal Taste global entries (`scope = 'global'` with empty/NULL `scope_id`),
+    /// strictly excluding Work Environment (`env:<domain>`) entries.
+    pub fn list_global_personal_entries(
+        &self,
+        status: Option<&str>,
+        limit: usize,
+    ) -> StorageResult<Vec<KnowledgeEntryRecord>> {
+        let conn = self.lock_conn();
+        let lim = limit.clamp(1, 500) as i64;
+        let rows = if let Some(st) = status {
+            let sql = format!(
+                "SELECT {KNOWLEDGE_COLS} FROM knowledge_entries
+                 WHERE scope = 'global' AND (scope_id IS NULL OR TRIM(scope_id) = '') AND status = ?1
+                 ORDER BY updated_at DESC LIMIT ?2"
+            );
+            let mut stmt = conn.prepare(&sql)?;
+            let mapped = stmt
+                .query_map(params![st, lim], map_knowledge_row)?
+                .collect::<Result<Vec<_>, _>>()?;
+            mapped
+        } else {
+            let sql = format!(
+                "SELECT {KNOWLEDGE_COLS} FROM knowledge_entries
+                 WHERE scope = 'global' AND (scope_id IS NULL OR TRIM(scope_id) = '')
+                 ORDER BY updated_at DESC LIMIT ?1"
+            );
+            let mut stmt = conn.prepare(&sql)?;
+            let mapped = stmt
+                .query_map(params![lim], map_knowledge_row)?
+                .collect::<Result<Vec<_>, _>>()?;
+            mapped
+        };
+        Ok(rows)
+    }
+
     /// Promotes a knowledge entry. Hard invariants:
     /// - `global` or `trusted_kernel` promotion requires a non-empty human `promoted_by`.
     /// - Entries with `manual_override == true` cannot be modified by automated callers.
@@ -3010,5 +3045,56 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM governance_events", [], |r| r.get(0))
             .unwrap();
         assert_eq!(count, 5);
+    }
+
+    #[test]
+    fn list_global_personal_entries_excludes_env_scoped_rows() {
+        let db = CoreDb::open_in_memory().unwrap();
+        let base = |id: &str, scope_id: Option<&str>, title: &str| NewKnowledgeEntryInput {
+            id: id.into(),
+            scope: "global".into(),
+            scope_id: scope_id.map(str::to_string),
+            kind: "judgment".into(),
+            status: "active".into(),
+            trust_tier: "advisory".into(),
+            title: title.into(),
+            body: title.into(),
+            applies_when: None,
+            failure_boundary: None,
+            provenance_json: "{}".into(),
+            evidence_status: "verified".into(),
+            evidence_ref: None,
+            conflict_with: None,
+            manual_override: false,
+            expires_at: None,
+            now_ms: 1_000,
+            source_file: None,
+            source_hash: None,
+            trigger_traits: vec![],
+            authority_level: "global_standard".into(),
+            superseded_by: None,
+            invalidates_when: None,
+            last_verified_at: Some(1_000),
+            material_facts: vec![],
+            narrowing_clauses: vec![],
+        };
+        db.upsert_ledger_knowledge_entry(&base("kn-personal-1", None, "Liquid glass taste"), false)
+            .unwrap();
+        db.upsert_ledger_knowledge_entry(
+            &base("kn-personal-blank", Some("  "), "Minimalist spacing"),
+            false,
+        )
+        .unwrap();
+        db.upsert_ledger_knowledge_entry(
+            &base("kn-env-corp", Some("env:corp"), "Corp proxy TLS rule"),
+            false,
+        )
+        .unwrap();
+
+        let personal = db.list_global_personal_entries(Some("active"), 50).unwrap();
+        let ids: Vec<&str> = personal.iter().map(|e| e.id.as_str()).collect();
+        assert!(ids.contains(&"kn-personal-1"));
+        assert!(ids.contains(&"kn-personal-blank"));
+        assert!(!ids.contains(&"kn-env-corp"));
     }
 }

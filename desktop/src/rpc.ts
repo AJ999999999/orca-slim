@@ -59,6 +59,7 @@ export interface ProjectConfig {
   disabled_skills: string[]
   mcp_servers: McpServerConfig[]
   formatter?: EditorFormatterConfig | null
+  workspace_domain?: string | null
 }
 
 export interface ProjectRecord {
@@ -1114,6 +1115,8 @@ export interface ConsolidationReport {
 
 export interface PulseCandidateItem {
   id: string
+  axis?: 'personal' | 'env' | 'project'
+  domain?: string | null
   kind: string
   scope: string
   scope_id: string | null
@@ -1366,6 +1369,8 @@ export interface WeeklyDigestCardItem {
 
 export interface WeeklyDigestCandidate {
   id: string
+  axis?: 'personal' | 'env' | 'project'
+  domain?: string | null
   scope: string
   scope_id?: string | null
   status: string
@@ -1389,6 +1394,9 @@ export interface WeeklyDigestResponse {
     open: number
     candidates: number
     soul_candidates: number
+    personal_candidates?: number
+    env_candidates?: number
+    project_candidates?: number
     graduation_ready: number
   }
   projects: Array<{ id: string; name: string }>
@@ -1398,6 +1406,19 @@ export interface WeeklyDigestResponse {
 
 export const memoryWeeklyDigest = (params: { days?: number; project_id?: string } = {}) =>
   daemonRpc<WeeklyDigestResponse>('memory.weekly_digest', params)
+
+export const memoryPromoteEnv = (params: {
+  knowledge_id?: string
+  domain: string
+  title?: string
+  rule_text: string
+}) =>
+  daemonRpc<{
+    ok: boolean
+    domain: string
+    target_path: string
+    entry: Record<string, unknown>
+  }>('memory.promote_env', params)
 
 export const memoryPromoteToRepo = (params: {
   project_id: string

@@ -499,7 +499,7 @@ pub fn sync_ledger(
         apply_source_entries(core_db, index_db, "lessons.md", &entries, &mut report)?;
     }
 
-    for dir in ["decisions", "stacks", "apps"] {
+    for dir in ["decisions", "stacks", "apps", "envs"] {
         let root = ledger_dir.join(dir);
         if !root.is_dir() {
             continue;
@@ -517,12 +517,12 @@ pub fn sync_ledger(
             let rel = format!("{dir}/{name}");
             let content = std::fs::read_to_string(&path)
                 .map_err(|e| format!("read {rel} failed: {e}"))?;
-            let entry = match dir {
+            let entries: Vec<NewKnowledgeEntryInput> = match dir {
                 "decisions" => {
                     let scope_id = parse_kv_line(&content, "app")
                         .or_else(|| parse_kv_line(&content, "repo"));
                     if scope_id.is_some() {
-                        parse_markdown_entry(
+                        vec![parse_markdown_entry(
                             &rel,
                             &content,
                             "app",
@@ -530,9 +530,9 @@ pub fn sync_ledger(
                             "project_adr",
                             "ruling",
                             now_ms,
-                        )
+                        )]
                     } else {
-                        parse_markdown_entry(
+                        vec![parse_markdown_entry(
                             &rel,
                             &content,
                             "global",
@@ -540,10 +540,10 @@ pub fn sync_ledger(
                             "project_adr",
                             "ruling",
                             now_ms,
-                        )
+                        )]
                     }
                 }
-                "stacks" => parse_markdown_entry(
+                "stacks" => vec![parse_markdown_entry(
                     &rel,
                     &content,
                     "global",
@@ -551,10 +551,19 @@ pub fn sync_ledger(
                     "stack_rule",
                     "pattern",
                     now_ms,
-                ),
+                )],
+                "envs" => {
+                    let Some(domain) =
+                        orca_protocol::normalize_workspace_domain(&file_stem(&rel))
+                    else {
+                        report.warnings.push(format!("skipped invalid env file stem: {rel}"));
+                        continue;
+                    };
+                    parse_env_entries(&rel, &domain, &content, now_ms)
+                }
                 _ => {
                     let app_id = file_stem(&rel);
-                    parse_markdown_entry(
+                    vec![parse_markdown_entry(
                         &rel,
                         &content,
                         "app",
@@ -562,11 +571,11 @@ pub fn sync_ledger(
                         "project_adr",
                         "pattern",
                         now_ms,
-                    )
+                    )]
                 }
             };
             report.files_scanned += 1;
-            apply_source_entries(core_db, index_db, &rel, &[entry], &mut report)?;
+            apply_source_entries(core_db, index_db, &rel, &entries, &mut report)?;
         }
     }
 
@@ -768,6 +777,148 @@ pub fn append_lesson_locked(
         path: rel.into(),
         commit_sha,
     })
+}
+
+fn parse_env_entries(
+    rel: &str,
+    domain: &str,
+    content: &str,
+    now_ms: i64,
+) -> Vec<NewKnowledgeEntryInput> {
+    let scope_id = format!("env:{domain}");
+    let env_trait = format!("env:{domain}");
+    let mut entries = Vec::new();
+    for (idx, line) in content.lines().enumerate() {
+        let trimmed = line.trim();
+        let Some(rest) = trimmed.strip_prefix("- ") else {
+            continue;
+        };
+        let raw_text = rest.trim();
+        if raw_text.is_empty() {
+            continue;
+        }
+        let lower = raw_text.to_ascii_lowercase();
+        let is_retired = lower.starts_with("[retired]");
+        let text = if is_retired {
+            raw_text["[retired]".len()..].trim()
+        } else {
+            raw_text
+        };
+        if text.is_empty() {
+            continue;
+        }
+        entries.push(NewKnowledgeEntryInput {
+            id: ledger_entry_id(rel, text),
+            scope: "global".into(),
+            scope_id: Some(scope_id.clone()),
+            kind: "ruling".into(),
+            status: if is_retired {
+                "retired".into()
+            } else {
+                "active".into()
+            },
+            trust_tier: "advisory".into(),
+            title: truncate_chars(text, 120),
+            body: text.to_string(),
+            applies_when: Some(format!("Projects tagged workspace_domain={domain}")),
+            failure_boundary: None,
+            provenance_json: serde_json::json!({
+                "source_type": "ledger_sync",
+                "source_file": rel,
+                "axis": "env",
+                "domain": domain,
+                "line": idx + 1,
+            })
+            .to_string(),
+            evidence_status: "verified".into(),
+            evidence_ref: Some(rel.to_string()),
+            conflict_with: None,
+            manual_override: false,
+            expires_at: None,
+            now_ms,
+            source_file: Some(rel.to_string()),
+            source_hash: Some(sha256_hex(text.as_bytes())),
+            trigger_traits: vec!["axis:env".into(), env_trait.clone()],
+            authority_level: "stack_rule".into(),
+            superseded_by: None,
+            invalidates_when: None,
+            last_verified_at: Some(now_ms),
+            material_facts: Vec::new(),
+            narrowing_clauses: Vec::new(),
+        });
+    }
+    if entries.is_empty() && !content.trim().is_empty() {
+        let mut fallback = parse_markdown_entry(
+            rel,
+            content,
+            "global",
+            Some(scope_id),
+            "stack_rule",
+            "ruling",
+            now_ms,
+        );
+        if !fallback.trigger_traits.iter().any(|t| t == "axis:env") {
+            fallback.trigger_traits.push("axis:env".into());
+        }
+        if !fallback.trigger_traits.iter().any(|t| t == &env_trait) {
+            fallback.trigger_traits.push(env_trait);
+        }
+        entries.push(fallback);
+    }
+    entries
+}
+
+/// Atomically appends an approved Work Environment rule to `~/.orca-slim/memory/envs/<domain>.md`.
+pub fn write_env_rule_to_ledger(
+    ledger_dir: &Path,
+    self_writes: &SelfWriteRegistry,
+    domain: &str,
+    title: &str,
+    body: &str,
+) -> Result<PathBuf, String> {
+    let clean_domain = orca_protocol::normalize_workspace_domain(domain)
+        .ok_or_else(|| format!("invalid workspace_domain: '{domain}'"))?;
+    let clean_rule = {
+        let b = body.replace(['\r', '\n'], " ").trim().to_string();
+        let t = title.replace(['\r', '\n'], " ").trim().to_string();
+        if b.is_empty() {
+            t
+        } else if t.is_empty() || b.contains(&t) {
+            b
+        } else {
+            format!("{t}: {b}")
+        }
+    };
+    if clean_rule.is_empty() {
+        return Err("env rule text cannot be empty".into());
+    }
+    let _lock = LedgerLock::acquire(ledger_dir)?;
+    let envs_dir = ledger_dir.join("envs");
+    std::fs::create_dir_all(&envs_dir)
+        .map_err(|e| format!("create envs dir failed: {e}"))?;
+    let rel = format!("envs/{clean_domain}.md");
+    let target = ledger_dir.join(&rel);
+    let mut content = std::fs::read_to_string(&target)
+        .unwrap_or_else(|_| format!("# Work Environment: {clean_domain}\n\n"));
+    let target_line = format!("- {clean_rule}");
+    let already_present = content
+        .lines()
+        .any(|line| line.trim().eq_ignore_ascii_case(&target_line));
+    if !already_present {
+        if !content.is_empty() && !content.ends_with('\n') {
+            content.push('\n');
+        }
+        content.push_str(&target_line);
+        content.push('\n');
+        write_atomic(&target, &content)?;
+        self_writes.record_write(LEDGER_WRITE_SCOPE, &rel);
+        let _ = commit_ledger_paths(
+            ledger_dir,
+            &[rel.as_str()],
+            &format!("orca: add env rule for {clean_domain}"),
+        );
+    }
+    Ok(target)
 }
 
 pub fn append_proposal_locked(
@@ -1721,5 +1872,52 @@ mod tests {
             after.superseded_by.as_deref(),
             Some("rule:ast-grep/no-tls-bypass")
         );
+    }
+
+    #[test]
+    fn env_rule_write_and_sync_round_trip_sets_env_scope_id() {
+        let dir = tempdir().unwrap();
+        let ledger = dir.path();
+        ensure_ledger_bootstrapped(ledger).unwrap();
+        let self_writes = SelfWriteRegistry::default();
+        let target = write_env_rule_to_ledger(
+            ledger,
+            &self_writes,
+            "env:Corp",
+            "TLS proxy",
+            "Use corporate CA bundle for npm and pip",
+        )
+        .unwrap();
+        assert!(target.ends_with(Path::new("envs").join("corp.md")));
+        // Duplicate append is idempotent.
+        write_env_rule_to_ledger(
+            ledger,
+            &self_writes,
+            "corp",
+            "TLS proxy",
+            "Use corporate CA bundle for npm and pip",
+        )
+        .unwrap();
+        let raw = std::fs::read_to_string(&target).unwrap();
+        assert_eq!(raw.matches("corporate CA bundle").count(), 1);
+
+        let core_db = CoreDb::open_in_memory().unwrap();
+        let index_db = IndexDb::open_in_memory().unwrap();
+        sync_ledger(&core_db, &index_db, ledger, 5_000).unwrap();
+
+        let personal = core_db.list_global_personal_entries(Some("active"), 50).unwrap();
+        assert!(!personal.iter().any(|e| e.body.contains("corporate CA bundle")));
+
+        let all = core_db.list_knowledge_entries(Some("global"), None, Some("active"), 50).unwrap();
+        let env_entry = all
+            .into_iter()
+            .find(|e| e.body.contains("corporate CA bundle"))
+            .expect("env entry must sync into knowledge_entries");
+        assert_eq!(env_entry.scope, "global");
+        assert_eq!(env_entry.scope_id.as_deref(), Some("env:corp"));
+        assert_eq!(env_entry.kind, "ruling");
+        assert_eq!(env_entry.authority_level, "stack_rule");
+        assert!(env_entry.trigger_traits.contains(&"axis:env".to_string()));
+        assert!(env_entry.trigger_traits.contains(&"env:corp".to_string()));
     }
 }

@@ -1998,6 +1998,22 @@ fn handle_knowledge_promote(
     if existing.manual_override && !is_human {
         return Err((-32003, format!("knowledge_entry {id} has manual_override enabled")));
     }
+    let existing_is_env = existing.scope == "global"
+        && existing
+            .scope_id
+            .as_deref()
+            .is_some_and(|sid| sid.trim().to_ascii_lowercase().starts_with("env:"));
+    if existing_is_env
+        && (target_trust_tier == "trusted_kernel"
+            || (target_scope == "global"
+                && !target_scope_id
+                    .is_some_and(|sid| sid.trim().to_ascii_lowercase().starts_with("env:"))))
+    {
+        return Err((
+            -32003,
+            "Work Environment (env:<domain>) rules cannot be promoted to Global Soul; promote to Env Memory instead.".into(),
+        ));
+    }
     if (existing.authority_level == "workaround"
         || existing.body.trim().to_ascii_lowercase().starts_with("[workaround]"))
         && (target_trust_tier == "trusted_kernel" || target_scope == "global")

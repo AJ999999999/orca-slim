@@ -1,8 +1,25 @@
 use serde::{Deserialize, Serialize};
 
-/// Minimum length of a verbatim quote for it to count as material evidence.
-/// Short quotes (e.g. "ok", "true") match too easily to be trustworthy.
+/// Minimum weighted length of a verbatim quote for it to count as material evidence.
+/// Short quotes (e.g. "ok", "true", "好") match too easily to be trustworthy.
+/// CJK ideographs/kana/hangul carry weight 2 so crisp >= 8-char Chinese rules pass.
 pub const MIN_QUOTE_CHARS: usize = 16;
+
+fn is_cjk_wide_char(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{3040}'..='\u{30FF}'
+            | '\u{3400}'..='\u{4DBF}'
+            | '\u{4E00}'..='\u{9FFF}'
+            | '\u{AC00}'..='\u{D7AF}'
+            | '\u{F900}'..='\u{FAFF}'
+    )
+}
+
+/// Counts CJK ideographs/kana/hangul as weight 2 and all other chars as weight 1.
+pub fn cjk_weighted_len(s: &str) -> usize {
+    s.chars().map(|ch| if is_cjk_wide_char(ch) { 2 } else { 1 }).sum()
+}
 
 /// A single checkable claim extracted from a knowledge entry.
 ///
@@ -32,7 +49,7 @@ impl MaterialFact {
 
     /// True when the fact carries a quote long enough to be gated.
     pub fn has_gateable_quote(&self) -> bool {
-        self.quote.trim().chars().count() >= MIN_QUOTE_CHARS
+        cjk_weighted_len(self.quote.trim()) >= MIN_QUOTE_CHARS
     }
 }
 
@@ -92,7 +109,7 @@ fn normalize_for_gate(text: &str) -> String {
 /// candidate facts. No model call, no I/O, fully deterministic.
 pub fn check_quote_gate(quote: &str, evidence_texts: &[&str]) -> QuoteGateVerdict {
     let q = normalize_for_gate(quote);
-    if q.chars().count() < MIN_QUOTE_CHARS {
+    if cjk_weighted_len(&q) < MIN_QUOTE_CHARS {
         return QuoteGateVerdict::TooShort;
     }
     if evidence_texts
@@ -128,6 +145,32 @@ mod tests {
                 &["the migration must run before the daemon opens the database"]
             ),
             QuoteGateVerdict::NotVerbatim
+        );
+    }
+
+    #[test]
+    fn quote_gate_supports_cjk_weighted_threshold() {
+        assert_eq!(cjk_weighted_len("不要改主分支代码"), 16);
+        assert_eq!(
+            check_quote_gate("不要改主分支代码", &["提醒：不要改主分支代码，走 PR"]),
+            QuoteGateVerdict::Pass
+        );
+        assert_eq!(
+            check_quote_gate("别加玻璃套玻璃", &["以后 UI 别加玻璃套玻璃"]),
+            QuoteGateVerdict::TooShort
+        );
+        assert_eq!(
+            check_quote_gate("所有前端严禁玻璃套玻璃", &["以后 UI 所有前端严禁玻璃套玻璃"]),
+            QuoteGateVerdict::Pass
+        );
+        assert_eq!(check_quote_gate("好", &["好，就这样"]), QuoteGateVerdict::TooShort);
+        assert_eq!(
+            check_quote_gate("ok", &["ok sounds good"]),
+            QuoteGateVerdict::TooShort
+        );
+        assert_eq!(
+            check_quote_gate("use json", &["please use json output"]),
+            QuoteGateVerdict::TooShort
         );
     }
 

@@ -844,7 +844,7 @@ pub fn record_node_finalized_memory(
             let input = NewKnowledgeEntryInput {
                 id: format!("mt-adr-{}", node.id),
                 scope: "app".into(),
-                scope_id: Some(tree.project_id.clone()),
+                scope_id: Some(slug.clone()),
                 kind: "ruling".into(),
                 status: "candidate".into(),
                 trust_tier: "advisory".into(),
@@ -868,7 +868,7 @@ pub fn record_node_finalized_memory(
                 now_ms,
                 source_file: None,
                 source_hash: None,
-                trigger_traits: vec![slug],
+                trigger_traits: vec!["axis:project".into(), slug],
                 authority_level: "project_adr".into(),
                 superseded_by: None,
                 invalidates_when: None,
@@ -932,7 +932,7 @@ pub fn record_node_finalized_memory(
             let input = NewKnowledgeEntryInput {
                 id: format!("mt-anti-{}", node.id),
                 scope: "app".into(),
-                scope_id: Some(tree.project_id.clone()),
+                scope_id: Some(slug.clone()),
                 kind: "anti_pattern".into(),
                 status: "active".into(),
                 trust_tier: "advisory".into(),
@@ -954,7 +954,7 @@ pub fn record_node_finalized_memory(
                 now_ms,
                 source_file: None,
                 source_hash: None,
-                trigger_traits: vec![slug],
+                trigger_traits: vec!["axis:project".into(), slug],
                 authority_level: "project_adr".into(),
                 superseded_by: None,
                 invalidates_when: None,
@@ -1796,6 +1796,25 @@ pub async fn handle_mindtree_rpc(
             if conclusion_changed && MindNodeStatus::from_str_lossy(&updated_node.status).is_terminal() {
                 recompute_ancestor_rollups(state, &tree, &mut nodes, parent_id.as_deref());
             }
+            if conclusion_changed && !updated_node.conclusion.trim().is_empty() {
+                let fm_state = Arc::clone(state);
+                let fm_pid = tree.project_id.clone();
+                let fm_text = updated_node.conclusion.clone();
+                let fm_title = format!("{}: {}", tree.title, updated_node.title);
+                let fm_ref = format!("mindtree://{tree_id}/{node_id}/conclusion");
+                tokio::spawn(async move {
+                    let _ = fm_state
+                        .first_mate
+                        .extract_memories_from_human_signal(
+                            &fm_state,
+                            &fm_pid,
+                            &fm_text,
+                            &fm_title,
+                            &fm_ref,
+                        )
+                        .await;
+                });
+            }
             publish_mindtree_updated(state, tree_id, &tree.project_id, Some(node_id), "node_updated");
             build_snapshot_value(state, tree_id)
         }
@@ -2063,18 +2082,27 @@ pub async fn handle_mindtree_rpc(
             let Some(node) = nodes.iter_mut().find(|n| n.id == node_id) else {
                 return Err((-32004, format!("node not found: {node_id}")));
             };
-            if let Some(c) = params.get("conclusion").and_then(Value::as_str) {
-                let clean = truncate_chars(c, MAX_CONCLUSION_CHARS);
-                if !clean.is_empty() {
-                    node.conclusion = clean;
-                    node.conclusion_edited_by_user = 1;
-                    node.pending_auto_conclusion = None;
-                }
+            let human_conclusion_param = params
+                .get("conclusion")
+                .and_then(Value::as_str)
+                .map(|c| truncate_chars(c, MAX_CONCLUSION_CHARS))
+                .filter(|c| !c.is_empty());
+            if let Some(ref clean) = human_conclusion_param {
+                node.conclusion = clean.clone();
+                node.conclusion_edited_by_user = 1;
+                node.pending_auto_conclusion = None;
             }
-            if status == MindNodeStatus::Rejected {
-                if let Some(reason) = params.get("reject_reason").and_then(Value::as_str) {
-                    node.reject_reason = truncate_chars(reason, MAX_CONCLUSION_CHARS);
-                }
+            let human_reject_reason_param = if status == MindNodeStatus::Rejected {
+                params
+                    .get("reject_reason")
+                    .and_then(Value::as_str)
+                    .map(|r| truncate_chars(r, MAX_CONCLUSION_CHARS))
+                    .filter(|r| !r.is_empty())
+            } else {
+                None
+            };
+            if let Some(ref reason) = human_reject_reason_param {
+                node.reject_reason = reason.clone();
             }
             node.status = status.as_str().into();
             node.updated_at = Utc::now().to_rfc3339();
@@ -2087,6 +2115,25 @@ pub async fn handle_mindtree_rpc(
                 .map_err(internal)?;
             recompute_ancestor_rollups(state, &tree, &mut nodes, parent_id.as_deref());
             let _ = record_node_finalized_memory(state, &tree, &finalized, status);
+            // Skip bare 0-text rejects; dead_end is already recorded deterministically at 0 tokens.
+            if let Some(human_text) = human_reject_reason_param.or(human_conclusion_param) {
+                let fm_state = Arc::clone(state);
+                let fm_pid = tree.project_id.clone();
+                let fm_title = format!("{}: {}", tree.title, finalized.title);
+                let fm_ref = format!("mindtree://{tree_id}/{node_id}/{}", status.as_str());
+                tokio::spawn(async move {
+                    let _ = fm_state
+                        .first_mate
+                        .extract_memories_from_human_signal(
+                            &fm_state,
+                            &fm_pid,
+                            &human_text,
+                            &fm_title,
+                            &fm_ref,
+                        )
+                        .await;
+                });
+            }
             publish_mindtree_updated(state, tree_id, &tree.project_id, Some(node_id), status.as_str());
             build_snapshot_value(state, tree_id)
         }
