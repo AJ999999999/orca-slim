@@ -21,6 +21,7 @@ import {
   v2RunsList,
 } from '../rpc'
 import { useLayoutStore, type ReturnContext } from './layoutStore'
+import { useMindTreeStore } from './mindTreeStore'
 import { useSessionStore } from './sessionStore'
 import { useWorkspaceStore } from './workspaceStore'
 import type {
@@ -1170,6 +1171,7 @@ interface V2State {
           pinnedSkills?: string[]
           botId?: 'ea' | 'lead' | 'worker'
           images?: Array<{ data: string; mime_type: string }>
+          explicitShortcut?: boolean
         },
   ) => Promise<V2RunRecord | V2CardRecord | null>
   runWorktreeAudit: (projectId?: string) => Promise<string | null>
@@ -1428,31 +1430,65 @@ export const useV2Store = create<V2State>((set, get) => ({
             opts?.pinnedSkills && opts.pinnedSkills.length > 0 ? opts.pinnedSkills : undefined,
           bot_id: opts?.botId || undefined,
           images: images.length > 0 ? images : undefined,
+          explicit_shortcut: opts?.explicitShortcut || undefined,
         })
-        const mappedRun = mapDaemonRun(res.run) ?? {
-          id: String(res.run?.id ?? `run-${Date.now()}`),
-          project_id: res.project_id ?? targetProjectId,
-          project_name: res.project_name ?? opts?.projectName ?? targetProjectId,
-          worktree_id: res.worktree_id ?? opts?.worktreeId ?? null,
-          session_id: res.session_id ?? null,
-          bot_id: opts?.botId ?? null,
-          goal: prompt || '(image attachment)',
-          dispatch_mode: dispatchMode,
-          difficulty: dispatchDifficulty,
-          model: liveRoute?.executor_id ?? 'auto',
-          kripke: 'ungrounded',
-          lifecycle: 'staged',
-          created_at: new Date().toISOString(),
-          sealed_at: null,
+        if (res.status === 'open_mindtree' && res.mindtree) {
+          const snap = res.mindtree
+          useMindTreeStore.setState((s) => ({
+            trees: [snap.tree, ...s.trees.filter((t) => t.id !== snap.tree.id)],
+            activeTreeId: snap.tree.id,
+            snapshot: snap,
+            selectedNodeId: snap.tree.root_node_id,
+          }))
+          useLayoutStore.getState().setMindTreeOverlayOpen(true)
+          set({ dispatching: false, dispatchError: null })
+          return null
         }
+
+        const mappedRuns: V2RunRecord[] = []
+        if (Array.isArray(res.runs) && res.runs.length > 0) {
+          for (const rr of res.runs) {
+            const mr = mapDaemonRun(rr)
+            if (mr) mappedRuns.push(mr)
+          }
+        }
+        const primaryRun =
+          (res.run ? mapDaemonRun(res.run) : null) ??
+          mappedRuns[0] ?? {
+            id: String(res.run?.id ?? `run-${Date.now()}`),
+            project_id: res.project_id ?? targetProjectId,
+            project_name: res.project_name ?? opts?.projectName ?? targetProjectId,
+            worktree_id: res.worktree_id ?? opts?.worktreeId ?? null,
+            session_id: res.session_id ?? null,
+            bot_id: opts?.botId ?? null,
+            goal: prompt || '(image attachment)',
+            dispatch_mode: dispatchMode,
+            difficulty: dispatchDifficulty,
+            model: liveRoute?.executor_id ?? 'auto',
+            kripke: 'ungrounded',
+            lifecycle: 'staged',
+            created_at: new Date().toISOString(),
+            sealed_at: null,
+          }
+        const allNewRuns =
+          mappedRuns.length > 0 ? mappedRuns : [primaryRun]
+        const newRunIds = new Set(allNewRuns.map((r) => r.id))
+
+        const instantCard = res.card ? mapDaemonCard(res.card) : null
         set((s) => ({
-          runs: [mappedRun, ...s.runs.filter((r) => r.id !== mappedRun.id)],
+          runs: [...allNewRuns, ...s.runs.filter((r) => !newRunIds.has(r.id))],
+          cards: instantCard
+            ? [instantCard, ...s.cards.filter((c) => c.id !== instantCard.id)]
+            : s.cards,
+          ...(instantCard ? { activeFlowCardId: instantCard.id } : {}),
           dispatching: false,
           dispatchError: null,
         }))
-        // Poll daemon while any worker run or card revision is active so updates appear automatically.
-        ensureDaemonPolling(get)
-        return mappedRun
+        if (!instantCard) {
+          // Poll daemon while background worker run(s) are active so updates appear automatically.
+          ensureDaemonPolling(get)
+        }
+        return instantCard ?? primaryRun
       } catch (err) {
         set({
           dispatching: false,

@@ -1000,6 +1000,270 @@ pub fn stage_validated_memory_candidates(
     staged
 }
 
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+pub struct HelmWorkerPlan {
+    pub prompt: String,
+    #[serde(default)]
+    pub project: Option<String>,
+    #[serde(default)]
+    pub bot_id: Option<String>,
+    #[serde(default)]
+    pub difficulty: Option<String>,
+    #[serde(default)]
+    pub read_only: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HelmRouteDecision {
+    AnswerDirect {
+        answer: String,
+        citations: Vec<String>,
+    },
+    RunHeuristic {
+        slug: String,
+        reason: String,
+    },
+    OpenMindTree {
+        title: String,
+        initial_branches: Vec<String>,
+        reason: String,
+    },
+    DispatchWorkers {
+        workers: Vec<HelmWorkerPlan>,
+    },
+}
+
+pub fn build_helm_router_prompt(
+    project_name: &str,
+    available_projects: &[String],
+    active_heuristics: &[(String, String, Vec<String>)],
+    state_md: Option<&str>,
+    scoped_memory: &[String],
+    user_prompt: &str,
+) -> String {
+    let projects_str = if available_projects.is_empty() {
+        project_name.to_string()
+    } else {
+        available_projects.join(", ")
+    };
+    let heur_str = if active_heuristics.is_empty() {
+        "none".to_string()
+    } else {
+        active_heuristics
+            .iter()
+            .take(12)
+            .map(|(id, desc, trigs)| format!("- {id}: {desc} (triggers: {})", trigs.join(", ")))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let state_block = state_md
+        .map(|s| truncate_utf8(s, 1_500))
+        .unwrap_or_else(|| "(no STATE.md yet)".into());
+    let mem_block = if scoped_memory.is_empty() {
+        "(none)".into()
+    } else {
+        scoped_memory
+            .iter()
+            .take(4)
+            .map(|m| format!("- {}", truncate_utf8(m, 220)))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let prompt_block = truncate_utf8(user_prompt, 2_048);
+
+    format!(
+        "You are First Mate, routing a natural-language Helm request to the single lightest, safest execution path.\n\
+        Choose exactly ONE action:\n\
+        1. \"answer_direct\": ONLY when STATE.md / scoped memory below directly answers a read-only status/context question without reading code or editing files. Never fabricate file contents or code facts.\n\
+        2. \"run_heuristic\": when one of the active compiled heuristics below directly solves this request.\n\
+        3. \"open_mindtree\": when the request is an open-ended multi-branch architecture/product trade-off worth exploring across 2-4 decision branches.\n\
+        4. \"dispatch_workers\": for code edits, investigations, bug fixes, or anything requiring live repo inspection. Split into 2-3 workers ONLY when the user clearly asked for independent parallel workstreams.\n\n\
+        Return ONLY one fenced ```json object matching one of:\n\
+        ```json\n\
+        {{\"action\":\"answer_direct\",\"answer\":\"...\",\"citations\":[\"STATE.md\"]}}\n\
+        {{\"action\":\"run_heuristic\",\"slug\":\"...\",\"reason\":\"...\"}}\n\
+        {{\"action\":\"open_mindtree\",\"title\":\"...\",\"initial_branches\":[\"...\"],\"reason\":\"...\"}}\n\
+        {{\"action\":\"dispatch_workers\",\"workers\":[{{\"prompt\":\"...\",\"project\":\"{project_name}\",\"bot_id\":\"worker\",\"difficulty\":\"easy|medium|difficult\",\"read_only\":false}}]}}\n\
+        ```\n\n\
+        Active project: {project_name}\n\
+        Available projects: {projects_str}\n\
+        Active heuristics:\n{heur_str}\n\
+        STATE.md:\n{state_block}\n\
+        Scoped memory:\n{mem_block}\n\
+        User request:\n{prompt_block}"
+    )
+}
+
+pub fn parse_helm_route_decision(raw: &str) -> Option<HelmRouteDecision> {
+    #[derive(Deserialize)]
+    struct RawRoute {
+        action: String,
+        #[serde(default)]
+        answer: String,
+        #[serde(default)]
+        citations: Vec<String>,
+        #[serde(default)]
+        slug: String,
+        #[serde(default)]
+        reason: String,
+        #[serde(default)]
+        title: String,
+        #[serde(default)]
+        initial_branches: Vec<String>,
+        #[serde(default)]
+        workers: Vec<HelmWorkerPlan>,
+    }
+
+    let parse_obj = |s: &str| -> Option<HelmRouteDecision> {
+        let r = serde_json::from_str::<RawRoute>(s).ok()?;
+        match r.action.trim().to_ascii_lowercase().as_str() {
+            "answer_direct" => {
+                let answer = r.answer.trim().to_string();
+                if answer.is_empty() {
+                    return None;
+                }
+                Some(HelmRouteDecision::AnswerDirect {
+                    answer,
+                    citations: r
+                        .citations
+                        .into_iter()
+                        .map(|c| c.trim().to_string())
+                        .filter(|c| !c.is_empty())
+                        .take(6)
+                        .collect(),
+                })
+            }
+            "run_heuristic" => {
+                let slug = r.slug.trim().to_string();
+                if slug.is_empty() {
+                    return None;
+                }
+                Some(HelmRouteDecision::RunHeuristic {
+                    slug,
+                    reason: r.reason.trim().to_string(),
+                })
+            }
+            "open_mindtree" => {
+                let title = r.title.trim().to_string();
+                if title.is_empty() {
+                    return None;
+                }
+                Some(HelmRouteDecision::OpenMindTree {
+                    title,
+                    initial_branches: r
+                        .initial_branches
+                        .into_iter()
+                        .map(|b| b.trim().to_string())
+                        .filter(|b| !b.is_empty())
+                        .take(4)
+                        .collect(),
+                    reason: r.reason.trim().to_string(),
+                })
+            }
+            "dispatch_workers" => {
+                let workers: Vec<HelmWorkerPlan> = r
+                    .workers
+                    .into_iter()
+                    .filter(|w| !w.prompt.trim().is_empty())
+                    .take(3)
+                    .map(|mut w| {
+                        w.prompt = w.prompt.trim().to_string();
+                        w.project = w
+                            .project
+                            .map(|p| p.trim().to_string())
+                            .filter(|p| !p.is_empty());
+                        w.bot_id = w
+                            .bot_id
+                            .map(|b| b.trim().trim_start_matches('@').to_ascii_lowercase())
+                            .filter(|b| matches!(b.as_str(), "ea" | "lead" | "worker"));
+                        w.difficulty = w
+                            .difficulty
+                            .map(|d| d.trim().to_ascii_lowercase())
+                            .filter(|d| matches!(d.as_str(), "easy" | "medium" | "difficult"));
+                        w
+                    })
+                    .collect();
+                if workers.is_empty() {
+                    return None;
+                }
+                Some(HelmRouteDecision::DispatchWorkers { workers })
+            }
+            _ => None,
+        }
+    };
+
+    let normalized = raw.replace("\r\n", "\n");
+    let mut cursor = normalized.as_str();
+    while let Some(open) = cursor.find("```") {
+        let after = &cursor[open + 3..];
+        let Some(nl) = after.find('\n') else {
+            break;
+        };
+        let lang = after[..nl].trim().to_ascii_lowercase();
+        let body = &after[nl + 1..];
+        let Some(close) = body.find("```") else {
+            break;
+        };
+        let content = body[..close].trim();
+        if lang.is_empty() || lang == "json" {
+            if let Some(d) = parse_obj(content) {
+                return Some(d);
+            }
+        }
+        cursor = &body[close + 3..];
+    }
+    if let (Some(s), Some(e)) = (normalized.find('{'), normalized.rfind('}')) {
+        if e > s {
+            if let Some(d) = parse_obj(&normalized[s..=e]) {
+                return Some(d);
+            }
+        }
+    }
+    None
+}
+
+impl FirstMateRuntime {
+    /// Phase 4 Conversational Helm intent router.
+    /// Returns `None` when disabled or when First Mate fails/times out so Helm falls back cleanly.
+    pub async fn route_helm_intent(
+        &self,
+        state: &DaemonState,
+        project: &ProjectRecord,
+        all_projects: &[ProjectRecord],
+        active_heuristics: &[crate::heuristics::HeuristicSummary],
+        state_md: Option<&str>,
+        scoped_memory: &[String],
+        user_prompt: &str,
+    ) -> Option<HelmRouteDecision> {
+        if !self.config.enabled {
+            return None;
+        }
+        let proj_names: Vec<String> = all_projects.iter().map(|p| p.name.clone()).collect();
+        let heur_tuples: Vec<(String, String, Vec<String>)> = active_heuristics
+            .iter()
+            .filter(|h| h.status == "active" && h.sha256_valid)
+            .map(|h| (h.id.clone(), h.description.clone(), h.triggers.clone()))
+            .collect();
+        let prompt = build_helm_router_prompt(
+            &project.name,
+            &proj_names,
+            &heur_tuples,
+            state_md,
+            scoped_memory,
+            user_prompt,
+        );
+        let Ok((raw, model_id, latency_ms)) = self.run_stateless_prompt(state, &prompt).await else {
+            return None;
+        };
+        let parsed = parse_helm_route_decision(&raw)?;
+        self.turns_succeeded.fetch_add(1, Ordering::Relaxed);
+        self.last_latency_ms.store(latency_ms, Ordering::Relaxed);
+        *self.last_model.lock().await = Some(model_id);
+        *self.last_error.lock().await = None;
+        Some(parsed)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1298,5 +1562,48 @@ mod tests {
         assert_eq!(corp_staged[0].scope_id.as_deref(), Some("env:corp"));
         assert!(corp_staged[0].trigger_traits.contains(&"axis:env".to_string()));
         assert!(corp_staged[0].trigger_traits.contains(&"env:corp".to_string()));
+    }
+
+    #[test]
+    fn helm_router_parses_all_four_routes_and_rejects_garbage() {
+        let prompt = build_helm_router_prompt(
+            "orca-slim",
+            &["orca-slim".into(), "portal-web".into()],
+            &[("jira-triage".into(), "Extract Jira fields".into(), vec!["triage jira".into()])],
+            Some("# State\nPhase 3 shipped."),
+            &["Zero glass-on-glass".to_string()],
+            "What phase is shipped?",
+        );
+        assert!(prompt.contains("STATE.md"));
+        assert!(prompt.contains("jira-triage"));
+        assert!(prompt.contains("Zero glass-on-glass"));
+
+        let d1 = parse_helm_route_decision(
+            "```json\n{\"action\":\"answer_direct\",\"answer\":\"Phase 3 is shipped.\",\"citations\":[\"STATE.md\"]}\n```",
+        )
+        .unwrap();
+        assert!(matches!(d1, HelmRouteDecision::AnswerDirect { .. }));
+
+        let d2 = parse_helm_route_decision(
+            "{\"action\":\"run_heuristic\",\"slug\":\"jira-triage\",\"reason\":\"matches trigger\"}",
+        )
+        .unwrap();
+        assert!(matches!(d2, HelmRouteDecision::RunHeuristic { ref slug, .. } if slug == "jira-triage"));
+
+        let d3 = parse_helm_route_decision(
+            "```json\n{\"action\":\"open_mindtree\",\"title\":\"Cache design\",\"initial_branches\":[\"Redis\",\"SQLite\"],\"reason\":\"trade-offs\"}\n```",
+        )
+        .unwrap();
+        assert!(matches!(d3, HelmRouteDecision::OpenMindTree { ref initial_branches, .. } if initial_branches.len() == 2));
+
+        let d4 = parse_helm_route_decision(
+            "```json\n{\"action\":\"dispatch_workers\",\"workers\":[{\"prompt\":\"fix api\",\"project\":\"orca-slim\",\"bot_id\":\"worker\",\"difficulty\":\"medium\"},{\"prompt\":\"audit docs\",\"read_only\":true,\"bot_id\":\"ea\"}]}\n```",
+        )
+        .unwrap();
+        assert!(matches!(d4, HelmRouteDecision::DispatchWorkers { ref workers } if workers.len() == 2 && workers[1].read_only));
+
+        assert!(parse_helm_route_decision("not json at all").is_none());
+        assert!(parse_helm_route_decision("{\"action\":\"answer_direct\",\"answer\":\"\"}").is_none());
+        assert!(parse_helm_route_decision("{\"action\":\"dispatch_workers\",\"workers\":[]}").is_none());
     }
 }

@@ -2260,6 +2260,38 @@ rl.on('line', (line) => {
     }
 
     #[test]
+    fn strict_readonly_tools_excludes_web_fetch() {
+        let opts = AcpLaunchOptions {
+            session_id: "ro-strict".into(),
+            agent: AgentKind::Copilot,
+            cwd: PathBuf::from("."),
+            additional_dirs: vec![],
+            skill_dirs: vec![],
+            permission_mode: PermissionMode::Ask,
+            model: Some("hy4.1-flash".into()),
+            effort: Some("low".into()),
+            context_window: None,
+            instructions_text: None,
+            resume_native_id: None,
+            project_env: BTreeMap::new(),
+            mcp_servers: vec![],
+            require_pinned_model: false,
+            pool_role: None,
+            bot_role: Some("ea".into()),
+            tool_profile: Some("readonly".into()),
+            available_tools: crate::copilot_strict_readonly_tools(false),
+            command_override: None,
+        };
+        let (_, _, args, _) = resolve_spawn_plan(&opts, false);
+        let idx = args.iter().position(|a| a == "--available-tools").unwrap();
+        assert_eq!(&args[idx + 1..idx + 4], &["view", "grep", "glob"]);
+        assert!(
+            !args.iter().any(|a| a == "web_fetch"),
+            "strict read-only profile must never expose web_fetch"
+        );
+    }
+
+    #[test]
     fn first_mate_isolation_strips_tools_mcps_and_persona() {
         let opts = AcpLaunchOptions {
             session_id: "fm-1".into(),

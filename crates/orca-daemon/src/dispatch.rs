@@ -4603,6 +4603,583 @@ fn load_helm_bot_persona_block(config_root: &Path, bot_id: &str) -> Option<Strin
     Some(format!("\n\n[Bot Persona: @{bot_id}]\n{capped}"))
 }
 
+/// Forces isolated pooled worker sessions when running parallel workers (`N > 1`)
+/// or read-only tasks (`@ea` / `/ask`) so they never serialize on the single
+/// `FullAccess` project main-session lock.
+pub(crate) fn should_use_project_main_session(
+    dispatch_mode: &str,
+    read_only: bool,
+    parallel_worker_count: usize,
+) -> bool {
+    dispatch_mode == "direct" && !read_only && parallel_worker_count <= 1
+}
+
+/// Returns true when an explicit Helm shortcut or override should bypass First Mate
+/// conversational routing with 0 latency.
+pub(crate) fn should_bypass_conversational_router(
+    params: &Value,
+    raw_prompt: &str,
+    requested_bot_id: Option<&str>,
+    read_only: bool,
+    pinned_skills: &[String],
+    images_len: usize,
+) -> bool {
+    if params
+        .get("explicit_shortcut")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+        || params
+            .get("skip_orchestrator")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+    {
+        return true;
+    }
+    if params
+        .get("dispatch_mode")
+        .and_then(Value::as_str)
+        .is_some_and(|m| m != "direct")
+    {
+        return true;
+    }
+    if params
+        .get("model_override")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty())
+    {
+        return true;
+    }
+    if requested_bot_id.is_some() || read_only || !pinned_skills.is_empty() || images_len > 0 {
+        return true;
+    }
+    let trimmed = raw_prompt.trim_start();
+    trimmed.starts_with('/')
+        || trimmed.starts_with('@')
+        || trimmed.starts_with("[UntrustedExternal")
+}
+
+async fn run_heuristic_fast_path_for_helm(
+    state: &Arc<DaemonState>,
+    project: &ProjectRecord,
+    params: &Value,
+    prompt: &str,
+    requested_bot_id: Option<&str>,
+    loaded: crate::heuristics::LoadedHeuristic,
+) -> Result<Option<Value>, (i32, String)> {
+    let run_id = format!("run-{}", &Uuid::new_v4().simple().to_string()[..8]);
+    let group_id = format!("grp-{}", &Uuid::new_v4().simple().to_string()[..8]);
+    let repo_root = PathBuf::from(&project.root_path);
+    let data_dir_for_h = state.v2.store.data_dir().to_path_buf();
+    let h_input = json!({
+        "prompt": prompt,
+        "project_id": project.id,
+        "project_name": project.name,
+        "run_id": run_id,
+    });
+    let loaded_for_exec = loaded.clone();
+    let input_for_exec = h_input.clone();
+    let exec_cwd = if repo_root.is_dir() {
+        repo_root
+    } else {
+        data_dir_for_h
+    };
+    let exec_res = tokio::task::spawn_blocking(move || {
+        crate::heuristics::verify_and_execute_heuristic(
+            &loaded_for_exec,
+            &input_for_exec,
+            &exec_cwd,
+            false,
+        )
+    })
+    .await
+    .map_err(internal)?;
+    match exec_res {
+        Ok(res) => {
+            let now_rfc = Utc::now().to_rfc3339();
+            let run_row = crate::store::RunRow {
+                id: run_id.clone(),
+                campaign_id: params
+                    .get("campaign_id")
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
+                project_id: project.id.clone(),
+                bot_id: requested_bot_id.map(str::to_string),
+                parent_id: None,
+                group_id,
+                workstream_id: "heuristic".into(),
+                depends_json: "[]".into(),
+                is_critical_path: 0,
+                mode: "linear".into(),
+                role: "worker".into(),
+                entry_point: "chat".into(),
+                difficulty: "easy".into(),
+                model: Some(format!("heuristic:{}:v{}", res.slug, res.version)),
+                model_family: Some("local".into()),
+                copilot_session_id: None,
+                skill: None,
+                worktree_path: Some(project.root_path.clone()),
+                precedent_id: None,
+                lifecycle: "sealed".into(),
+                kripke: "true".into(),
+                friction_score: 0.0,
+                handoff_json: "{}".into(),
+                milestones_json: "[]".into(),
+                unchecked_paths_json: "[]".into(),
+                created_at: now_rfc.clone(),
+                sealed_at: Some(now_rfc.clone()),
+            };
+            state.v2.store.upsert_run(&run_row).map_err(internal)?;
+            let card_id = format!("card-{}", &Uuid::new_v4().simple().to_string()[..8]);
+            let short_key = run_id[run_id.len().saturating_sub(4)..].to_ascii_uppercase();
+            let proj_prefix: String = project
+                .name
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric())
+                .take(4)
+                .collect::<String>()
+                .to_ascii_uppercase();
+            let task_key = format!(
+                "{}-{short_key}",
+                if proj_prefix.is_empty() { "HEUR" } else { &proj_prefix }
+            );
+            let capsule = orca_protocol::WorkerCardCapsule::Briefing {
+                headline: res.summary.clone(),
+                highlights: res.details.clone(),
+                recommendation: None,
+                suggested_next: vec![],
+            };
+            let mut summary = crate::store::CardSummary {
+                mailbox_folder: "inbox".into(),
+                card_type: "review_verdict".into(),
+                severity: "green".into(),
+                header: crate::store::CardHeader {
+                    title: format!("{} · {}", res.slug, truncate_utf8_bytes(prompt, 48)),
+                    breadcrumb: format!("{} > heuristic > {} v{}", project.name, res.slug, res.version),
+                    executor_model: format!("heuristic:{}:v{}", res.slug, res.version),
+                    reviewer_model: None,
+                    difficulty: "easy".into(),
+                },
+                ten_second_box: crate::store::TenSecondBox {
+                    done: res.summary.clone(),
+                    proof: res.evidence.clone(),
+                    unproven: vec!["none".into()],
+                    silent_decisions: vec![format!("System-1 fast path ran in {}ms (0 LLM tokens).", res.latency_ms)],
+                },
+                gates: crate::store::CardGates {
+                    kripke: "true".into(),
+                    danger_flags: vec![],
+                    unchecked_paths: vec![],
+                    can_quick_approve: true,
+                },
+                compressed_milestones: vec![],
+                attachments: crate::store::CardAttachments::default(),
+                actions: vec!["ack".into(), "reject".into()],
+            }
+            .normalize();
+            let mut flow_card = orca_protocol::FlowCard {
+                id: card_id.clone(),
+                task_key,
+                project_id: project.id.clone(),
+                project_name: project.name.clone(),
+                branch: None,
+                isolated_worktree: false,
+                kind: capsule.kind_str().into(),
+                priority: "normal".into(),
+                status: "needs_you".into(),
+                title: summary.header.title.clone(),
+                subtitle: format!("Heuristic {} v{} · {}ms · 0 tokens", res.slug, res.version, res.latency_ms),
+                created_at: Utc::now().timestamp_millis(),
+                session_id: None,
+                worktree_id: None,
+                capsule,
+                resolution: None,
+                put_aside: None,
+                obligations: vec![],
+                pinned_annotations: vec![],
+                thread: vec![],
+                hydrated: orca_protocol::FlowCardHydrated {
+                    full_report_md: Some(res.output.clone()),
+                    proof_pills: Some(vec![orca_protocol::ProofPill {
+                        label: format!("SHA-256 verified · {}ms", res.latency_ms),
+                        status: "passed".into(),
+                        command: Some(format!("heuristic:{}:v{}", res.slug, res.version)),
+                        summary: Some(res.evidence.clone()),
+                        raw_output: Some(truncate_utf8_bytes(&res.output, 500)),
+                    }]),
+                    telemetry: Some(orca_protocol::FlowTelemetry {
+                        card_author: Some("deterministic_fallback".into()),
+                        synthesis_latency_ms: Some(res.latency_ms),
+                        ..orca_protocol::FlowTelemetry::default()
+                    }),
+                    ..orca_protocol::FlowCardHydrated::default()
+                },
+            };
+            if state.first_mate.config.enabled {
+                let fm_facts = crate::first_mate::FactBundle {
+                    user_prompt: prompt.to_string(),
+                    project_name: project.name.clone(),
+                    isolated_worktree: false,
+                    task_branch: None,
+                    base_branch: None,
+                    changed_file_stats: vec![],
+                    diff_excerpt: String::new(),
+                    verification_rows: vec![crate::card_synthesis::VerificationRow {
+                        command: format!("heuristic:{}:v{}", res.slug, res.version),
+                        label: format!("Heuristic {} v{}", res.slug, res.version),
+                        passed: true,
+                        summary: res.evidence.clone(),
+                        output_excerpt: String::new(),
+                    }],
+                    visual_proof: vec![],
+                    danger_flags: vec![],
+                    kripke: "true".into(),
+                    worker_final_answer: res.output.clone(),
+                    existing_capsule: flow_card.capsule.clone(),
+                };
+                let _ = state
+                    .first_mate
+                    .author_flow_card(state, &fm_facts, &mut summary, &mut flow_card)
+                    .await;
+            }
+            let card_row = crate::store::CardRow {
+                id: card_id,
+                campaign_id: run_row.campaign_id.clone(),
+                project_id: project.id.clone(),
+                run_id: Some(run_id),
+                mailbox_folder: "inbox".into(),
+                card_type: "review_verdict".into(),
+                severity: "green".into(),
+                title: summary.header.title.clone(),
+                summary_json: serde_json::to_string(&summary).map_err(internal)?,
+                payload_json: json!({
+                    "project_name": project.name,
+                    "assistant_summary": res.output,
+                    "archetype": "note",
+                    "evidence": res.evidence,
+                    "heuristic": {
+                        "slug": res.slug,
+                        "version": res.version,
+                        "sha256": res.sha256,
+                        "latency_ms": res.latency_ms,
+                        "dir_path": res.dir_path,
+                        "input": h_input,
+                    },
+                    "flow_card": flow_card,
+                    "replies": [],
+                })
+                .to_string(),
+                kripke: "true".into(),
+                danger_flags_json: "[]".into(),
+                action_hash: None,
+                is_read: 0,
+                is_flagged: 0,
+                remind_at: None,
+                status: "inbox".into(),
+                created_at: now_rfc.clone(),
+                updated_at: now_rfc,
+            };
+            state.v2.store.upsert_card(&card_row).map_err(internal)?;
+            Ok(Some(json!({
+                "run": run_row,
+                "card": card_row,
+                "project_id": project.id,
+                "project_name": project.name,
+                "route": { "mode": "heuristic_fast_path", "slug": res.slug, "version": res.version },
+                "status": "heuristic_fast_path",
+                "heuristic": {
+                    "slug": res.slug,
+                    "version": res.version,
+                    "latency_ms": res.latency_ms,
+                    "evidence": res.evidence,
+                },
+            })))
+        }
+        Err(err) => {
+            if !matches!(err, crate::heuristics::HeuristicExecError::Tampered(_)) {
+                let _ = crate::heuristics::append_regression_fixture(
+                    &loaded.dir,
+                    &h_input,
+                    Some(&run_id),
+                    &err.to_string(),
+                );
+            }
+            tracing::warn!(
+                "heuristic '{}' failed/escalated in Helm ({err}); falling back to Worker Copilot",
+                loaded.manifest.id
+            );
+            Ok(None)
+        }
+    }
+}
+
+pub(crate) async fn execute_helm_route_decision(
+    state: &Arc<DaemonState>,
+    default_project: &ProjectRecord,
+    params: &Value,
+    raw_prompt: &str,
+    decision: crate::first_mate::HelmRouteDecision,
+) -> Result<Option<Value>, (i32, String)> {
+    match decision {
+        crate::first_mate::HelmRouteDecision::AnswerDirect { answer, citations } => {
+            let run_id = format!("run-{}", &Uuid::new_v4().simple().to_string()[..8]);
+            let group_id = format!("grp-{}", &Uuid::new_v4().simple().to_string()[..8]);
+            let now_rfc = Utc::now().to_rfc3339();
+            let run_row = crate::store::RunRow {
+                id: run_id.clone(),
+                campaign_id: None,
+                project_id: default_project.id.clone(),
+                bot_id: Some("lead".into()),
+                parent_id: None,
+                group_id,
+                workstream_id: "answer_direct".into(),
+                depends_json: "[]".into(),
+                is_critical_path: 0,
+                mode: "linear".into(),
+                role: "worker".into(),
+                entry_point: "chat".into(),
+                difficulty: "easy".into(),
+                model: Some("first_mate:direct".into()),
+                model_family: Some("local".into()),
+                copilot_session_id: None,
+                skill: None,
+                worktree_path: Some(default_project.root_path.clone()),
+                precedent_id: None,
+                lifecycle: "sealed".into(),
+                kripke: "true".into(),
+                friction_score: 0.0,
+                handoff_json: "{}".into(),
+                milestones_json: "[]".into(),
+                unchecked_paths_json: "[]".into(),
+                created_at: now_rfc.clone(),
+                sealed_at: Some(now_rfc.clone()),
+            };
+            state.v2.store.upsert_run(&run_row).map_err(internal)?;
+            let card_id = format!("card-{}", &Uuid::new_v4().simple().to_string()[..8]);
+            let short_key = run_id[run_id.len().saturating_sub(4)..].to_ascii_uppercase();
+            let proj_prefix: String = default_project
+                .name
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric())
+                .take(4)
+                .collect::<String>()
+                .to_ascii_uppercase();
+            let task_key = format!(
+                "{}-{short_key}",
+                if proj_prefix.is_empty() { "HELM" } else { &proj_prefix }
+            );
+            let proof_str = if citations.is_empty() {
+                "Grounded in STATE.md / scoped memory (0 worker spin-up)".into()
+            } else {
+                format!("Grounded in: {}", citations.join(", "))
+            };
+            let capsule = orca_protocol::WorkerCardCapsule::Briefing {
+                headline: answer.clone(),
+                highlights: citations.clone(),
+                recommendation: None,
+                suggested_next: vec![],
+            };
+            let summary = crate::store::CardSummary {
+                mailbox_folder: "inbox".into(),
+                card_type: "review_verdict".into(),
+                severity: "green".into(),
+                header: crate::store::CardHeader {
+                    title: truncate_utf8_bytes(raw_prompt, 72),
+                    breadcrumb: format!("{} > First Mate > answer_direct", default_project.name),
+                    executor_model: "first_mate:direct".into(),
+                    reviewer_model: None,
+                    difficulty: "easy".into(),
+                },
+                ten_second_box: crate::store::TenSecondBox {
+                    done: truncate_utf8_bytes(&answer, 240),
+                    proof: truncate_utf8_bytes(&proof_str, 200),
+                    unproven: vec!["Read-only answer from memory; no repo files re-read.".into()],
+                    silent_decisions: vec!["Skipped worker/worktree spin-up.".into()],
+                },
+                gates: crate::store::CardGates {
+                    kripke: "true".into(),
+                    danger_flags: vec![],
+                    unchecked_paths: vec![],
+                    can_quick_approve: true,
+                },
+                compressed_milestones: vec![],
+                attachments: crate::store::CardAttachments::default(),
+                actions: vec!["ack".into(), "reject".into()],
+            }
+            .normalize();
+            let flow_card = orca_protocol::FlowCard {
+                id: card_id.clone(),
+                task_key,
+                project_id: default_project.id.clone(),
+                project_name: default_project.name.clone(),
+                branch: None,
+                isolated_worktree: false,
+                kind: capsule.kind_str().into(),
+                priority: "normal".into(),
+                status: "needs_you".into(),
+                title: summary.header.title.clone(),
+                subtitle: "First Mate direct answer · 0 worker spin-up".into(),
+                created_at: Utc::now().timestamp_millis(),
+                session_id: None,
+                worktree_id: None,
+                capsule,
+                resolution: None,
+                put_aside: None,
+                obligations: vec![],
+                pinned_annotations: vec![],
+                thread: vec![],
+                hydrated: orca_protocol::FlowCardHydrated {
+                    full_report_md: Some(answer.clone()),
+                    telemetry: Some(orca_protocol::FlowTelemetry {
+                        card_author: Some("first_mate".into()),
+                        ..orca_protocol::FlowTelemetry::default()
+                    }),
+                    ..orca_protocol::FlowCardHydrated::default()
+                },
+            };
+            let card_row = crate::store::CardRow {
+                id: card_id,
+                campaign_id: None,
+                project_id: default_project.id.clone(),
+                run_id: Some(run_id),
+                mailbox_folder: "inbox".into(),
+                card_type: "review_verdict".into(),
+                severity: "green".into(),
+                title: summary.header.title.clone(),
+                summary_json: serde_json::to_string(&summary).map_err(internal)?,
+                payload_json: json!({
+                    "project_name": default_project.name,
+                    "assistant_summary": answer,
+                    "archetype": "note",
+                    "citations": citations,
+                    "flow_card": flow_card,
+                    "replies": [],
+                })
+                .to_string(),
+                kripke: "true".into(),
+                danger_flags_json: "[]".into(),
+                action_hash: None,
+                is_read: 0,
+                is_flagged: 0,
+                remind_at: None,
+                status: "inbox".into(),
+                created_at: now_rfc.clone(),
+                updated_at: now_rfc,
+            };
+            state.v2.store.upsert_card(&card_row).map_err(internal)?;
+            Ok(Some(json!({
+                "run": run_row,
+                "card": card_row,
+                "project_id": default_project.id,
+                "project_name": default_project.name,
+                "answer": answer,
+                "citations": citations,
+                "route": { "mode": "answer_direct" },
+                "status": "answer_direct",
+            })))
+        }
+        crate::first_mate::HelmRouteDecision::RunHeuristic { slug, .. } => {
+            let repo_root = PathBuf::from(&default_project.root_path);
+            let proj_root_opt = repo_root.is_dir().then_some(repo_root.as_path());
+            let Some(loaded) = crate::heuristics::find_active_by_slug(
+                state.v2.store.data_dir(),
+                proj_root_opt,
+                &slug,
+            ) else {
+                return Ok(None);
+            };
+            run_heuristic_fast_path_for_helm(state, default_project, params, raw_prompt, None, loaded)
+                .await
+        }
+        crate::first_mate::HelmRouteDecision::OpenMindTree {
+            title,
+            initial_branches,
+            reason,
+        } => {
+            let (tree_id, snapshot) = crate::mindtree::create_mindtree_with_branches(
+                state,
+                &default_project.id,
+                &title,
+                raw_prompt,
+                &initial_branches,
+            )?;
+            Ok(Some(json!({
+                "status": "open_mindtree",
+                "tree_id": tree_id,
+                "mindtree": snapshot,
+                "project_id": default_project.id,
+                "project_name": default_project.name,
+                "route": { "mode": "open_mindtree", "reason": reason },
+            })))
+        }
+        crate::first_mate::HelmRouteDecision::DispatchWorkers { workers } => {
+            if workers.is_empty() {
+                return Ok(None);
+            }
+            let capped: Vec<_> = workers.into_iter().take(3).collect();
+            let count = capped.len();
+            let all_projects = state.core_db.list_projects().unwrap_or_default();
+            let mut results = Vec::new();
+            for plan in capped {
+                let target_proj = plan
+                    .project
+                    .as_deref()
+                    .and_then(|pn| {
+                        let slug = crate::working_state::project_slug(pn);
+                        all_projects.iter().find(|p| {
+                            p.id.eq_ignore_ascii_case(pn)
+                                || p.name.eq_ignore_ascii_case(pn)
+                                || crate::working_state::project_slug(&p.name)
+                                    .eq_ignore_ascii_case(&slug)
+                        })
+                    })
+                    .cloned()
+                    .unwrap_or_else(|| default_project.clone());
+                let mut w_params = params.clone();
+                if let Some(obj) = w_params.as_object_mut() {
+                    if let Some(ref d) = plan.difficulty {
+                        obj.insert("difficulty".into(), json!(d));
+                    }
+                    obj.insert("read_only".into(), json!(plan.read_only));
+                }
+                let res = dispatch_single_helm_worker(
+                    state,
+                    &target_proj,
+                    &w_params,
+                    plan.prompt,
+                    plan.bot_id,
+                    plan.read_only,
+                    Vec::new(),
+                    Vec::new(),
+                    count,
+                )
+                .await?;
+                results.push(res);
+            }
+            let first = results[0].clone();
+            let runs: Vec<Value> = results
+                .iter()
+                .filter_map(|r| r.get("run").cloned())
+                .collect();
+            Ok(Some(json!({
+                "run": first.get("run").cloned().unwrap_or(Value::Null),
+                "runs": runs,
+                "worker_count": results.len(),
+                "session_id": first.get("session_id").cloned().unwrap_or(Value::Null),
+                "project_main_session": first.get("project_main_session").cloned().unwrap_or(json!(false)),
+                "worktree_id": first.get("worktree_id").cloned().unwrap_or(Value::Null),
+                "worktree_path": first.get("worktree_path").cloned().unwrap_or(Value::Null),
+                "isolated_worktree": first.get("isolated_worktree").cloned().unwrap_or(json!(false)),
+                "task_branch": first.get("task_branch").cloned().unwrap_or(Value::Null),
+                "base_branch": first.get("base_branch").cloned().unwrap_or(Value::Null),
+                "project_id": default_project.id,
+                "project_name": default_project.name,
+                "route": { "mode": "dispatch_workers", "parallel": results.len() > 1, "count": results.len() },
+                "status": if results.len() > 1 { "dispatched_parallel" } else { "running" },
+            })))
+        }
+    }
+}
+
 pub(crate) async fn handle_v2_helm_dispatch_live(
     state: &Arc<DaemonState>,
     params: &Value,
@@ -4664,265 +5241,126 @@ pub(crate) async fn handle_v2_helm_dispatch_live(
             .ok_or_else(|| (-32004, "No project registered yet. Click + Add Project first.".into()))?,
     };
 
-    let run_id = format!("run-{}", &Uuid::new_v4().simple().to_string()[..8]);
-    let group_id = format!("grp-{}", &Uuid::new_v4().simple().to_string()[..8]);
     let repo_root = PathBuf::from(&project.root_path);
-
-    // Phase 3 System-1 fast path: check active compiled heuristics before spinning up a worktree/worker.
+    // 1. Phase 3 System-1 fast path (0 tokens) before router/worktree spin-up.
     let skip_heuristics = params
         .get("skip_heuristics")
         .and_then(Value::as_bool)
         .unwrap_or(false);
     if !skip_heuristics && images.is_empty() {
-        let data_dir_for_h = state.v2.store.data_dir().to_path_buf();
-        let proj_root_opt = repo_root.is_dir().then(|| repo_root.clone());
         let matched = crate::heuristics::match_active_heuristic(
-            &data_dir_for_h,
-            proj_root_opt.as_deref(),
+            state.v2.store.data_dir(),
+            repo_root.is_dir().then_some(repo_root.as_path()),
             &prompt,
         );
         if let Some(loaded) = matched {
-            let h_input = json!({
-                "prompt": prompt,
-                "project_id": project.id,
-                "project_name": project.name,
-                "run_id": run_id,
-            });
-            let loaded_for_exec = loaded.clone();
-            let input_for_exec = h_input.clone();
-            let exec_cwd = if repo_root.is_dir() {
-                repo_root.clone()
-            } else {
-                data_dir_for_h.clone()
-            };
-            let exec_res = tokio::task::spawn_blocking(move || {
-                crate::heuristics::verify_and_execute_heuristic(
-                    &loaded_for_exec,
-                    &input_for_exec,
-                    &exec_cwd,
-                    false,
-                )
-            })
-            .await
-            .map_err(internal)?;
-            match exec_res {
-                Ok(res) => {
-                    let now_rfc = Utc::now().to_rfc3339();
-                    let run_row = crate::store::RunRow {
-                        id: run_id.clone(),
-                        campaign_id: params
-                            .get("campaign_id")
-                            .and_then(Value::as_str)
-                            .map(str::to_string),
-                        project_id: project.id.clone(),
-                        bot_id: requested_bot_id.clone(),
-                        parent_id: None,
-                        group_id: group_id.clone(),
-                        workstream_id: "heuristic".into(),
-                        depends_json: "[]".into(),
-                        is_critical_path: 0,
-                        mode: "linear".into(),
-                        role: "worker".into(),
-                        entry_point: "chat".into(),
-                        difficulty: "easy".into(),
-                        model: Some(format!("heuristic:{}:v{}", res.slug, res.version)),
-                        model_family: Some("local".into()),
-                        copilot_session_id: None,
-                        skill: None,
-                        worktree_path: Some(project.root_path.clone()),
-                        precedent_id: None,
-                        lifecycle: "sealed".into(),
-                        kripke: "true".into(),
-                        friction_score: 0.0,
-                        handoff_json: "{}".into(),
-                        milestones_json: "[]".into(),
-                        unchecked_paths_json: "[]".into(),
-                        created_at: now_rfc.clone(),
-                        sealed_at: Some(now_rfc.clone()),
-                    };
-                    state.v2.store.upsert_run(&run_row).map_err(internal)?;
-                    let card_id = format!("card-{}", &Uuid::new_v4().simple().to_string()[..8]);
-                    let short_key = run_id[run_id.len().saturating_sub(4)..].to_ascii_uppercase();
-                    let proj_prefix: String = project
-                        .name
-                        .chars()
-                        .filter(|c| c.is_ascii_alphanumeric())
-                        .take(4)
-                        .collect::<String>()
-                        .to_ascii_uppercase();
-                    let task_key = format!(
-                        "{}-{short_key}",
-                        if proj_prefix.is_empty() { "HEUR" } else { &proj_prefix }
-                    );
-                    let capsule = orca_protocol::WorkerCardCapsule::Briefing {
-                        headline: res.summary.clone(),
-                        highlights: res.details.clone(),
-                        recommendation: None,
-                        suggested_next: vec![],
-                    };
-                    let mut summary = crate::store::CardSummary {
-                        mailbox_folder: "inbox".into(),
-                        card_type: "review_verdict".into(),
-                        severity: "green".into(),
-                        header: crate::store::CardHeader {
-                            title: format!("{} · {}", res.slug, truncate_utf8_bytes(&prompt, 48)),
-                            breadcrumb: format!("{} > heuristic > {} v{}", project.name, res.slug, res.version),
-                            executor_model: format!("heuristic:{}:v{}", res.slug, res.version),
-                            reviewer_model: None,
-                            difficulty: "easy".into(),
-                        },
-                        ten_second_box: crate::store::TenSecondBox {
-                            done: res.summary.clone(),
-                            proof: res.evidence.clone(),
-                            unproven: vec!["none".into()],
-                            silent_decisions: vec![format!("System-1 fast path ran in {}ms (0 LLM tokens).", res.latency_ms)],
-                        },
-                        gates: crate::store::CardGates {
-                            kripke: "true".into(),
-                            danger_flags: vec![],
-                            unchecked_paths: vec![],
-                            can_quick_approve: true,
-                        },
-                        compressed_milestones: vec![],
-                        attachments: crate::store::CardAttachments::default(),
-                        actions: vec!["ack".into(), "reject".into()],
-                    }
-                    .normalize();
-                    let mut flow_card = orca_protocol::FlowCard {
-                        id: card_id.clone(),
-                        task_key,
-                        project_id: project.id.clone(),
-                        project_name: project.name.clone(),
-                        branch: None,
-                        isolated_worktree: false,
-                        kind: capsule.kind_str().into(),
-                        priority: "normal".into(),
-                        status: "needs_you".into(),
-                        title: summary.header.title.clone(),
-                        subtitle: format!("Heuristic {} v{} · {}ms · 0 tokens", res.slug, res.version, res.latency_ms),
-                        created_at: Utc::now().timestamp_millis(),
-                        session_id: None,
-                        worktree_id: None,
-                        capsule,
-                        resolution: None,
-                        put_aside: None,
-                        obligations: vec![],
-                        pinned_annotations: vec![],
-                        thread: vec![],
-                        hydrated: orca_protocol::FlowCardHydrated {
-                            full_report_md: Some(res.output.clone()),
-                            proof_pills: Some(vec![orca_protocol::ProofPill {
-                                label: format!("SHA-256 verified · {}ms", res.latency_ms),
-                                status: "passed".into(),
-                                command: Some(format!("heuristic:{}:v{}", res.slug, res.version)),
-                                summary: Some(res.evidence.clone()),
-                                raw_output: Some(truncate_utf8_bytes(&res.output, 500)),
-                            }]),
-                            telemetry: Some(orca_protocol::FlowTelemetry {
-                                card_author: Some("deterministic_fallback".into()),
-                                synthesis_latency_ms: Some(res.latency_ms),
-                                ..orca_protocol::FlowTelemetry::default()
-                            }),
-                            ..orca_protocol::FlowCardHydrated::default()
-                        },
-                    };
-                    if state.first_mate.config.enabled {
-                        let fm_facts = crate::first_mate::FactBundle {
-                            user_prompt: prompt.clone(),
-                            project_name: project.name.clone(),
-                            isolated_worktree: false,
-                            task_branch: None,
-                            base_branch: None,
-                            changed_file_stats: vec![],
-                            diff_excerpt: String::new(),
-                            verification_rows: vec![crate::card_synthesis::VerificationRow {
-                                command: format!("heuristic:{}:v{}", res.slug, res.version),
-                                label: format!("Heuristic {} v{}", res.slug, res.version),
-                                passed: true,
-                                summary: res.evidence.clone(),
-                                output_excerpt: String::new(),
-                            }],
-                            visual_proof: vec![],
-                            danger_flags: vec![],
-                            kripke: "true".into(),
-                            worker_final_answer: res.output.clone(),
-                            existing_capsule: flow_card.capsule.clone(),
-                        };
-                        let _ = state
-                            .first_mate
-                            .author_flow_card(state, &fm_facts, &mut summary, &mut flow_card)
-                            .await;
-                    }
-                    let card_row = crate::store::CardRow {
-                        id: card_id.clone(),
-                        campaign_id: run_row.campaign_id.clone(),
-                        project_id: project.id.clone(),
-                        run_id: Some(run_id.clone()),
-                        mailbox_folder: "inbox".into(),
-                        card_type: "review_verdict".into(),
-                        severity: "green".into(),
-                        title: summary.header.title.clone(),
-                        summary_json: serde_json::to_string(&summary).map_err(internal)?,
-                        payload_json: json!({
-                            "project_name": project.name,
-                            "assistant_summary": res.output,
-                            "archetype": "note",
-                            "evidence": res.evidence,
-                            "heuristic": {
-                                "slug": res.slug,
-                                "version": res.version,
-                                "sha256": res.sha256,
-                                "latency_ms": res.latency_ms,
-                                "dir_path": res.dir_path,
-                                "input": h_input,
-                            },
-                            "flow_card": flow_card,
-                            "replies": [],
-                        })
-                        .to_string(),
-                        kripke: "true".into(),
-                        danger_flags_json: "[]".into(),
-                        action_hash: None,
-                        is_read: 0,
-                        is_flagged: 0,
-                        remind_at: None,
-                        status: "inbox".into(),
-                        created_at: now_rfc.clone(),
-                        updated_at: now_rfc,
-                    };
-                    state.v2.store.upsert_card(&card_row).map_err(internal)?;
-                    return Ok(json!({
-                        "run": run_row,
-                        "card": card_row,
-                        "project_id": project.id,
-                        "project_name": project.name,
-                        "route": { "mode": "heuristic_fast_path", "slug": res.slug, "version": res.version },
-                        "status": "heuristic_fast_path",
-                        "heuristic": {
-                            "slug": res.slug,
-                            "version": res.version,
-                            "latency_ms": res.latency_ms,
-                            "evidence": res.evidence,
-                        },
-                    }));
-                }
-                Err(err) => {
-                    if !matches!(err, crate::heuristics::HeuristicExecError::Tampered(_)) {
-                        let _ = crate::heuristics::append_regression_fixture(
-                            &loaded.dir,
-                            &h_input,
-                            Some(&run_id),
-                            &err.to_string(),
-                        );
-                    }
-                    tracing::warn!(
-                        "heuristic '{}' failed/escalated in Helm ({err}); falling back to Worker Copilot",
-                        loaded.manifest.id
-                    );
-                }
+            if let Some(fast_res) = run_heuristic_fast_path_for_helm(
+                state,
+                &project,
+                params,
+                &prompt,
+                requested_bot_id.as_deref(),
+                loaded,
+            )
+            .await?
+            {
+                return Ok(fast_res);
             }
         }
     }
+
+    // 2. Phase 4 Conversational Helm Orchestrator (bypassed with 0 latency on explicit shortcuts).
+    let bypass = should_bypass_conversational_router(
+        params,
+        &raw_prompt,
+        requested_bot_id.as_deref(),
+        read_only,
+        &pinned_skills,
+        images.len(),
+    );
+    if !bypass && state.first_mate.config.enabled {
+        let all_projects = state.core_db.list_projects().unwrap_or_default();
+        let active_heuristics = crate::heuristics::list_heuristics(
+            state.v2.store.data_dir(),
+            repo_root.is_dir().then_some(repo_root.as_path()),
+        );
+        let state_md = crate::working_state::read_project_state_capsule(
+            &state.ledger_dir,
+            &project.name,
+            Some(&project.id),
+            &state.core_db,
+        );
+        let scoped_memory: Vec<String> = state
+            .index_db
+            .search_knowledge_fts_terms(&format!("{} {}", prompt, project.name), true, 8)
+            .ok()
+            .map(|hits| {
+                hits.into_iter()
+                    .filter(|h| {
+                        knowledge_entry_matches_project(
+                            &h.scope,
+                            h.scope_id.as_deref(),
+                            Some(&project),
+                            Some(&project.name),
+                            Some(&project.id),
+                        )
+                    })
+                    .take(4)
+                    .map(|h| h.title)
+                    .collect()
+            })
+            .unwrap_or_default();
+        if let Some(decision) = state
+            .first_mate
+            .route_helm_intent(
+                state,
+                &project,
+                &all_projects,
+                &active_heuristics,
+                state_md.as_deref(),
+                &scoped_memory,
+                &prompt,
+            )
+            .await
+        {
+            if let Some(routed_res) =
+                execute_helm_route_decision(state, &project, params, &prompt, decision).await?
+            {
+                return Ok(routed_res);
+            }
+        }
+    }
+
+    // 3. Default single-worker dispatch fallback.
+    dispatch_single_helm_worker(
+        state,
+        &project,
+        params,
+        prompt,
+        requested_bot_id,
+        read_only,
+        pinned_skills,
+        images,
+        1,
+    )
+    .await
+}
+
+async fn dispatch_single_helm_worker(
+    state: &Arc<DaemonState>,
+    project: &ProjectRecord,
+    params: &Value,
+    prompt: String,
+    requested_bot_id: Option<String>,
+    read_only: bool,
+    pinned_skills: Vec<String>,
+    images: Vec<AcpImageAttachment>,
+    parallel_worker_count: usize,
+) -> Result<Value, (i32, String)> {
+    let project = project.clone();
+    let run_id = format!("run-{}", &Uuid::new_v4().simple().to_string()[..8]);
+    let group_id = format!("grp-{}", &Uuid::new_v4().simple().to_string()[..8]);
+    let repo_root = PathBuf::from(&project.root_path);
     let is_git = repo_root.join(".git").exists();
     let should_isolate = is_git && !read_only;
 
@@ -5129,10 +5567,10 @@ pub(crate) async fn handle_v2_helm_dispatch_live(
         crate::run::Difficulty::Difficult => Some("high".to_string()),
     };
 
-    // For direct dispatches, reuse the project's persistent Main Loop ACP session (context sharing
-    // across tasks while keeping edits isolated in `helm/<run_id>` git worktrees).
-    // For campaign_pilot, keep a dedicated isolated worker session.
-    let use_project_main_session = dispatch_mode == "direct";
+    // Force isolated pooled worker sessions when running parallel workers (N > 1) or read-only
+    // tasks (@ea / /ask) so they never serialize on the single FullAccess project main-session lock.
+    let use_project_main_session =
+        should_use_project_main_session(&dispatch_mode, read_only, parallel_worker_count);
     let (session_id, acp, actual_model, acp_native_id) = if use_project_main_session {
         let (sid, handle, model, nid, _main_wt, _created) = ensure_project_main_session(
             state,
@@ -5150,21 +5588,40 @@ pub(crate) async fn handle_v2_helm_dispatch_live(
     } else {
         let session_id = Uuid::new_v4().to_string();
         let (ev_tx, ev_rx) = mpsc::unbounded_channel();
+        let worker_permission = if read_only {
+            PermissionMode::Ask
+        } else {
+            PermissionMode::FullAccess
+        };
         let mut launch_opts = build_interactive_launch_options(
             state,
             &session_id,
             &project,
             &worktree,
             AgentKind::Copilot,
-            PermissionMode::FullAccess,
+            worker_permission,
             Some(route.executor_model.clone()),
             requested_effort.clone(),
             None,
             None,
         )
         .await;
-        // Stamp ORCA_BOT_ROLE=worker so local red-line guards remain active while skipping interactive-only hooks.
-        launch_opts.bot_role = Some("worker".to_string());
+        if read_only {
+            // Hard platform-level read-only tool stripping (no web_fetch, no write/shell).
+            launch_opts.available_tools = orca_acp::copilot_strict_readonly_tools(false);
+            launch_opts.bot_role = Some(
+                requested_bot_id
+                    .clone()
+                    .unwrap_or_else(|| "ea".to_string()),
+            );
+        } else {
+            // Stamp ORCA_BOT_ROLE=worker so local red-line guards remain active while skipping interactive-only hooks.
+            launch_opts.bot_role = Some(
+                requested_bot_id
+                    .clone()
+                    .unwrap_or_else(|| "worker".to_string()),
+            );
+        }
 
         let acp = AcpTransportSession::start(launch_opts, ev_tx)
             .await
@@ -5182,7 +5639,7 @@ pub(crate) async fn handle_v2_helm_dispatch_live(
             agent_kind: AgentKind::Copilot,
             native_session_id: Some(acp.native_session_id.clone()),
             model: Some(actual_model.clone()),
-            permission_mode: PermissionMode::FullAccess,
+            permission_mode: worker_permission,
             context_epoch: 1,
             compaction_deadline_at: None,
             last_usage: initial_caps.current_context_window.map(|cw| {
@@ -10089,5 +10546,162 @@ console.log(JSON.stringify({ ok: true, summary: 'Extracted key from ' + d.prompt
             .as_str()
             .unwrap()
             .starts_with("solver:fast-audit:v1:sha256:"));
+    }
+
+    #[tokio::test]
+    async fn phase4_concurrency_gate_shortcut_bypass_and_route_execution() {
+        // Non-serializing concurrency gate.
+        assert!(should_use_project_main_session("direct", false, 1));
+        assert!(!should_use_project_main_session("direct", false, 2));
+        assert!(!should_use_project_main_session("direct", true, 1));
+        assert!(!should_use_project_main_session("campaign_pilot", false, 1));
+
+        // 0-latency shortcut bypass rules.
+        assert!(!should_bypass_conversational_router(
+            &json!({ "dispatch_mode": "direct" }),
+            "what is the current status of the app?",
+            None,
+            false,
+            &[],
+            0,
+        ));
+        for prompt in ["/orca fix bug", "@ea summarize", "/ask check", "/jira ABC-1", "/tree arch", "/all prune"] {
+            assert!(
+                should_bypass_conversational_router(&json!({}), prompt, None, false, &[], 0),
+                "expected bypass for {prompt}"
+            );
+        }
+        assert!(should_bypass_conversational_router(
+            &json!({ "explicit_shortcut": true }),
+            "plain text",
+            None,
+            false,
+            &[],
+            0,
+        ));
+        assert!(should_bypass_conversational_router(&json!({}), "plain", Some("ea"), false, &[], 0));
+        assert!(should_bypass_conversational_router(&json!({}), "plain", None, true, &[], 0));
+        assert!(should_bypass_conversational_router(&json!({}), "plain", None, false, &["triage".into()], 0));
+        assert!(should_bypass_conversational_router(&json!({}), "plain", None, false, &[], 1));
+
+        // End-to-end execution of AnswerDirect, OpenMindTree, and RunHeuristic decisions.
+        let tmp = tempfile::tempdir().unwrap();
+        let core_db = CoreDb::open_in_memory().unwrap();
+        let index_db = IndexDb::open_in_memory().unwrap();
+        let v2 = Arc::new(
+            crate::v2_rpc::V2Runtime::init(tmp.path(), tmp.path(), &tmp.path().join("ledger"))
+                .unwrap(),
+        );
+        let state = Arc::new(DaemonState {
+            endpoint: "test".into(),
+            core_db,
+            index_db,
+            pty_host: PtyHost::new(tmp.path().join("sb")),
+            active_sessions: Mutex::new(HashMap::new()),
+            compaction: Mutex::new(IdleCompactionController::new(
+                orca_acp::CompactionConfig::default(),
+            )),
+            scheduler: Mutex::new(crate::scheduler_loop::SchedulerRuntime::new(
+                crate::scheduler_loop::SchedulerConfig::default(),
+            )),
+            event_bus: EventBus::new(),
+            mcp_host: SharedMcpHost::new(),
+            pending_prompts: Mutex::new(HashMap::new()),
+            brain_observers: Mutex::new(HashMap::new()),
+            watchers: WorktreeWatcherRegistry::new(),
+            self_writes: Arc::new(SelfWriteRegistry::new()),
+            ledger_dir: tmp.path().join("ledger"),
+            hmac_secret: b"secret".to_vec(),
+            consult_semaphores: [Arc::new(Semaphore::new(2)), Arc::new(Semaphore::new(2))],
+            consult_counts: Mutex::new(HashMap::new()),
+            acp_pool: Arc::new(WarmAcpPool::default()),
+            suspended_sessions: Arc::new(SuspendedSessionRegistry::default()),
+            first_mate: Arc::new(crate::first_mate::FirstMateRuntime::disabled()),
+            ui_capability_token: None,
+            v2,
+            shutdown: Arc::new(Notify::new()),
+        });
+        let proj = ProjectRecord {
+            id: "proj-p4".into(),
+            name: "orca-slim".into(),
+            root_path: tmp.path().to_string_lossy().into_owned(),
+            config: ProjectConfig::default(),
+            updated_at: Utc::now().timestamp_millis(),
+        };
+        state.core_db.upsert_project(&proj).unwrap();
+
+        let direct = execute_helm_route_decision(
+            &state,
+            &proj,
+            &json!({}),
+            "What shipped so far?",
+            crate::first_mate::HelmRouteDecision::AnswerDirect {
+                answer: "Phases 1-3 are shipped.".into(),
+                citations: vec!["STATE.md".into()],
+            },
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(direct["status"], "answer_direct");
+        assert_eq!(direct["run"]["lifecycle"], "sealed");
+        assert_eq!(direct["card"]["card_type"], "review_verdict");
+
+        let mt = execute_helm_route_decision(
+            &state,
+            &proj,
+            &json!({}),
+            "Compare caching strategies",
+            crate::first_mate::HelmRouteDecision::OpenMindTree {
+                title: "Caching strategies".into(),
+                initial_branches: vec!["In-memory LRU".into(), "SQLite cache".into()],
+                reason: "Multi-branch trade-off".into(),
+            },
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(mt["status"], "open_mindtree");
+        let tree_id = mt["tree_id"].as_str().unwrap();
+        let nodes = state.v2.store.list_mind_nodes(tree_id).unwrap();
+        assert_eq!(nodes.len(), 3, "expected root + 2 initial decision branches");
+
+        if crate::heuristics::probe_runtime_binary(crate::heuristics::HeuristicRuntime::Node).is_some() {
+            let dd = state.v2.store.data_dir();
+            let script = "import fs from 'node:fs'; console.log(JSON.stringify({ ok: true, summary: 'routed ok' }));";
+            crate::heuristics::propose_heuristic(
+                dd,
+                None,
+                "routed-check",
+                crate::heuristics::HeuristicRuntime::Node,
+                "Routed check",
+                vec!["routed check".into()],
+                "global",
+                Some(script),
+                None,
+            )
+            .unwrap();
+            crate::heuristics::compile_heuristic(dd, None, "routed-check", None, false, dd).unwrap();
+            crate::heuristics::approve_heuristic(dd, None, "routed-check", "owner").unwrap();
+
+            let h_res = execute_helm_route_decision(
+                &state,
+                &proj,
+                &json!({}),
+                "check it",
+                crate::first_mate::HelmRouteDecision::RunHeuristic {
+                    slug: "routed-check".into(),
+                    reason: "matched".into(),
+                },
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert_eq!(h_res["status"], "heuristic_fast_path");
+            assert!(h_res["heuristic"]["evidence"]
+                .as_str()
+                .unwrap()
+                .starts_with("solver:routed-check:v1:sha256:"));
+        }
     }
 }

@@ -11,7 +11,8 @@ pub use pool::{
     DEFAULT_SUSPENDED_TTL, DEFAULT_WARM_POOL_IDLE_TTL, DEFAULT_WARM_POOL_MAX_IDLE,
 };
 pub use profiles::{
-    copilot_readonly_tools, profile_for, AcpProviderProfile, InstructionsDelivery, SteeringMode,
+    copilot_readonly_tools, copilot_strict_readonly_tools, profile_for, AcpProviderProfile,
+    InstructionsDelivery, SteeringMode,
 };
 pub use transport::{
     discover_agent_capabilities, map_effort_to_supported, parse_session_capabilities,

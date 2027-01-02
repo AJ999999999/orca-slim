@@ -205,6 +205,20 @@ pub fn copilot_readonly_tools(include_programmatic: bool) -> Vec<String> {
     tools
 }
 
+/// Hard read-only tool profile for `@ea` / `/ask` workers — excludes `web_fetch`
+/// and all write/shell tools so read-only tasks cannot exfiltrate data or mutate repos.
+pub fn copilot_strict_readonly_tools(include_programmatic: bool) -> Vec<String> {
+    let mut tools = vec![
+        "view".to_string(),
+        "grep".to_string(),
+        "glob".to_string(),
+    ];
+    if include_programmatic {
+        tools.push("run_program".to_string());
+    }
+    tools
+}
+
 pub fn profile_for(agent: AgentKind) -> AcpProviderProfile {
     match agent {
         AgentKind::Copilot => AcpProviderProfile {

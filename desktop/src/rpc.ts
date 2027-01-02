@@ -1280,9 +1280,18 @@ export const v2HelmDispatch = (params: {
   pinned_skills?: string[]
   bot_id?: 'ea' | 'lead' | 'worker'
   images?: Array<{ data: string; mime_type: string }>
+  explicit_shortcut?: boolean
 }) =>
   daemonRpc<{
-    run: Record<string, unknown>
+    run?: Record<string, unknown>
+    runs?: Record<string, unknown>[]
+    card?: Record<string, unknown>
+    mindtree?: import('./types/v2').MindTreeSnapshot
+    tree_id?: string
+    answer?: string
+    citations?: string[]
+    worker_count?: number
+    heuristic?: { slug: string; version: number; latency_ms: number; evidence: string }
     session_id?: string
     worktree_id?: string
     worktree_path?: string

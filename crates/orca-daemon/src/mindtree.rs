@@ -1216,6 +1216,101 @@ fn resolve_default_project_id(state: &DaemonState, requested: Option<&str>) -> R
 // Complete `v2.mindtree.*` JSON-RPC Handler
 // ---------------------------------------------------------------------------
 
+/// Creates a new MindTree seeded with optional initial decision branch nodes (Phase 4 Helm router).
+pub(crate) fn create_mindtree_with_branches(
+    state: &Arc<DaemonState>,
+    project_id: &str,
+    title: &str,
+    prompt: &str,
+    initial_branches: &[String],
+) -> Result<(String, Value), (i32, String)> {
+    let tree_id = short_id("mt");
+    let root_id = short_id("mn");
+    let now = Utc::now().to_rfc3339();
+    let clean_title = truncate_chars(title.trim(), 96);
+    let tree = MindTreeRow {
+        id: tree_id.clone(),
+        project_id: project_id.to_string(),
+        campaign_id: None,
+        title: clean_title.clone(),
+        root_node_id: root_id.clone(),
+        main_plan_md: format!("# {clean_title}\n\n{prompt}"),
+        main_plan_summary: truncate_chars(prompt, 160),
+        main_session_id: None,
+        status: "active".into(),
+        created_at: now.clone(),
+        updated_at: now.clone(),
+    };
+    let root = MindNodeRow {
+        id: root_id.clone(),
+        tree_id: tree_id.clone(),
+        parent_id: None,
+        sort_order: 0,
+        role: "root".into(),
+        status: "todo".into(),
+        title: clean_title,
+        prompt: prompt.to_string(),
+        bot_id: Some("lead".into()),
+        difficulty: "medium".into(),
+        conclusion: String::new(),
+        conclusion_edited_by_user: 0,
+        pending_auto_conclusion: None,
+        reject_reason: String::new(),
+        ref_node_ids_json: "[]".into(),
+        run_id: None,
+        card_id: None,
+        session_id: None,
+        worktree_id: None,
+        dispatch_count: 0,
+        created_at: now.clone(),
+        updated_at: now.clone(),
+    };
+    state.v2.store.upsert_mind_tree(&tree).map_err(internal)?;
+    state
+        .v2
+        .store
+        .upsert_mind_node(project_id, &root)
+        .map_err(internal)?;
+    for (idx, branch) in initial_branches.iter().take(4).enumerate() {
+        let bt = truncate_chars(branch.trim(), 64);
+        if bt.is_empty() {
+            continue;
+        }
+        let child = MindNodeRow {
+            id: short_id("mn"),
+            tree_id: tree_id.clone(),
+            parent_id: Some(root_id.clone()),
+            sort_order: idx as i64,
+            role: "decision".into(),
+            status: "todo".into(),
+            title: bt,
+            prompt: branch.trim().to_string(),
+            bot_id: Some("lead".into()),
+            difficulty: "medium".into(),
+            conclusion: String::new(),
+            conclusion_edited_by_user: 0,
+            pending_auto_conclusion: None,
+            reject_reason: String::new(),
+            ref_node_ids_json: "[]".into(),
+            run_id: None,
+            card_id: None,
+            session_id: None,
+            worktree_id: None,
+            dispatch_count: 0,
+            created_at: now.clone(),
+            updated_at: now.clone(),
+        };
+        state
+            .v2
+            .store
+            .upsert_mind_node(project_id, &child)
+            .map_err(internal)?;
+    }
+    publish_mindtree_updated(state, &tree_id, project_id, Some(&root_id), "created");
+    let snap = build_snapshot_value(state, &tree_id)?;
+    Ok((tree_id, snap))
+}
+
 pub async fn handle_mindtree_rpc(
     state: &Arc<DaemonState>,
     method: &str,
